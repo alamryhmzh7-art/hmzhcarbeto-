@@ -232,4 +232,6 @@ export interface FuturesPosition {
   peakPrice?: number; // Highest price for Long or Lowest price for Short since entry
   maxPnlPercent?: number; // Track peak profit percentage for smart trailing stops
   timestamp?: number; // Entry timestamp for hold-time logic
+  partialTpExecuted?: boolean;
+  exitReason?: string;
 }

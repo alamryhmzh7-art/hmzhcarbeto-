@@ -5456,7 +5456,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
               </div>
               <div>
                 <span className="text-sm font-black text-white block tracking-tight">
-                  {lang === "ar" ? "حمزه المحترف" : "Hamza Al-Moharif"}
+                  {lang === "ar" ? "تداول حمزه المحترف" : "Hamza Al-Moharif"}
                 </span>
                 <span className="text-[10px] text-emerald-400 font-mono font-bold block">
                   PRO TRADING TERMINAL

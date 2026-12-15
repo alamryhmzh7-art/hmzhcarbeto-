@@ -1,6 +1,6 @@
 {
-  "name": "Hamza Al-Moharif",
-  "description": "Hamza Al-Moharif Crypto Trading Terminal",
+  "name": "تداول حمزه المحترف",
+  "description": "منصة تداول العملات الرقمية والعقود الآجلة - حمزة المحترف",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
