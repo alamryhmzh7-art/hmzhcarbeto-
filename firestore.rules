@@ -1,0 +1,207 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Strict primary-owner check: NEVER trust database `role` field for admin elevation.
+    // Only the verified primary owner email is granted Owner permissions.
+    function isOwner() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'alamryhmzh7@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isSelf(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserCreate(data) {
+      return data.keys().hasAll(['email', 'role', 'createdAt']) &&
+        data.keys().hasOnly([
+          'email',
+          'role',
+          'createdAt',
+          'updatedAt',
+          'walletUsdt',
+          'config',
+          'permissions',
+          'displayName',
+          'photoURL',
+          'avatarId'
+        ]) &&
+        data.email is string &&
+        data.email.size() > 0 &&
+        data.email.size() <= 254 &&
+        data.role is string &&
+        (
+          data.role == 'USER' ||
+          (
+            isOwner() &&
+            data.role == 'OWNER' &&
+            data.email.lower() == 'alamryhmzh7@gmail.com'
+          )
+        ) &&
+        (!('permissions' in data) || (
+          data.permissions is map &&
+          data.permissions.keys().hasOnly(['canAccess', 'canTrade']) &&
+          (!('canAccess' in data.permissions) || data.permissions.canAccess == true) &&
+          (!('canTrade' in data.permissions) || data.permissions.canTrade == true)
+        )) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 120)) &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500)) &&
+        (!('avatarId' in data) || (data.avatarId is string && data.avatarId.size() <= 50));
+    }
+
+    function isValidUserSelfUpdate() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'photoURL',
+          'avatarId',
+          'secureApiConnection',
+          'config',
+          'workspace',
+          'clientDiagnostics',
+          'updatedAt'
+        ]) &&
+        (
+          (!('email' in existing()) && !('email' in incoming())) ||
+          (('email' in existing()) && ('email' in incoming()) && incoming().email == existing().email)
+        ) &&
+        (
+          (!('role' in existing()) && !('role' in incoming())) ||
+          (('role' in existing()) && ('role' in incoming()) && incoming().role == existing().role)
+        ) &&
+        (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() <= 120)) &&
+        (!('photoURL' in incoming()) || (incoming().photoURL is string && incoming().photoURL.size() <= 500)) &&
+        (!('avatarId' in incoming()) || (incoming().avatarId is string && incoming().avatarId.size() <= 50)) &&
+        (!('secureApiConnection' in incoming()) || incoming().secureApiConnection is map) &&
+        (!('config' in incoming()) || incoming().config is map) &&
+        (!('workspace' in incoming()) || incoming().workspace is map) &&
+        (!('clientDiagnostics' in incoming()) || incoming().clientDiagnostics is map);
+    }
+
+    function isValidUserOwnerUpdate() {
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+          'role',
+          'permissions',
+          'updatedAt',
+          'displayName',
+          'photoURL',
+          'avatarId',
+          'secureApiConnection',
+          'config',
+          'workspace',
+          'clientDiagnostics',
+          'remoteRepairCommand',
+          'walletUsdt'
+        ]) &&
+        (
+          !('role' in incoming()) ||
+          (
+            incoming().role in ['USER', 'OWNER'] &&
+            (
+              incoming().role == 'USER' ||
+              ('email' in existing() && existing().email is string && existing().email.lower() == 'alamryhmzh7@gmail.com')
+            )
+          )
+        ) &&
+        (!('displayName' in incoming()) || (incoming().displayName is string && incoming().displayName.size() <= 120)) &&
+        (!('walletUsdt' in incoming()) || (incoming().walletUsdt is number && incoming().walletUsdt >= 0)) &&
+        (!('secureApiConnection' in incoming()) || incoming().secureApiConnection is map) &&
+        (!('config' in incoming()) || incoming().config is map) &&
+        (!('workspace' in incoming()) || incoming().workspace is map) &&
+        (!('clientDiagnostics' in incoming()) || incoming().clientDiagnostics is map) &&
+        (!('remoteRepairCommand' in incoming()) || incoming().remoteRepairCommand is map) &&
+        (!('permissions' in incoming()) || (
+          incoming().permissions is map &&
+          incoming().permissions.keys().hasOnly(['canAccess', 'canTrade']) &&
+          (!('canAccess' in incoming().permissions) || incoming().permissions.canAccess is bool) &&
+          (!('canTrade' in incoming().permissions) || incoming().permissions.canTrade is bool)
+        ));
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isSelf(userId) || isOwner());
+      allow list: if isOwner();
+      allow create: if isValidId(userId) && isSelf(userId) && isValidUserCreate(incoming());
+      allow update: if isValidId(userId) && (
+        (isOwner() && isValidUserOwnerUpdate()) ||
+        (isSelf(userId) && isValidUserSelfUpdate())
+      );
+      allow delete: if isValidId(userId) && isOwner();
+    }
+
+    // Platform config / wallet info
+    match /platform/{document=**} {
+      allow read, write: if isOwner();
+    }
+
+    // Trades collection
+    match /trades/{tradeId} {
+      allow read: if isSignedIn();
+      allow write: if isOwner();
+    }
+
+    // System collection
+    match /system/{document=**} {
+      allow read: if isSignedIn();
+      allow write: if isOwner();
+    }
+
+    // Support Tickets
+    match /support_tickets/{ticketId} {
+      allow get: if isValidId(ticketId) && (isSelf(ticketId) || isOwner());
+      allow list: if isOwner() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create, update: if isValidId(ticketId) && (
+        isOwner() ||
+        (isSelf(ticketId) && (!('userId' in incoming()) || incoming().userId == request.auth.uid))
+      );
+      allow delete: if isValidId(ticketId) && isOwner();
+
+      match /messages/{msgId} {
+        allow get: if isValidId(ticketId) && isValidId(msgId) && (isSelf(ticketId) || isOwner());
+        allow list: if isValidId(ticketId) && (isSelf(ticketId) || isOwner());
+        allow create: if isValidId(ticketId) && isValidId(msgId) &&
+          (isSelf(ticketId) || isOwner()) &&
+          incoming().keys().hasAll(['role', 'text']) &&
+          incoming().role in ['user', 'bot', 'owner'] &&
+          incoming().text is string &&
+          incoming().text.size() <= 5000 &&
+          (incoming().role != 'owner' || isOwner());
+        allow update, delete: if isValidId(ticketId) && isValidId(msgId) && isOwner();
+      }
+    }
+
+    // Unresolved queries
+    match /unresolved_queries/{queryId} {
+      allow get: if isValidId(queryId) && (isOwner() || (isSignedIn() && existing().userId == request.auth.uid));
+      allow list: if isOwner() || (isSignedIn() && existing().userId == request.auth.uid);
+      allow create: if isValidId(queryId) && (
+        isOwner() ||
+        (isSignedIn() && incoming().userId == request.auth.uid)
+      );
+      allow update, delete: if isValidId(queryId) && isOwner();
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "منصة حمزه المحترف",
+  "short_name": "حمزه المحترف",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#3b82f6",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

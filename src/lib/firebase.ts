@@ -1,0 +1,206 @@
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  type User,
+} from 'firebase/auth';
+import {
+  initializeFirestore,
+  getFirestore,
+  doc,
+  setDoc,
+  getDoc,
+  getDocFromServer,
+  type Firestore,
+  type FirestoreSettings,
+} from 'firebase/firestore';
+import firebaseConfig from '../../firebase-applet-config.json';
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+const app = initializeApp(firebaseConfig);
+const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+
+// Use auto-detected long-polling (Firebase SDK default) so modern browsers stream
+// cleanly while falling back to long-polling only when proxies require it.
+const firestoreSettings: FirestoreSettings = {
+  experimentalAutoDetectLongPolling: true,
+  ignoreUndefinedProperties: true,
+};
+
+let dbInstance: Firestore;
+try {
+  dbInstance = initializeFirestore(app, firestoreSettings, databaseId);
+} catch {
+  dbInstance = getFirestore(app, databaseId);
+}
+
+export const db = dbInstance;
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+
+export function isFirestorePermissionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: string; message?: string };
+  return (
+    err.code === 'permission-denied' ||
+    (typeof err.message === 'string' &&
+      err.message.toLowerCase().includes('missing or insufficient permissions'))
+  );
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null,
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  try {
+    await auth.authStateReady().catch(() => {});
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+      } catch (retryError) {
+        if (retryError instanceof Error && retryError.message.includes('the client is offline')) {
+          console.error('Please check your Firebase configuration.');
+        }
+      }
+    }
+  }
+}
+void testConnection();
+
+export const PRIMARY_OWNER_EMAIL = 'alamryhmzh7@gmail.com';
+
+export const isPrimaryOwnerEmail = (email?: string | null): boolean => {
+  if (!email || typeof email !== 'string') return false;
+  return email.trim().toLowerCase() === PRIMARY_OWNER_EMAIL;
+};
+
+export const isPrimaryOwnerUser = (
+  user: Pick<User, 'email' | 'emailVerified'> | null | undefined,
+): boolean => {
+  if (!user) return false;
+  return isPrimaryOwnerEmail(user.email) && user.emailVerified === true;
+};
+
+export const loginWithGoogle = async () => {
+  const res = await signInWithPopup(auth, googleProvider);
+  await initUserProfile(res.user);
+};
+
+export const registerWithEmail = async (email: string, pass: string) => {
+  const res = await createUserWithEmailAndPassword(auth, email, pass);
+  await initUserProfile(res.user);
+  await sendEmailVerification(res.user);
+  return res;
+};
+
+export const loginWithEmailProvider = async (email: string, pass: string) => {
+  const res = await signInWithEmailAndPassword(auth, email, pass);
+  await initUserProfile(res.user);
+  return res;
+};
+
+export const resetPassword = async (email: string) => {
+  return await sendPasswordResetEmail(auth, email);
+};
+
+const initUserProfile = async (user: User) => {
+  const path = `users/${user.uid}`;
+  try {
+    const userDocRef = doc(db, 'users', user.uid);
+    const timeoutPromise = new Promise<null>((resolve) =>
+      setTimeout(() => resolve(null), 8000),
+    );
+    const userDoc = await Promise.race([getDoc(userDocRef), timeoutPromise]);
+    const isOwner = isPrimaryOwnerUser(user);
+    if (userDoc && !userDoc.exists()) {
+      await setDoc(userDocRef, {
+        email: (user.email || '').trim().toLowerCase(),
+        role: isOwner ? 'OWNER' : 'USER',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        walletUsdt: 0,
+        config: {},
+        permissions: {
+          canAccess: true,
+          canTrade: true,
+        },
+      });
+    } else if (userDoc && userDoc.exists() && isOwner && userDoc.data()?.role !== 'OWNER') {
+      await setDoc(
+        userDocRef,
+        {
+          role: 'OWNER',
+          updatedAt: Date.now(),
+        },
+        { merge: true },
+      );
+    }
+  } catch (e) {
+    if (isFirestorePermissionError(e)) {
+      handleFirestoreError(e, OperationType.WRITE, path);
+    }
+    console.warn('Firestore user profile initialization notice:', e);
+  }
+};
+
+export const logout = async () => {
+  await signOut(auth);
+  window.location.reload();
+};

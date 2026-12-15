@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+bot_state.json
+bot_trades.json
+.autopilot_*

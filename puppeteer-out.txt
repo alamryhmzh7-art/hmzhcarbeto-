@@ -1,0 +1,10 @@
+error Manifest: Line: 1, column: 1, Syntax error.
+debug [vite] connecting...
+debug [vite] connected.
+info %cDownload the React DevTools for a better development experience: https://react.dev/link/react-devtools font-weight:bold
+log ServiceWorker active http://localhost:3000/
+error Failed to load resource: the server responded with a status of 404 (Not Found)
+error Manifest: Line: 1, column: 1, Syntax error.
+warn <meta name="apple-mobile-web-app-capable" content="yes"> is deprecated. Please include <meta name="mobile-web-app-capable" content="yes">
+verbose [DOM] Input elements should have autocomplete attributes (suggested: "current-password"): (More info: https://goo.gl/9p2vKq) %o
+log ⚡ Connected securely to Binance Real-time Ticker WebSocket Stream.

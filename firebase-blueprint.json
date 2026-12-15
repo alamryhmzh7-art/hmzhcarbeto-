@@ -1,0 +1,222 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "Stores user settings, roles, and exchange configurations.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "maxLength": 254
+        },
+        "role": {
+          "type": "string",
+          "enum": ["OWNER", "USER"]
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "avatarId": {
+          "type": "string",
+          "maxLength": 50
+        },
+        "permissions": {
+          "type": "object"
+        },
+        "secureApiConnection": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "number"
+        },
+        "walletUsdt": {
+          "type": "number"
+        },
+        "config": {
+          "type": "object"
+        },
+        "clientDiagnostics": {
+          "type": "object"
+        },
+        "remoteRepairCommand": {
+          "type": "object"
+        },
+        "workspace": {
+          "type": "object"
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    },
+    "PlatformWallet": {
+      "title": "Platform Commission Wallet",
+      "description": "Stores central commission wallet balances",
+      "type": "object",
+      "properties": {
+        "balanceUsdt": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "timestamp"
+        }
+      },
+      "required": ["balanceUsdt", "updatedAt"]
+    },
+    "Trade": {
+      "title": "Bot Trade Record",
+      "description": "A record of an autonomous trade executed by the bot.",
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string"
+        },
+        "side": {
+          "type": "string"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "margin": {
+          "type": "number"
+        },
+        "leverage": {
+          "type": "number"
+        },
+        "realizedPnl": {
+          "type": "number"
+        },
+        "timestamp": {
+          "type": "string"
+        }
+      },
+      "required": ["symbol", "side", "entryPrice", "exitPrice", "margin", "leverage", "realizedPnl", "timestamp"]
+    },
+    "SystemNotification": {
+      "title": "System Update Notification",
+      "description": "Platform-wide update broadcast metadata.",
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": "number"
+        },
+        "message_ar": {
+          "type": "string"
+        },
+        "message_en": {
+          "type": "string"
+        },
+        "requiresReset": {
+          "type": "boolean"
+        },
+        "timestamp": {
+          "type": "timestamp"
+        }
+      },
+      "required": ["version", "message_ar", "message_en", "requiresReset"]
+    },
+    "SupportTicket": {
+      "title": "Support Ticket",
+      "description": "User support conversation summary.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "lastMessageAt": {
+          "type": "timestamp"
+        },
+        "unreadAdmin": {
+          "type": "boolean"
+        },
+        "unreadUser": {
+          "type": "boolean"
+        },
+        "needsOwnerAttention": {
+          "type": "boolean"
+        }
+      },
+      "required": ["userId"]
+    },
+    "SupportMessage": {
+      "title": "Support Message",
+      "description": "Individual message inside a support ticket.",
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["user", "bot", "owner"]
+        },
+        "text": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "timestamp"
+        }
+      },
+      "required": ["role", "text"]
+    },
+    "UnresolvedQuery": {
+      "title": "Unresolved AI Query",
+      "description": "Support query escalated for owner review.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string"
+        },
+        "userQuery": {
+          "type": "string"
+        },
+        "botReply": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "createdAt": {
+          "type": "timestamp"
+        }
+      },
+      "required": ["userId", "userQuery", "status"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": {
+      "schema": "User",
+      "description": "User profiles"
+    },
+    "platform/wallet": {
+      "schema": "PlatformWallet",
+      "description": "Central platform commission pool"
+    },
+    "trades/{tradeId}": {
+      "schema": "Trade",
+      "description": "Executed bot trades"
+    },
+    "system/{docId}": {
+      "schema": "SystemNotification",
+      "description": "System update notifications"
+    },
+    "support_tickets/{ticketId}": {
+      "schema": "SupportTicket",
+      "description": "User support tickets"
+    },
+    "support_tickets/{ticketId}/messages/{msgId}": {
+      "schema": "SupportMessage",
+      "description": "Support ticket message thread"
+    },
+    "unresolved_queries/{queryId}": {
+      "schema": "UnresolvedQuery",
+      "description": "Escalated support queries"
+    }
+  }
+}

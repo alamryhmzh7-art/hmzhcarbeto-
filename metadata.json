@@ -1,0 +1,8 @@
+{
+  "name": "Hamza Al-Moharif",
+  "description": "Hamza Al-Moharif Crypto Trading Terminal",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
