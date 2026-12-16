@@ -22,7 +22,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v3
         with:
-          node-version: 24
+          node-version: 22
 
       - name: Setup Java
         uses: actions/setup-java@v3
@@ -38,10 +38,23 @@ jobs:
         env:
           NODE_ENV: production
 
-      - name: Add and Sync Capacitor Android
+      - name: Add Capacitor Android & Generate Assets
         run: |
           npx cap add android || true
+          npx @capacitor/assets generate --android || true
           npx cap sync android
+
+      - name: Ensure Android Permissions in AndroidManifest
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            if ! grep -q "android.permission.INTERNET" "$MANIFEST"; then
+              sed -i '/<manifest/a \    <uses-permission android:name="android.permission.INTERNET" />' "$MANIFEST"
+            fi
+            if ! grep -q "android.permission.ACCESS_NETWORK_STATE" "$MANIFEST"; then
+              sed -i '/<manifest/a \    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />' "$MANIFEST"
+            fi
+          fi
 
       - name: Build APK
         working-directory: ./android

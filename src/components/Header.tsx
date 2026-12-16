@@ -228,7 +228,7 @@ export default function Header({
   }
 
   return (
-    <header className="sticky top-0 z-50 bg-slate-900 border-b border-slate-800 px-3 py-2 flex flex-col gap-2" id="app-header">
+    <header className="sticky top-0 z-50 bg-slate-900 border-b border-slate-800 px-3 py-2 flex flex-col gap-2 pt-[env(safe-area-inset-top)]" id="app-header">
       {supportTargetUser && (
         <div
           className="max-w-7xl mx-auto w-full bg-amber-500/15 border border-amber-500/40 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
