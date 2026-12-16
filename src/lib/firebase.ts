@@ -3,6 +3,8 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -138,9 +140,23 @@ export const isPrimaryOwnerUser = (
   return isPrimaryOwnerEmail(user.email) && user.emailVerified === true;
 };
 
+// Handle redirect result on load
+getRedirectResult(auth).then(async (result) => {
+  if (result?.user) {
+    await initUserProfile(result.user);
+  }
+}).catch((error) => {
+  console.error('Redirect sign-in error:', error);
+});
+
 export const loginWithGoogle = async () => {
-  const res = await signInWithPopup(auth, googleProvider);
-  await initUserProfile(res.user);
+  try {
+    const res = await signInWithPopup(auth, googleProvider);
+    await initUserProfile(res.user);
+  } catch (error: any) {
+    console.warn('Popup sign-in failed or blocked, falling back to redirect:', error);
+    await signInWithRedirect(auth, googleProvider);
+  }
 };
 
 export const registerWithEmail = async (email: string, pass: string) => {

@@ -105,8 +105,9 @@ export default function BotTrading({
 
   // Tab for Right Panel (active bots list vs. global opportunities scanner vs. falcon radar)
   const [rightPanelTab, setRightPanelTab] = useState<'bots' | 'scanner' | 'falcon'>('bots');
-  const [scannerFilter, setScannerFilter] = useState<'ALL' | 'STRONG'>('ALL');
   const [deployedSymbols, setDeployedSymbols] = useState<string[]>([]);
+  const [scannerFilter, setScannerFilter] = useState<'ALL' | 'STRONG'>('ALL');
+  const [autoPilotVolatile, setAutoPilotVolatile] = useState<boolean>(true);
 
   // Falcon Intelligence Radar states
   const [falconLogs, setFalconLogs] = useState<string[]>(() => [
@@ -210,6 +211,8 @@ export default function BotTrading({
     setDeployedSymbols(prev => [...prev, item.symbol]);
   };
 
+
+
   // 1. Prepare dynamic signals data for the Global Scanner
   const scannerPairs = pairs && Array.isArray(pairs) && pairs.length > 0 ? pairs : INITIAL_PAIRS;
 
@@ -297,6 +300,40 @@ export default function BotTrading({
       return [];
     }
   }, [scannerPairs, lang]);
+
+  const topVolatileCoins = useMemo(() => {
+    try {
+      if (!Array.isArray(allScannedSignals)) return [];
+      return [...allScannedSignals].sort((a, b) => (b.volatility * Math.abs(b.change24h || 1)) - (a.volatility * Math.abs(a.change24h || 1)));
+    } catch (e) {
+      return [];
+    }
+  }, [allScannedSignals]);
+
+  const mostVolatileCoin = topVolatileCoins[0] || null;
+
+  const handleDeployOnMostVolatile = () => {
+    if (!mostVolatileCoin) return;
+    const botConfig = {
+      symbol: mostVolatileCoin.symbol,
+      type: mostVolatileCoin.recBotType,
+      isSmartMode: true,
+      gridLines: 12,
+      lowerPrice: mostVolatileCoin.currentPrice * 0.90,
+      upperPrice: mostVolatileCoin.currentPrice * 1.10,
+      investment: 50,
+    };
+    onCreateBot({
+      symbol: mostVolatileCoin.symbol,
+      type: mostVolatileCoin.recBotType,
+      config: botConfig,
+      isSmartMode: true,
+      reboundFocusEnabled: true,
+      reboundTimeframes: ['15m', '30m', '1h'],
+      minTradeAmount: 1.0
+    } as any);
+    setDeployedSymbols(prev => [...prev, mostVolatileCoin.symbol]);
+  };
 
   const filteredSignals = useMemo(() => {
     try {
@@ -2330,6 +2367,58 @@ export default function BotTrading({
           {rightPanelTab === 'scanner' && (
             <BotTradingErrorBoundary fallbackTitle={lang === 'ar' ? 'عفواً، حدث خطأ أثناء تحميل بيانات الفاحص الفني' : 'An error occurred while loading scanner data'} lang={lang}>
               <div className="space-y-4 animate-in fade-in duration-300 text-right" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+                
+                {/* High-Volatility Auto-Pilot Scanner Widget */}
+                <div className="p-4 rounded-xl border border-amber-500/30 bg-gradient-to-r from-amber-950/20 via-slate-950/80 to-slate-950/90 space-y-3 shadow-xl">
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0 shadow-[0_0_15px_rgba(245,158,11,0.2)]">
+                        <Zap className="w-5 h-5 animate-bounce" />
+                      </div>
+                      <div>
+                        <h4 className="text-xs font-black text-white flex items-center gap-1.5">
+                          {lang === 'ar' ? 'خوارزمية مسح السوق التلقائي للعملات الأكثر تقلباً' : 'High-Volatility Market Scanner & Auto-Pilot'}
+                          <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/40">⚡ VIP</span>
+                        </h4>
+                        <p className="text-[10px] text-slate-400 mt-0.5">
+                          {lang === 'ar' ? 'مسح لحظي لأعلى العملات تقلباً وحركة سعرية سريعة لتوجيه البوت الآلي لاستغلال الفرص.' : 'Real-time scanner targeting the most volatile assets to capture rapid price swings.'}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 self-stretch sm:self-auto justify-end">
+                      <button
+                        type="button"
+                        onClick={handleDeployOnMostVolatile}
+                        disabled={!mostVolatileCoin}
+                        className="px-3 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] rounded-lg transition shadow-lg cursor-pointer flex items-center gap-1.5 shrink-0 disabled:opacity-50"
+                      >
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>{lang === 'ar' ? 'توجيه البوت للعملة الأعلى تقلباً 🚀' : 'Deploy on Top Volatile 🚀'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Top Volatile Asset Card Preview */}
+                  {mostVolatileCoin && (
+                    <div className="bg-slate-950/70 p-2.5 rounded-lg border border-amber-500/20 flex items-center justify-between gap-3 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] text-amber-400 font-bold bg-amber-500/10 px-2 py-0.5 rounded">
+                          🔥 #{1} {lang === 'ar' ? 'العملة الأكثر تقلباً الآن' : 'Top Volatile'}
+                        </span>
+                        <span className="font-mono font-black text-white">{mostVolatileCoin.symbol}</span>
+                        <span className="text-slate-400 text-[10px]">({mostVolatileCoin.name})</span>
+                      </div>
+                      <div className="flex items-center gap-3 font-mono">
+                        <span className="text-emerald-400 font-bold">+{mostVolatileCoin.volatility}% Vol</span>
+                        <span className={`font-bold ${mostVolatileCoin.change24h >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {mostVolatileCoin.change24h >= 0 ? '+' : ''}{mostVolatileCoin.change24h.toFixed(2)}%
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Radar Status Bar & Volatility Spectrum */}
                 <div className="p-4 rounded-xl border border-indigo-950/60 bg-slate-950/70 space-y-3.5 relative overflow-hidden shadow-lg text-right">
                   <div className="absolute top-0 right-0 w-32 h-32 bg-indigo-500/5 rounded-full blur-2xl pointer-events-none" />
