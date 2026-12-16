@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { MarketPair, SentimentData } from '../types';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import { TrendingUp, TrendingDown, Layers, Activity, Zap, Shield, Sparkles } from 'lucide-react';
 
 interface MarketSentimentIndicatorProps {
@@ -47,7 +48,7 @@ export default function MarketSentimentIndicator({ lang, activePair }: MarketSen
     const loadAISentiment = async () => {
       setLoading(true);
       try {
-        const response = await fetch('/api/gemini/sentiment', {
+        const response = await nativeApiFetch('/api/gemini/sentiment', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ symbol: activePair.symbol, lang }),

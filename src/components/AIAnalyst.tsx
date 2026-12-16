@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { MarketPair, TradingBot } from '../types';
 import { SmartAdvisorVerdict } from '../utils/smartAdvisor';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 interface ChatMessage {
   id: string;
@@ -51,9 +52,10 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   const fetchTradeReviews = useCallback(async () => {
     setReviewsLoading(true);
     try {
-      const resp = await fetch('/api/ai/trade-reviews');
+      const resp = await nativeApiFetch('/api/ai/trade-reviews');
       if (resp.ok) {
-        const data = await resp.json();
+        const raw = await resp.text().catch(() => '');
+        const data = raw ? JSON.parse(raw) : {};
         if (Array.isArray(data?.reviews)) {
           setTradeReviews(data.reviews);
         }
@@ -140,8 +142,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
     setLoading(true);
 
     try {
-      // Stream or POST request to backend server proxy
-      const response = await fetch('/api/gemini/analysis', {
+      // Stream or POST request to backend server proxy (with seamless native fallback)
+      const response = await nativeApiFetch('/api/gemini/analysis', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -149,8 +151,14 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
         body: JSON.stringify({ prompt: textToSend, lang }),
       });
 
-      const data = await response.json();
-      
+      const rawText = await response.text().catch(() => '');
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = { error: rawText ? rawText.slice(0, 140) : 'Invalid response format' };
+      }
+
       if (!response.ok) {
         throw new Error(data.error || 'Server error during API proxy request');
       }

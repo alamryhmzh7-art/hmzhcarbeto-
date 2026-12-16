@@ -437,9 +437,11 @@ export default function Header({
                       }
 
                       // Localized description block
+                      const safeItemProfit = Number.isFinite(Number(item.profit)) ? Number(item.profit) : 0;
+                      const profitFormatted = `${safeItemProfit >= 0 ? '+' : ''}${safeItemProfit.toFixed(2)}`;
                       let desc = '';
                       if (item.isVolatilityWarning) {
-                        const percent = item.volatilityChange || 0;
+                        const percent = Number.isFinite(Number(item.volatilityChange)) ? Number(item.volatilityChange) : 0;
                         desc = lang === 'ar' 
                           ? `هزة سعرية لزوج ${item.symbol} بنسبة ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`
                           : `Volatility shock in ${item.symbol} by ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`;
@@ -448,13 +450,18 @@ export default function Header({
                           ? `تم تشغيل الإغلاق والإنقاذ التلقائي وتجميد الصفقات.`
                           : `Emergency system shutdown performed and orders canceled.`;
                       } else if (item.isMilestone) {
-                        desc = lang === 'ar'
-                          ? `إنجاز زوج ${item.symbol} لأهداف ربح بنسبة ${item.milestonePercentage}% (+${item.profit?.toFixed(2)} USDT)`
-                          : `${item.symbol} profit target hit ${item.milestonePercentage}% (+${item.profit?.toFixed(2)} USDT)`;
+                        const hasPct = typeof item.milestonePercentage === 'number' && Number.isFinite(item.milestonePercentage);
+                        desc = hasPct
+                          ? (lang === 'ar'
+                              ? `إنجاز زوج ${item.symbol} لأهداف ربح بنسبة ${item.milestonePercentage}% (${profitFormatted} USDT)`
+                              : `${item.symbol} profit target hit ${item.milestonePercentage}% (${profitFormatted} USDT)`)
+                          : (lang === 'ar'
+                              ? (item.aiExplanationAr || `إشعار إنجاز لزوج ${item.symbol} (${profitFormatted} USDT)`)
+                              : (item.aiExplanationEn || `${item.symbol} milestone (${profitFormatted} USDT)`));
                       } else {
                         desc = lang === 'ar'
-                          ? `صفقة آلية لزوج ${item.symbol}: ربح محقق +${item.profit?.toFixed(2)} USDT`
-                          : `Auto trade for ${item.symbol}: captured +$${item.profit?.toFixed(2)} USDT`;
+                          ? `صفقة آلية لزوج ${item.symbol}: ربح محقق ${profitFormatted} USDT`
+                          : `Auto trade for ${item.symbol}: captured ${profitFormatted} USDT`;
                       }
 
                       const hasAI = item.aiExplanationAr || item.aiExplanationEn;
@@ -569,7 +576,9 @@ export default function Header({
               <Wallet className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
               <div className="flex flex-col min-w-0">
                 <div className="flex items-center gap-1 flex-wrap">
-                  <span className="text-white font-bold">{portfolio.usdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</span>
+                  <span className="text-white font-bold">
+                    {(Number.isFinite(Number(portfolio?.usdt)) ? Number(portfolio.usdt) : 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                  </span>
                   <span className="text-slate-500 text-[9px]">USDT</span>
                 </div>
                 <div className="text-[9px] text-slate-400 font-bold leading-tight">
@@ -588,7 +597,7 @@ export default function Header({
                   </span>
                   <div className="flex items-center gap-1">
                     <span className="text-emerald-400 font-bold text-[11px]">
-                      {(futuresPrimaryBalance ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                      {(Number.isFinite(Number(futuresPrimaryBalance ?? futuresEquity)) ? Number(futuresPrimaryBalance ?? futuresEquity) : 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                     </span>
                     <span className="text-emerald-600 text-[9px]">USDT</span>
                   </div>
@@ -603,7 +612,7 @@ export default function Header({
                   </span>
                   <div className="flex items-center gap-1.5">
                     <span className="text-amber-300 font-bold text-[11px]">
-                      {(futuresAvailableMargin ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                      {(Number.isFinite(Number(futuresAvailableMargin ?? futuresEquity)) ? Number(futuresAvailableMargin ?? futuresEquity) : 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                     </span>
                     <span className="text-amber-500/80 text-[9px]">USDT</span>
                     {futuresUsedMargin > 0 && (
@@ -617,12 +626,47 @@ export default function Header({
             </div>
           </div>
 
-          {/* Modes Toggle - Fixed to Live */}
-          <div className="flex items-center bg-emerald-500/10 px-2.5 py-1 rounded border border-emerald-500/30 shadow-[0_0_12px_rgba(16,185,129,0.1)]">
-            <span className="flex items-center gap-1.5 text-[10px] font-black text-emerald-400 uppercase tracking-tight leading-tight">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.5)] shrink-0" />
-              <span>{lang === 'ar' ? 'التداول الحقيقي نشط ⚡' : 'LIVE TRADING ACTIVE ⚡'}</span>
-            </span>
+          {/* Synchronized Live / Demo / Connection Status Badge */}
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {(balanceSyncError || futuresApiError) && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('security')}
+                title={balanceSyncError || futuresApiError || undefined}
+                className="flex items-center gap-1 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-1 rounded border border-rose-500/35 text-[9.5px] font-bold text-rose-300 transition cursor-pointer"
+              >
+                <AlertCircle className="w-3 h-3 text-rose-400 shrink-0" />
+                <span>{lang === 'ar' ? 'تنبيه مزامنة' : 'Sync Alert'}</span>
+              </button>
+            )}
+            <div
+              className={`flex items-center px-2.5 py-1 rounded border ${
+                isLiveTrading && isConnected
+                  ? 'bg-emerald-500/10 border-emerald-500/30 shadow-[0_0_12px_rgba(16,185,129,0.1)]'
+                  : 'bg-indigo-500/10 border-indigo-500/30'
+              }`}
+            >
+              <span
+                className={`flex items-center gap-1.5 text-[10px] font-black uppercase tracking-tight leading-tight ${
+                  isLiveTrading && isConnected ? 'text-emerald-400' : 'text-indigo-300'
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    isLiveTrading && isConnected
+                      ? 'bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.5)]'
+                      : 'bg-indigo-400'
+                  }`}
+                />
+                <span>
+                  {isLiveTrading && isConnected
+                    ? (lang === 'ar' ? 'التداول الحقيقي نشط ⚡' : 'LIVE TRADING ACTIVE ⚡')
+                    : isConnected
+                      ? (lang === 'ar' ? 'الوضع التجريبي الآمن 🧪' : 'PAPER TRADING MODE 🧪')
+                      : (lang === 'ar' ? 'وضع المحاكاة (غير مربوط) 🧪' : 'DEMO MODE (UNLINKED) 🧪')}
+                </span>
+              </span>
+            </div>
           </div>
         </div>
       </div>

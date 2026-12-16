@@ -42,6 +42,7 @@ import FuturesTrading from "./components/FuturesTrading";
 import BotTrading from "./components/BotTrading";
 import WhaleTracker from "./components/WhaleTracker";
 import HamzaLiveMarkets from "./components/HamzaLiveMarkets";
+import { nativeApiFetch } from "./utils/nativeExchangeGateway";
 
 import NotificationCenter from "./components/NotificationCenter";
 import {
@@ -811,24 +812,48 @@ export default function App() {
 
   // Wallet Portfolio Balances
   const [portfolio, setPortfolio] = useState(() => {
+    let hasConnectedLiveApi = false;
+    try {
+      const savedConn = localStorage.getItem("almoharif_api_connection");
+      if (savedConn) {
+        const c = JSON.parse(savedConn);
+        hasConnectedLiveApi = Boolean(c?.isConnected && c?.apiKey && c?.apiSecret);
+      }
+    } catch {
+      hasConnectedLiveApi = false;
+    }
+
     const saved = localStorage.getItem("almoharif_portfolio");
     if (saved) {
-      const parsed = JSON.parse(saved);
-      // Give the user 15000 default if they happen to be at exactly 0 from previous saves.
-      if (parsed.usdt === 0 && (!parsed.futuresUsdt || parsed.futuresUsdt === 0)) {
-        parsed.usdt = 10000;
-        parsed.futuresUsdt = 5000;
+      try {
+        const parsed = JSON.parse(saved);
+        // Seed paper-trading default funds ONLY when not connected to a live API account
+        if (!hasConnectedLiveApi && parsed.usdt === 0 && (!parsed.futuresUsdt || parsed.futuresUsdt === 0)) {
+          parsed.usdt = 10000;
+          parsed.futuresUsdt = 5000;
+        }
+        return parsed;
+      } catch {
+        // ignore corrupt storage
       }
-      return parsed;
     }
-    return {
-      usdt: 10000,
-      futuresUsdt: 5000,
-      btc: 0,
-      eth: 0,
-      sol: 0,
-      bnb: 0,
-    };
+    return hasConnectedLiveApi
+      ? {
+          usdt: 0,
+          futuresUsdt: 0,
+          btc: 0,
+          eth: 0,
+          sol: 0,
+          bnb: 0,
+        }
+      : {
+          usdt: 10000,
+          futuresUsdt: 5000,
+          btc: 0,
+          eth: 0,
+          sol: 0,
+          bnb: 0,
+        };
   });
 
   useEffect(() => {
@@ -907,10 +932,24 @@ export default function App() {
     setTimeout(() => {
       setPortfolio((p) => ({
         ...p,
-        futuresUsdt: parseFloat((p.futuresUsdt + incUsdt).toFixed(2)),
-        btc: parseFloat((p.btc + incBtc).toFixed(6)),
+        futuresUsdt: parseFloat(((Number(p.futuresUsdt) || 0) + incUsdt).toFixed(2)),
+        btc: parseFloat(((Number(p.btc) || 0) + incBtc).toFixed(6)),
       }));
     }, 0);
+  }, []);
+
+  const handleSyncFuturesBalances = useCallback((availableUsdt: number, walletUsdt: number) => {
+    const safeAvail = Number.isFinite(availableUsdt) ? parseFloat(availableUsdt.toFixed(4)) : 0;
+    const safeWallet = Number.isFinite(walletUsdt) ? parseFloat(walletUsdt.toFixed(4)) : safeAvail;
+    futuresWalletUsdtRef.current = safeWallet;
+    setFuturesWalletUsdt(safeWallet);
+    setPortfolio((prev) => {
+      if (Math.abs((prev.futuresUsdt ?? 0) - safeAvail) < 0.0001) return prev;
+      return {
+        ...prev,
+        futuresUsdt: safeAvail,
+      };
+    });
   }, []);
   const handleAIUpdatePortfolio = useCallback((incUsdt: number, incAsset: number, assetName?: string) => {
     const lowerAssetName = (assetName || "btc").toLowerCase();
@@ -1035,19 +1074,26 @@ export default function App() {
   const isLiveTrading = hasValidApiConnection && isLiveTradingSetting;
 
   // Real-time Futures Equity & Separated Primary Balance vs Margin Calculation
-  const totalFuturesPnl = futuresPositions.reduce((acc, p) => acc + (p.unrealizedPnl || 0), 0);
-  const usedFuturesMargin = parseFloat(
-    futuresPositions.reduce((acc, p) => acc + (p.margin || 0), 0).toFixed(4)
+  const totalFuturesPnl = futuresPositions.reduce(
+    (acc, p) => acc + (Number.isFinite(Number(p.unrealizedPnl)) ? Number(p.unrealizedPnl) : 0),
+    0,
   );
+  const usedFuturesMargin = parseFloat(
+    futuresPositions
+      .reduce((acc, p) => acc + (Number.isFinite(Number(p.margin)) ? Number(p.margin) : 0), 0)
+      .toFixed(4),
+  );
+  const safeFuturesUsdt = Number.isFinite(Number(portfolio?.futuresUsdt)) ? Number(portfolio.futuresUsdt) : 0;
+  const safeFuturesWallet = Number.isFinite(Number(futuresWalletUsdt)) ? Number(futuresWalletUsdt) : 0;
   const futuresPrimaryBalance = parseFloat(
     (
       apiConnection.isConnected && isLiveTrading
-        ? (futuresWalletUsdt > 0 ? futuresWalletUsdt : portfolio.futuresUsdt) + totalFuturesPnl
-        : portfolio.futuresUsdt + usedFuturesMargin + totalFuturesPnl
-    ).toFixed(4)
+        ? (safeFuturesWallet > 0 ? safeFuturesWallet : safeFuturesUsdt) + totalFuturesPnl
+        : safeFuturesUsdt + usedFuturesMargin + totalFuturesPnl
+    ).toFixed(4),
   );
-  const futuresAvailableMargin = parseFloat((portfolio.futuresUsdt ?? 0).toFixed(4));
-  const futuresEquity = parseFloat((portfolio.futuresUsdt + totalFuturesPnl).toFixed(4));
+  const futuresAvailableMargin = parseFloat(safeFuturesUsdt.toFixed(4));
+  const futuresEquity = parseFloat((safeFuturesUsdt + totalFuturesPnl).toFixed(4));
 
   // Toast notifications active storage
   const [toasts, setToasts] = useState<ToastNotification[]>([]);
@@ -2942,7 +2988,7 @@ export default function App() {
       setBalanceSyncError(null);
     }
     try {
-      const response = await fetch("/api/gateway/test", {
+      const response = await nativeApiFetch("/api/gateway/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2954,15 +3000,15 @@ export default function App() {
         }),
       });
 
+      const rawText = await response.text().catch(() => "");
+      let resData: any = {};
+      try {
+        resData = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        resData = { success: false, error: rawText ? rawText.slice(0, 120) : "" };
+      }
+
       if (response.ok) {
-        const contentType = response.headers.get("content-type") || "";
-        if (!contentType.includes("application/json")) {
-          const text = await response.text();
-          throw new Error(
-            "Server returned HTML instead of JSON: " + text.slice(0, 100),
-          );
-        }
-        const resData = await response.json();
         if (resData.futuresRateLimitedUntil) {
           gatewayRateLimitedUntilRef.current = Math.max(
             gatewayRateLimitedUntilRef.current,
@@ -3074,17 +3120,6 @@ export default function App() {
           }
         }
       } else {
-        const contentType = response.headers.get("content-type") || "";
-        let resData: any = {};
-        if (contentType.includes("application/json")) {
-          resData = await response.json().catch(() => ({}));
-        } else {
-          const t = await response.text();
-          throw new Error(
-            `Server returned HTTP ${response.status} with non-JSON format: ` +
-              t.substring(0, 100),
-          );
-        }
         const errText = (resData.error || "").toLowerCase();
         const isAuthError =
           response.status === 401 ||
@@ -6220,10 +6255,18 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 </div>
 
                 <div className="flex items-center gap-1.5 text-[10px]">
-                  <div className="flex items-center justify-center gap-1.5 px-2 py-1.5 border border-emerald-500/30 bg-emerald-500/10 rounded-lg font-bold text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.1)]">
-                    <Zap className="w-3 h-3 animate-pulse" />
+                  <div
+                    className={`flex items-center justify-center gap-1.5 px-2 py-1.5 border rounded-lg font-bold ${
+                      isLiveTrading && hasValidApiConnection
+                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.1)]"
+                        : "border-indigo-500/30 bg-indigo-500/10 text-indigo-300"
+                    }`}
+                  >
+                    <Zap className={`w-3 h-3 ${isLiveTrading && hasValidApiConnection ? "animate-pulse" : ""}`} />
                     <span>
-                      {lang === "ar" ? "محرك التداول: حقيقي ⚡" : "TRADING ENGINE: LIVE ⚡"}
+                      {isLiveTrading && hasValidApiConnection
+                        ? (lang === "ar" ? "محرك التداول: حقيقي ⚡" : "TRADING ENGINE: LIVE ⚡")
+                        : (lang === "ar" ? "محرك التداول: تجريبي 🧪" : "TRADING ENGINE: DEMO 🧪")}
                     </span>
                   </div>
 
@@ -6289,13 +6332,17 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   </span>
                   <span
                     className={`text-sm sm:text-base font-extrabold font-mono tracking-tight block mt-1 ${
-                      averageCumulativeRoi > 0
+                      (Number.isFinite(averageCumulativeRoi) ? averageCumulativeRoi : 0) > 0
                         ? "text-emerald-400"
-                        : "text-slate-300"
+                        : (Number.isFinite(averageCumulativeRoi) ? averageCumulativeRoi : 0) < 0
+                          ? "text-rose-400"
+                          : "text-slate-300"
                     }`}
                   >
-                    {averageCumulativeRoi >= 0 ? "+" : ""}
-                    {averageCumulativeRoi.toFixed(2)}%
+                    {(() => {
+                      const v = Number.isFinite(averageCumulativeRoi) ? averageCumulativeRoi : 0;
+                      return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
+                    })()}
                   </span>
                 </div>
                 <div className="p-2 rounded-lg bg-emerald-500/5 text-emerald-400">
@@ -6313,11 +6360,17 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   </span>
                   <span
                     className={`text-sm sm:text-base font-extrabold font-mono tracking-tight block mt-1 ${
-                      weightedBotRoi > 0 ? "text-emerald-400" : "text-slate-300"
+                      (Number.isFinite(weightedBotRoi) ? weightedBotRoi : 0) > 0
+                        ? "text-emerald-400"
+                        : (Number.isFinite(weightedBotRoi) ? weightedBotRoi : 0) < 0
+                          ? "text-rose-400"
+                          : "text-slate-300"
                     }`}
                   >
-                    {weightedBotRoi >= 0 ? "+" : ""}
-                    {weightedBotRoi.toFixed(2)}%
+                    {(() => {
+                      const v = Number.isFinite(weightedBotRoi) ? weightedBotRoi : 0;
+                      return `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`;
+                    })()}
                   </span>
                 </div>
                 <div className="p-2 rounded-lg bg-indigo-500/5 text-indigo-400">
@@ -6329,17 +6382,23 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
               <div className="bg-slate-950/40 border border-slate-850/60 p-3 rounded-xl flex items-center justify-between">
                 <div>
                   <span className="text-[10px] text-slate-400 font-black block">
-                    {lang === "ar"
-                      ? "إجمالي أرباح المحاكاة"
-                      : "Total Simulated Profits"}
+                    {isLiveTrading && hasValidApiConnection
+                      ? (lang === "ar" ? "أرباح البوتات الحية" : "Live Bot Profits")
+                      : (lang === "ar" ? "إجمالي أرباح المحاكاة" : "Total Simulated Profits")}
                   </span>
                   <span
                     className={`text-sm sm:text-base font-extrabold font-mono tracking-tight block mt-1 ${
-                      totalBotProfit > 0 ? "text-emerald-400" : "text-slate-300"
+                      (Number.isFinite(totalBotProfit) ? totalBotProfit : 0) > 0
+                        ? "text-emerald-400"
+                        : (Number.isFinite(totalBotProfit) ? totalBotProfit : 0) < 0
+                          ? "text-rose-400"
+                          : "text-slate-300"
                     }`}
                   >
-                    {totalBotProfit >= 0 ? "+" : ""}${totalBotProfit.toFixed(2)}{" "}
-                    USDT
+                    {(() => {
+                      const v = Number.isFinite(totalBotProfit) ? totalBotProfit : 0;
+                      return `${v >= 0 ? "+" : ""}$${Math.abs(v).toFixed(2)} USDT`;
+                    })()}
                   </span>
                 </div>
                 <div className="p-2 rounded-lg bg-amber-500/5 text-amber-400">
@@ -6347,14 +6406,16 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 </div>
               </div>
 
-              {/* Stat 4: Cap Allocation */}
+              {/* Stat 4: Real-time Synchronized Wallet Total (Spot + Futures) */}
               <div className="bg-slate-950/40 border border-slate-850/60 p-3 rounded-xl flex items-center justify-between">
                 <div>
                   <span className="text-[10px] text-slate-400 font-black block">
-                    {lang === "ar" ? "رأس المال المخصص" : "Allocated Capital"}
+                    {lang === "ar"
+                      ? `رصيد المحفظة (${totalBotInvestment > 0 ? `مخصص: $${totalBotInvestment.toLocaleString()}` : "Spot + Futures"})`
+                      : `Wallet Balance (${totalBotInvestment > 0 ? `Alloc: $${totalBotInvestment.toLocaleString()}` : "Spot + Futures"})`}
                   </span>
                   <span className="text-sm sm:text-base font-extrabold font-mono tracking-tight text-slate-100 block mt-1">
-                    ${totalBotInvestment.toLocaleString()} USDT
+                    ${((Number(portfolio?.usdt) || 0) + (Number(futuresPrimaryBalance) || 0)).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
                   </span>
                 </div>
                 <div className="p-2 rounded-lg bg-slate-800/40 text-slate-400">
@@ -6371,9 +6432,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                       : "Rebound Capture Rate"}
                   </span>
                   <span className="text-sm sm:text-base font-extrabold font-mono tracking-tight block mt-1 text-emerald-400">
-                    {Math.round(
-                      (reboundStats.captures / reboundStats.chances) * 100,
-                    )}
+                    {reboundStats.chances > 0
+                      ? Math.round((reboundStats.captures / reboundStats.chances) * 100)
+                      : 0}
                     %{" "}
                     <span className="text-[10px] text-slate-500 font-sans">
                       ({reboundStats.captures}/{reboundStats.chances})
@@ -6409,7 +6470,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   <span>
                     {lang === "ar" ? "البداية:" : "Start:"}{" "}
                     <strong className="text-slate-300">
-                      ${sparklineData[0]?.profit || "12.00"}
+                      ${(Number(sparklineData[0]?.profit) || 0).toFixed(2)}
                     </strong>
                   </span>
                   <span className="text-slate-700">|</span>
@@ -6499,6 +6560,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 positions={futuresPositions}
                 setPositions={setFuturesPositions}
                 onUpdatePortfolio={handleFuturesUpdatePortfolio}
+                onSyncFuturesBalances={handleSyncFuturesBalances}
                 onTriggerToast={handleTriggerToast}
                 apiConnection={apiConnection}
                 isLiveTrading={isLiveTrading}

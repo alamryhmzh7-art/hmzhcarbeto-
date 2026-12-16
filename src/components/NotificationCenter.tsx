@@ -257,9 +257,11 @@ export default function NotificationCenter({
               }
 
               // Dynamic localized descriptions 
+              const safeProfit = Number.isFinite(Number(n.profit)) ? Number(n.profit) : 0;
+              const profitStr = `${safeProfit >= 0 ? '+' : ''}${safeProfit.toFixed(2)}`;
               let detailedDesc = '';
               if (n.isVolatilityWarning) {
-                const percent = n.volatilityChange || 0;
+                const percent = Number.isFinite(Number(n.volatilityChange)) ? Number(n.volatilityChange) : 0;
                 detailedDesc = lang === 'ar' 
                   ? `وقع تحرك سعري حاد لزوج التداول ${n.symbol} بمعدل تغير بلغت قيمته ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% خلال أقل من 60 ثانية، مما تطلب معالجة فورية لحماية البوتات.`
                   : `A rapid volatility anomaly occurred on ${n.symbol} with a price movement of ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% in under 60 seconds, triggering real-time watch protocols.`;
@@ -268,13 +270,18 @@ export default function NotificationCenter({
                   ? `أمر إغلاق الطوارئ النشط تم تفعليه! تم تجميد كافة العمليات وإلغاء طلبات التبادل المفتوحة تفادياً للمخاطر.`
                   : `Active security recovery protocol initiated! Canceled all open orders and paused bot updates to manage capital drawdown.`;
               } else if (n.isMilestone) {
-                detailedDesc = lang === 'ar'
-                  ? `نجح زوج التداول ${n.symbol} في الوصول إلى أهداف الربح المحددة بنسبة ${n.milestonePercentage}% محققاً صافي عوائد إيجابية بمقدار +${n.profit?.toFixed(2)} USDT.`
-                  : `Trading bot successfully reached profit milestone target of ${n.milestonePercentage}% in trading ${n.symbol} securing net return of +$${n.profit?.toFixed(2)} USDT.`;
+                const hasPct = typeof n.milestonePercentage === 'number' && Number.isFinite(n.milestonePercentage);
+                detailedDesc = hasPct
+                  ? (lang === 'ar'
+                      ? `نجح زوج التداول ${n.symbol} في الوصول إلى أهداف الربح المحددة بنسبة ${n.milestonePercentage}% محققاً صافي عوائد إيجابية بمقدار ${profitStr} USDT.`
+                      : `Trading bot successfully reached profit milestone target of ${n.milestonePercentage}% in trading ${n.symbol} securing net return of ${profitStr} USDT.`)
+                  : (lang === 'ar'
+                      ? (n.aiExplanationAr || `تم تسجيل تحديث أو هدف صفقة لزوج ${n.symbol} (${profitStr} USDT).`)
+                      : (n.aiExplanationEn || `Recorded milestone update for ${n.symbol} (${profitStr} USDT).`));
               } else {
                 detailedDesc = lang === 'ar'
-                  ? `قام النظام بالتنفيذ التلقائي لمركز مستهدف جديد لزوج ${n.symbol} محققاً عوائد مضافة قيمتها +${n.profit?.toFixed(2)} USDT في رصيدك التراكمي.`
-                  : `Automated trading system triggered order resolution for ${n.symbol} capturing incremental balance surplus of +$${n.profit?.toFixed(2)} USDT.`;
+                  ? `قام النظام بالتنفيذ التلقائي لمركز مستهدف جديد لزوج ${n.symbol} محققاً عوائد مضافة قيمتها ${profitStr} USDT في رصيدك التراكمي.`
+                  : `Automated trading system triggered order resolution for ${n.symbol} capturing incremental balance surplus of ${profitStr} USDT.`;
               }
 
               const hasAI = n.aiExplanationAr || n.aiExplanationEn;

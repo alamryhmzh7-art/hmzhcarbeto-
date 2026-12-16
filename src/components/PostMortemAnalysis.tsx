@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { ShieldAlert, RefreshCw, BarChart3, AlertTriangle } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import Markdown from 'react-markdown';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 interface PostMortemProps {
   lang: 'ar' | 'en';
@@ -14,13 +15,14 @@ export const PostMortemAnalysis: React.FC<PostMortemProps> = ({ lang }) => {
   const runAnalysis = async () => {
     setLoading(true);
     try {
-      const response = await fetch('/api/bot/post-mortem', {
+      const response = await nativeApiFetch('/api/bot/post-mortem', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lang })
       });
-      const data = await response.json();
-      setAnalysis(data.analysis);
+      const raw = await response.text().catch(() => '');
+      const data = raw ? JSON.parse(raw) : {};
+      setAnalysis(data.analysis || null);
     } catch (error) {
       console.error('Post-mortem analysis failed', error);
     } finally {

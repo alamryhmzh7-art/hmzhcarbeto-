@@ -143,7 +143,15 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
               : isPriceAlert 
               ? (lang === 'ar' ? 'تنبيه مراقبة سعر فوري' : botName) 
               : toast.isMilestone
-              ? (lang === 'ar' ? `تجاوز العائد نسبة +${toast.milestonePercentage}%!` : `Net ROI crossed +${toast.milestonePercentage}% milestone!`)
+              ? (typeof toast.milestonePercentage === 'number' && Number.isFinite(toast.milestonePercentage)
+                  ? (lang === 'ar'
+                      ? `تجاوز العائد نسبة ${toast.milestonePercentage >= 0 ? '+' : ''}${toast.milestonePercentage}%!`
+                      : `Net ROI crossed ${toast.milestonePercentage >= 0 ? '+' : ''}${toast.milestonePercentage}% milestone!`)
+                  : toast.botId === 'mode-switch'
+                    ? (lang === 'ar' ? 'تحديث وضع التداول' : 'Trading Mode Updated')
+                    : (toast.aiExplanationAr || toast.aiExplanationEn)
+                      ? (lang === 'ar' ? 'تحديث ذكي للنظام والصفقات' : 'Smart Trade & System Update')
+                      : (lang === 'ar' ? 'تحقيق هدف ربح جديد!' : 'Profit Target Achieved!'))
               : botName}
           </h4>
 
@@ -158,7 +166,11 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
                 <div className="text-right">
                   <span className="text-[9px] text-rose-300 block">{lang === 'ar' ? 'معدل التغير < دقيقة' : 'Rate / min'}</span>
                   <span className="text-xs font-mono font-black text-rose-450" dir="ltr">
-                    {toast.volatilityChange && toast.volatilityChange > 0 ? '+' : ''}{toast.volatilityChange?.toFixed(2)}%
+                    {(() => {
+                      const vc = Number(toast.volatilityChange);
+                      const safeVc = Number.isFinite(vc) ? vc : 0;
+                      return `${safeVc > 0 ? '+' : ''}${safeVc.toFixed(2)}%`;
+                    })()}
                   </span>
                 </div>
               </div>
@@ -222,7 +234,13 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
               </div>
               <div className="pt-1.5 border-t border-indigo-900/20 flex justify-between items-center text-xs">
                 <span className="text-[10px] text-indigo-300">{lang === 'ar' ? 'العائد الفوري المكتسب' : 'Triggering Yield profit'}</span>
-                <span className="font-mono font-bold text-emerald-400">+{(toast.profit ?? 0).toFixed(2)} USDT</span>
+                <span className="font-mono font-bold text-emerald-400">
+                  {(() => {
+                    const pVal = Number(toast.profit);
+                    const safeP = Number.isFinite(pVal) ? pVal : 0;
+                    return `${safeP >= 0 ? '+' : ''}${safeP.toFixed(2)} USDT`;
+                  })()}
+                </span>
               </div>
             </div>
           ) : (
@@ -239,7 +257,11 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
                 <span className="text-[10px] text-slate-400 block text-right">{lang === 'ar' ? 'العائد الفوري' : 'USDT Earned'}</span>
                 <span className="text-xs font-mono font-extrabold text-emerald-400 flex items-center gap-1 justify-end">
                   <TrendingUp className="w-3.5 h-3.5 inline text-emerald-400" />
-                  +{(toast.profit ?? 0).toFixed(2)} USDT
+                  {(() => {
+                    const pVal = Number(toast.profit);
+                    const safeP = Number.isFinite(pVal) ? pVal : 0;
+                    return `${safeP >= 0 ? '+' : ''}${safeP.toFixed(2)} USDT`;
+                  })()}
                 </span>
               </div>
             </div>

@@ -27,6 +27,7 @@ import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot } from "../types";
 import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
+import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 
 interface FuturesTradingProps {
   lang: "ar" | "en";
@@ -35,6 +36,7 @@ interface FuturesTradingProps {
   positions: FuturesPosition[];
   setPositions: React.Dispatch<React.SetStateAction<FuturesPosition[]>>;
   onUpdatePortfolio?: (incUsdt: number, incBtc: number) => void;
+  onSyncFuturesBalances?: (availableUsdt: number, walletUsdt: number) => void;
   onTriggerToast?: (toast: any) => void;
   apiConnection?: ApiConnection;
   isLiveTrading?: boolean;
@@ -61,6 +63,7 @@ export default function FuturesTrading({
   positions,
   setPositions,
   onUpdatePortfolio,
+  onSyncFuturesBalances,
   onTriggerToast,
   apiConnection,
   isLiveTrading = false,
@@ -145,7 +148,20 @@ export default function FuturesTrading({
   onUpdatePortfolioRef.current = onUpdatePortfolio;
   allPairsRef.current = allPairs;
 
-  const activeUsdtBalance = liveBalance !== null ? liveBalance : portfolio.futuresUsdt;
+  const onSyncFuturesBalancesRef = useRef(onSyncFuturesBalances);
+  onSyncFuturesBalancesRef.current = onSyncFuturesBalances;
+
+  useEffect(() => {
+    if (!isLiveTrading || !apiConnection?.isConnected) {
+      setLiveBalance(null);
+      setLiveWalletBalance(null);
+    }
+  }, [isLiveTrading, apiConnection?.isConnected]);
+
+  const activeUsdtBalance =
+    liveBalance !== null && isLiveTrading && apiConnection?.isConnected
+      ? (Number.isFinite(Number(liveBalance)) ? Number(liveBalance) : 0)
+      : (Number.isFinite(Number(portfolio?.futuresUsdt)) ? Number(portfolio.futuresUsdt) : 0);
 
   const rateLimitedUntilRef = useRef<number>(0);
 
@@ -165,7 +181,7 @@ export default function FuturesTrading({
     }
     setLoadingPositions(true);
     try {
-      const response = await fetch("/api/gateway/futures/account", {
+      const response = await nativeApiFetch("/api/gateway/futures/account", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -177,23 +193,33 @@ export default function FuturesTrading({
         }),
       });
 
-      if (!response.ok) {
-        const contentType = response.headers.get("content-type") || "";
-        if (contentType.includes("application/json")) {
-          const errData = await response.json();
-          if (response.status === 429 && errData.bannedUntil) {
-            rateLimitedUntilRef.current = Number(errData.bannedUntil) || (Date.now() + 60000);
-          }
-          throw new Error(errData.error || `HTTP Error ${response.status}`);
-        } else {
-          throw new Error(`HTTP Error ${response.status}: Received non-JSON response from server.`);
-        }
+      const rawText = await response.text().catch(() => "");
+      let resData: any = {};
+      try {
+        resData = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        resData = {};
       }
 
-      const resData = await response.json();
+      if (!response.ok) {
+        if (response.status === 429 && resData.bannedUntil) {
+          rateLimitedUntilRef.current = Number(resData.bannedUntil) || (Date.now() + 60000);
+        }
+        throw new Error(resData.error || `HTTP Error ${response.status}`);
+      }
+
       if (resData.success) {
-        setLiveBalance(resData.availableBalance ?? resData.usdtBalance);
-        setLiveWalletBalance(resData.walletBalance ?? resData.usdtBalance);
+        const nextAvail = Number(resData.availableBalance ?? resData.usdtBalance);
+        const nextWallet = Number(resData.walletBalance ?? resData.usdtBalance);
+        if (Number.isFinite(nextAvail)) {
+          setLiveBalance(nextAvail);
+        }
+        if (Number.isFinite(nextWallet)) {
+          setLiveWalletBalance(nextWallet);
+        }
+        if (Number.isFinite(nextAvail) && Number.isFinite(nextWallet)) {
+          onSyncFuturesBalancesRef.current?.(nextAvail, nextWallet);
+        }
         
         // Track peak PnL for each position to handle the trailing retrace
         const rawPositions: FuturesPosition[] = resData.positions || [];

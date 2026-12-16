@@ -8,6 +8,7 @@ import {
 } from "firebase/auth";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
 import { ApiConnection } from "../types";
+import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 import {
   User,
   Lock,
@@ -289,7 +290,7 @@ export default function UserProfile({
     setSuccessMsg("");
 
     try {
-      const response = await fetch("/api/gateway/test", {
+      const response = await nativeApiFetch("/api/gateway/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

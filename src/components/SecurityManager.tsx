@@ -7,6 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { ApiConnection } from '../types';
 import { ARABIC_DICT } from '../utils/marketData';
 import { encryptForUser } from '../utils/crypto';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -133,7 +134,7 @@ export default function SecurityManager({
   const fetchOutboundIp = async () => {
     setLoadingIp(true);
     try {
-      const res = await fetch('/api/gateway/outbound-ip');
+      const res = await nativeApiFetch('/api/gateway/outbound-ip');
       if (res.ok) {
         const body = await res.json();
         if (body.success) {
@@ -314,7 +315,7 @@ export default function SecurityManager({
     }
 
     try {
-      const response = await fetch('/api/gateway/test', {
+      const response = await nativeApiFetch('/api/gateway/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -470,7 +471,7 @@ export default function SecurityManager({
         ? `🔔 <b>بوابة أمان التداول الهجين (Hamza Al-Moharif Emergency Portal)</b>\n\n✅ تم تفعيل اتصال البوت وتأمينه بنجاح!\n⏱️ تفاصيل الإرسال: <code>${new Date().toISOString()}</code>\n🔒 نظام الحماية: <b>نشط ويعمل بالكامل</b>`
         : `🔔 <b>Hybrid Bot Security Portal (Hamza Al-Moharif Emergency Portal)</b>\n\n✅ Bot connection has been initialized and secured successfully!\n⏱️ Dispatch time: <code>${new Date().toISOString()}</code>\n🔒 Protection Shield: <b>ACTIVE & FUNCTIONAL</b>`;
 
-      const response = await fetch('/api/telegram/send', {
+      const response = await nativeApiFetch('/api/telegram/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -522,7 +523,7 @@ export default function SecurityManager({
     setDiagnosticData(null);
 
     try {
-      const response = await fetch('/api/gateway/diagnose', {
+      const response = await nativeApiFetch('/api/gateway/diagnose', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ apiKey, apiSecret })

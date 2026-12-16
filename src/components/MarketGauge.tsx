@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect } from 'react';
 import { MarketPair, SentimentData } from '../types';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import { BrainCircuit, RefreshCw, AlertTriangle, HelpCircle, Flame, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -22,7 +23,7 @@ export default function MarketGauge({ lang, activePair }: MarketGaugeProps) {
     setLoading(true);
     setError(null);
     try {
-      const response = await fetch('/api/gemini/sentiment', {
+      const response = await nativeApiFetch('/api/gemini/sentiment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: activePair.symbol, lang }),

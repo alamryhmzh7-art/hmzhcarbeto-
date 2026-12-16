@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import { 
   ResponsiveContainer, 
   AreaChart, 
@@ -344,7 +345,7 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
     const pollServerRelay = async () => {
       if (!isCurrentEffect) return;
       try {
-        const resp = await fetch('/api/whale/live-feed');
+        const resp = await nativeApiFetch('/api/whale/live-feed');
         if (!isCurrentEffect) return;
         if (resp.ok) {
           const data = await resp.json();
@@ -643,7 +644,7 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
     setAiLoading(true);
     try {
       // Standard fetch call to the server endpoint we'll define or extend
-      const response = await fetch('/api/gemini/whale-analysis', {
+      const response = await nativeApiFetch('/api/gemini/whale-analysis', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json'

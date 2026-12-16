@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import { MessageSquare, X, Send, Bot, User, HelpCircle } from 'lucide-react';
 import { collection, addDoc, onSnapshot, query, orderBy, limit, serverTimestamp, setDoc, doc } from 'firebase/firestore';
 import { db, OperationType, handleFirestoreError, isFirestorePermissionError } from '../lib/firebase';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 export default function SupportBot({ lang, userId, owner }: { lang: 'ar'|'en', userId: string, owner: boolean }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -58,12 +59,13 @@ export default function SupportBot({ lang, userId, owner }: { lang: 'ar'|'en', u
 
     try {
       // Fetch AI response
-      const res = await fetch('/api/gemini/support', {
+      const res = await nativeApiFetch('/api/gemini/support', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: userMsg, lang })
       });
-      const data = await res.json();
+      const rawText = await res.text().catch(() => '');
+      const data = rawText ? JSON.parse(rawText) : {};
       
       let botResponse = data.reply || (lang === 'ar' ? 'لم استطع فهمك.' : 'Could not understand.');
       let escalated = data.escalated || false;
