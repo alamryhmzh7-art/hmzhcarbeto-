@@ -25,6 +25,8 @@ interface SecurityManagerProps {
   onUpdateConnection: (conn: Partial<ApiConnection>) => void;
   userData?: any;
   supportTargetUserId?: string | null;
+  isLiveTrading?: boolean;
+  onToggleLiveTrading?: (nextLive: boolean) => void;
 }
 
 const PRESET_AVATARS = [
@@ -42,6 +44,8 @@ export default function SecurityManager({
   onUpdateConnection,
   userData,
   supportTargetUserId,
+  isLiveTrading,
+  onToggleLiveTrading,
 }: SecurityManagerProps) {
   const d = ARABIC_DICT;
 
@@ -863,6 +867,49 @@ export default function SecurityManager({
                 </h3>
                 <Shield className="w-5 h-5 text-indigo-500 shrink-0" />
               </div>
+
+              {onToggleLiveTrading && (
+                <div
+                  className={`rounded-xl p-4 border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                    isLiveTrading && connection.isConnected
+                      ? 'bg-emerald-950/25 border-emerald-500/35'
+                      : 'bg-amber-950/20 border-amber-500/35'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="text-xs font-black flex items-center gap-2 text-slate-100">
+                      <Zap className={`w-4 h-4 ${isLiveTrading && connection.isConnected ? 'text-emerald-400 animate-pulse' : 'text-amber-400'}`} />
+                      <span>
+                        {isLiveTrading && connection.isConnected
+                          ? (lang === 'ar' ? 'الوضع الحالي: التداول الحقيقي نشط ⚡' : 'Current Mode: Live Trading Active ⚡')
+                          : connection.isConnected
+                            ? (lang === 'ar' ? 'الوضع الحالي: الوضع التجريبي الآمن 🧪' : 'Current Mode: Safe Paper Trading 🧪')
+                            : (lang === 'ar' ? 'الوضع الحالي: وضع المحاكاة (غير مربوط) 🧪' : 'Current Mode: Demo Mode (Unlinked) 🧪')}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      {connection.isConnected
+                        ? (isLiveTrading
+                            ? (lang === 'ar' ? 'تُنفذ الصفقات وتُزامن الأرصدة مباشرة من حسابك في المنصة.' : 'Orders & balances sync directly with your live exchange account.')
+                            : (lang === 'ar' ? 'مفاتيح الـ API مربوطة وجاهزة — يمكنك تفعيل التداول الحقيقي بضغطة زر.' : 'API keys are linked & ready — switch to Live Trading with one click.'))
+                        : (lang === 'ar' ? 'اربط مفاتيح الـ API أدناه ثم فعّل التداول الحقيقي.' : 'Link your API keys below to enable Live Trading.')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onToggleLiveTrading(!(Boolean(isLiveTrading) && Boolean(connection.isConnected)))}
+                    className={`px-4 py-2 rounded-xl text-xs font-black transition cursor-pointer shrink-0 shadow-md active:scale-95 ${
+                      isLiveTrading && connection.isConnected
+                        ? 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30'
+                        : 'bg-emerald-500 hover:bg-emerald-400 text-slate-950'
+                    }`}
+                  >
+                    {isLiveTrading && connection.isConnected
+                      ? (lang === 'ar' ? 'التبديل للوضع التجريبي 🧪' : 'Switch to Paper Mode 🧪')
+                      : (lang === 'ar' ? 'تفعيل التداول الحقيقي ⚡' : 'Activate Live Trading ⚡')}
+                  </button>
+                </div>
+              )}
 
               {/* Extreme Warning Area */}
               <div className="bg-rose-950/25 border border-rose-900/40 rounded-xl p-4" id="critical-withdrawal-warn">

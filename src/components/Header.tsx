@@ -48,6 +48,7 @@ export default function Header({
   futuresUsedMargin = 0,
   isConnected,
   isLiveTrading,
+  onToggleLiveTrading,
   balanceSyncError,
   futuresApiError,
   userData,
@@ -639,23 +640,46 @@ export default function Header({
                 <span>{lang === 'ar' ? 'تنبيه مزامنة' : 'Sync Alert'}</span>
               </button>
             )}
-            <div
-              className={`flex items-center px-2.5 py-1 rounded border ${
+            <button
+              type="button"
+              onClick={() => {
+                if (onToggleLiveTrading) {
+                  onToggleLiveTrading(!(isLiveTrading && isConnected));
+                } else if (!isConnected) {
+                  setActiveTab('security');
+                }
+              }}
+              title={
                 isLiveTrading && isConnected
-                  ? 'bg-emerald-500/10 border-emerald-500/30 shadow-[0_0_12px_rgba(16,185,129,0.1)]'
-                  : 'bg-indigo-500/10 border-indigo-500/30'
+                  ? (lang === 'ar' ? 'اضغط للتبديل إلى الوضع التجريبي الآمن' : 'Click to switch to Safe Paper Mode')
+                  : isConnected
+                    ? (lang === 'ar' ? 'اضغط لتفعيل التداول الحقيقي الآن' : 'Click to activate Live Trading now')
+                    : (lang === 'ar' ? 'اضغط لربط مفاتيح API وتفعيل التداول الحقيقي' : 'Click to link API keys & enable Live Trading')
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded border transition cursor-pointer active:scale-95 ${
+                isLiveTrading && isConnected
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/40 shadow-[0_0_12px_rgba(16,185,129,0.15)]'
+                  : isConnected
+                    ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 shadow-[0_0_12px_rgba(245,158,11,0.12)]'
+                    : 'bg-indigo-500/10 hover:bg-indigo-500/20 border-indigo-500/35'
               }`}
             >
               <span
                 className={`flex items-center gap-1.5 text-[10px] font-black uppercase tracking-tight leading-tight ${
-                  isLiveTrading && isConnected ? 'text-emerald-400' : 'text-indigo-300'
+                  isLiveTrading && isConnected
+                    ? 'text-emerald-400'
+                    : isConnected
+                      ? 'text-amber-300'
+                      : 'text-indigo-300'
                 }`}
               >
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     isLiveTrading && isConnected
                       ? 'bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.5)]'
-                      : 'bg-indigo-400'
+                      : isConnected
+                        ? 'bg-amber-400 animate-pulse'
+                        : 'bg-indigo-400'
                   }`}
                 />
                 <span>
@@ -665,8 +689,23 @@ export default function Header({
                       ? (lang === 'ar' ? 'الوضع التجريبي الآمن 🧪' : 'PAPER TRADING MODE 🧪')
                       : (lang === 'ar' ? 'وضع المحاكاة (غير مربوط) 🧪' : 'DEMO MODE (UNLINKED) 🧪')}
                 </span>
+                <span
+                  className={`text-[9px] px-1.5 py-0.5 rounded font-black ${
+                    isLiveTrading && isConnected
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : isConnected
+                        ? 'bg-emerald-500 text-slate-950'
+                        : 'bg-indigo-500/25 text-indigo-200'
+                  }`}
+                >
+                  {isLiveTrading && isConnected
+                    ? (lang === 'ar' ? 'تبديل' : 'Switch')
+                    : isConnected
+                      ? (lang === 'ar' ? 'تفعيل الحقيقي ⚡' : 'Go Live ⚡')
+                      : (lang === 'ar' ? 'ربط API' : 'Link API')}
+                </span>
               </span>
-            </div>
+            </button>
           </div>
         </div>
       </div>

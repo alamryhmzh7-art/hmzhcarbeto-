@@ -560,19 +560,9 @@ export default function App() {
 
   // Global Live vs Demo/Paper trading mode setting
   const [isLiveTradingSetting, setIsLiveTrading] = useState<boolean>(() => {
-    const savedMode = localStorage.getItem("almoharif_is_live_trading");
-    const savedConnRaw = localStorage.getItem("almoharif_api_connection");
-    let hasSavedConn = false;
-    if (savedConnRaw) {
-      try {
-        const parsed = JSON.parse(savedConnRaw);
-        hasSavedConn = Boolean(parsed?.isConnected && parsed?.apiKey && parsed?.apiSecret);
-      } catch {
-        hasSavedConn = false;
-      }
-    }
-    if (!hasSavedConn) return false;
-    return savedMode !== "false";
+    const forcedDemo = localStorage.getItem("almoharif_user_forced_demo");
+    if (forcedDemo === "true") return false;
+    return true;
   });
 
   useEffect(() => {
@@ -2090,6 +2080,12 @@ export default function App() {
           userData.config,
         );
         setApiConnection(restoredConn);
+        if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
+          if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
+            setIsLiveTrading(true);
+            setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
+          }
+        }
       }
       handleTriggerToast({
         id: `owner-fix-applied-${Date.now()}`,
@@ -2120,6 +2116,12 @@ export default function App() {
             userData.config,
           );
           setApiConnection(restoredConn);
+          if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
+            if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
+              setIsLiveTrading(true);
+              setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
+            }
+          }
         }
       }
     }
@@ -3174,6 +3176,9 @@ export default function App() {
       const isValidConn = Boolean(conn?.isConnected && conn?.apiKey && conn?.apiSecret);
 
       if (!nextLive) {
+        if (!supportTargetUserIdRef.current) {
+          localStorage.setItem("almoharif_user_forced_demo", "true");
+        }
         setIsLiveTrading(false);
         setFuturesApiError(null);
         setBalanceSyncError(null);
@@ -3220,6 +3225,9 @@ export default function App() {
         return;
       }
 
+      if (!supportTargetUserIdRef.current) {
+        localStorage.setItem("almoharif_user_forced_demo", "false");
+      }
       setIsLiveTrading(true);
       syncLiveBalances(false);
       handleTriggerToast({
@@ -6255,20 +6263,27 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 </div>
 
                 <div className="flex items-center gap-1.5 text-[10px]">
-                  <div
-                    className={`flex items-center justify-center gap-1.5 px-2 py-1.5 border rounded-lg font-bold ${
+                  <button
+                    type="button"
+                    onClick={() => handleToggleLiveTrading(!(isLiveTrading && hasValidApiConnection))}
+                    title={
                       isLiveTrading && hasValidApiConnection
-                        ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.1)]"
-                        : "border-indigo-500/30 bg-indigo-500/10 text-indigo-300"
+                        ? (lang === "ar" ? "اضغط للتبديل إلى الوضع التجريبي الآمن" : "Click to switch to Paper Trading Mode")
+                        : (lang === "ar" ? "اضغط لتفعيل وضع التداول الحقيقي" : "Click to switch to Live Trading Mode")
+                    }
+                    className={`flex items-center justify-center gap-1.5 px-2.5 py-1.5 border rounded-lg font-bold transition cursor-pointer active:scale-95 ${
+                      isLiveTrading && hasValidApiConnection
+                        ? "border-emerald-500/35 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.12)]"
+                        : "border-amber-500/35 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300"
                     }`}
                   >
                     <Zap className={`w-3 h-3 ${isLiveTrading && hasValidApiConnection ? "animate-pulse" : ""}`} />
                     <span>
                       {isLiveTrading && hasValidApiConnection
                         ? (lang === "ar" ? "محرك التداول: حقيقي ⚡" : "TRADING ENGINE: LIVE ⚡")
-                        : (lang === "ar" ? "محرك التداول: تجريبي 🧪" : "TRADING ENGINE: DEMO 🧪")}
+                        : (lang === "ar" ? "محرك التداول: تجريبي 🧪 (تفعيل الحقيقي)" : "ENGINE: DEMO 🧪 (Go Live)")}
                     </span>
-                  </div>
+                  </button>
 
                   <button
                     onClick={() => setToastsMuted(!toastsMuted)}
@@ -6655,9 +6670,18 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
                 }
                 setApiConnection((prev) => ({ ...prev, ...conn }));
+                if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
+                  if (!supportTargetUserIdRef.current) {
+                    localStorage.setItem("almoharif_user_forced_demo", "false");
+                  }
+                  setIsLiveTrading(true);
+                  setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
+                }
               }}
               userData={effectiveUserData}
               supportTargetUserId={supportTargetUserId}
+              isLiveTrading={isLiveTrading}
+              onToggleLiveTrading={handleToggleLiveTrading}
             />
           )}
 
