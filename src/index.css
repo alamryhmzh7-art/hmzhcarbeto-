@@ -1,9 +1,30 @@
-@import "tailwindcss";
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+@import "tailwindcss";
 
 @theme {
   --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --app-safe-top: max(var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px));
+  --app-safe-bottom: max(var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
+  --app-safe-left: max(var(--safe-area-inset-left, 0px), env(safe-area-inset-left, 0px));
+  --app-safe-right: max(var(--safe-area-inset-right, 0px), env(safe-area-inset-right, 0px));
+}
+
+.safe-header-padding {
+  padding-top: calc(0.625rem + var(--app-safe-top, 0px));
+  padding-bottom: 0.5rem;
+  padding-left: calc(0.75rem + var(--app-safe-left, 0px));
+  padding-right: calc(0.75rem + var(--app-safe-right, 0px));
+}
+
+.safe-screen-padding {
+  padding-top: calc(1rem + var(--app-safe-top, 0px));
+  padding-bottom: calc(1rem + var(--app-safe-bottom, 0px));
+  padding-left: calc(1rem + var(--app-safe-left, 0px));
+  padding-right: calc(1rem + var(--app-safe-right, 0px));
 }
 
 /* Base custom scrollbar */

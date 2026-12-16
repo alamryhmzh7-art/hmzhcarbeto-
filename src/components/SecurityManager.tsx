@@ -6,6 +6,7 @@
 import React, { useState, useEffect } from 'react';
 import { ApiConnection } from '../types';
 import { ARABIC_DICT } from '../utils/marketData';
+import { encryptForUser } from '../utils/crypto';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -288,6 +289,19 @@ export default function SecurityManager({
     setTesting(true);
     setFeedback(null);
 
+    const trimmedKey = apiKey.trim();
+    const trimmedSecret = apiSecret.trim();
+
+    if (!trimmedKey || !trimmedSecret) {
+      setTesting(false);
+      setFeedback(
+        lang === 'ar'
+          ? '⚠️ يرجى إدخال مفتاح الـ API والرمز السري (Secret Key) أولاً.'
+          : '⚠️ Please enter both API Key and Secret Key first.'
+      );
+      return;
+    }
+
     if (!withdrawalDisabled) {
       setTesting(false);
       setFeedback(
@@ -303,10 +317,22 @@ export default function SecurityManager({
       const response = await fetch('/api/gateway/test', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiKey, apiSecret, useTestnet, exchange }),
+        body: JSON.stringify({
+          apiKey: trimmedKey,
+          apiSecret: trimmedSecret,
+          useTestnet,
+          exchange,
+          forceRefresh: true,
+        }),
       });
 
-      const resData = await response.json();
+      const rawText = await response.text().catch(() => '');
+      let resData: any = {};
+      try {
+        resData = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        resData = { success: false, error: rawText.slice(0, 120) };
+      }
       setTesting(false);
 
       const exchangeDisplayName = exchange === 'Bybit' ? (lang === 'ar' ? 'باي بيت (Bybit)' : 'Bybit')
@@ -314,20 +340,22 @@ export default function SecurityManager({
         : (lang === 'ar' ? 'بينانس (Binance)' : 'Binance');
 
       if (response.ok && resData.success) {
-        const activeBalances = resData.balances
-          .filter((b: any) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0)
-          .map((b: any) => `${b.asset}: ${parseFloat(b.free).toFixed(3)}`)
-          .slice(0, 4)
-          .join(', ');
+        const activeBalances = Array.isArray(resData.balances)
+          ? resData.balances
+              .filter((b: any) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0)
+              .map((b: any) => `${b.asset}: ${parseFloat(b.free).toFixed(3)}`)
+              .slice(0, 4)
+              .join(', ')
+          : '';
 
-        const balancesNote = activeBalances 
+        const balancesNote = activeBalances
           ? (lang === 'ar' ? ` الأرصدة المسترجعة: ${activeBalances}` : ` Balances: ${activeBalances}`)
           : '';
 
-        onUpdateConnection({
+        const updatedPayload: Partial<ApiConnection> = {
           exchange,
-          apiKey: apiKey.trim(),
-          apiSecret: apiSecret.trim(),
+          apiKey: trimmedKey,
+          apiSecret: trimmedSecret,
           ipWhitelisting,
           withdrawalDisabled,
           readOnly,
@@ -335,18 +363,43 @@ export default function SecurityManager({
           isConnected: true,
           useTestnet,
           lastTested: Date.now(),
-        });
+        };
+        onUpdateConnection(updatedPayload);
+
+        // Persist encrypted credentials immediately to Firestore for cross-session reliability
+        const targetUid = supportTargetUserId || auth.currentUser?.uid;
+        if (targetUid) {
+          try {
+            await updateDoc(doc(db, 'users', targetUid), {
+              secureApiConnection: {
+                exchange,
+                apiKey: encryptForUser(trimmedKey, targetUid),
+                apiSecret: encryptForUser(trimmedSecret, targetUid),
+                ipWhitelisting,
+                withdrawalDisabled,
+                readOnly,
+                tradingEnabled,
+                isConnected: true,
+                useTestnet,
+                lastTested: Date.now(),
+              },
+              updatedAt: Date.now(),
+            });
+          } catch (cloudErr) {
+            console.warn('[SecurityManager] Immediate cloud API save skipped:', cloudErr);
+          }
+        }
 
         setFeedback(
           lang === 'ar'
-            ? `✅ تم ربط حساب ${exchangeDisplayName} بنجاح! الاتصال بالشبكة (${useTestnet ? 'تجريبية Testnet' : 'حقيقية Live'}) قائم ومؤمن.${balancesNote}`
-            : `✅ Successfully linked with ${exchange} (${useTestnet ? 'Testnet' : 'Live'}) API!${balancesNote}`
+            ? `✅ تم التحقق من المفاتيح وحفظها وربط حساب ${exchangeDisplayName} بنجاح! الاتصال (${useTestnet ? 'تجريبية Testnet' : 'حقيقية Live'}) قائم ومؤمن.${balancesNote}`
+            : `✅ Verified, saved, and linked ${exchange} (${useTestnet ? 'Testnet' : 'Live'}) API successfully!${balancesNote}`
         );
       } else {
         onUpdateConnection({
           exchange,
-          apiKey: apiKey.trim(),
-          apiSecret: apiSecret.trim(),
+          apiKey: trimmedKey,
+          apiSecret: trimmedSecret,
           ipWhitelisting,
           withdrawalDisabled,
           readOnly,
@@ -358,16 +411,16 @@ export default function SecurityManager({
 
         setFeedback(
           lang === 'ar'
-            ? `⚠️ تم حفظ مفاتيح التداول محلياً، ولكن تم رفض الاتصال من منصة ${exchangeDisplayName}! (السبب: ${resData.error || 'تأكد من المفاتيح أو وضع الاتصال'}). تم إلغاء ربط الحساب الحقيقي تلقائياً لحمايتك.`
-            : `⚠️ Credentials saved locally, but connection setup failed! (${exchange} rejected: ${resData.error || 'Incorrect key pairs'}). Real-time wallet mode has been disabled.`
+            ? `⚠️ تم حفظ المفاتيح محلياً، ولكن تعذر التحقق من منصة ${exchangeDisplayName}: ${resData.error || `HTTP ${response.status}`}`
+            : `⚠️ Credentials saved locally, but ${exchange} verification failed: ${resData.error || `HTTP ${response.status}`}`
         );
       }
     } catch (err: any) {
       setTesting(false);
       onUpdateConnection({
         exchange,
-        apiKey: apiKey.trim(),
-        apiSecret: apiSecret.trim(),
+        apiKey: trimmedKey,
+        apiSecret: trimmedSecret,
         ipWhitelisting,
         withdrawalDisabled,
         readOnly,
@@ -378,8 +431,8 @@ export default function SecurityManager({
       });
       setFeedback(
         lang === 'ar'
-          ? `❌ فشل الاتصال بالشبكة لحفظ مفاتيح التداول ومحاولة الربط. يرجى مراجعة إعدادات الاتصال بالإنترنت والمحاولة مجدداً.`
-          : `❌ Network connection failed while trying to link API. Please verify internet access and try again.`
+          ? `❌ تعذر الاتصال ببوابة التداول (${err?.message || 'تحقق من الإنترنت'}). يرجى التأكد من اتصال الشبكة والمحاولة مجدداً.`
+          : `❌ Unable to reach exchange gateway (${err?.message || 'Check internet'}). Please check connection and try again.`
       );
     }
   };

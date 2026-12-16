@@ -297,10 +297,17 @@ export default function UserProfile({
           apiSecret: binanceSecret.trim(),
           useTestnet: testnetMode,
           exchange: selectedExchange,
+          forceRefresh: true,
         }),
       });
 
-      const resData = await response.json();
+      const rawText = await response.text().catch(() => "");
+      let resData: any = {};
+      try {
+        resData = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        resData = { success: false, error: rawText.slice(0, 120) };
+      }
       setIsTestingApi(false);
 
       if (response.ok && resData.success) {

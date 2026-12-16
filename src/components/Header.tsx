@@ -228,7 +228,7 @@ export default function Header({
   }
 
   return (
-    <header className="sticky top-0 z-50 bg-slate-900 border-b border-slate-800 px-3 py-2 flex flex-col gap-2 pt-[env(safe-area-inset-top)]" id="app-header">
+    <header className="sticky top-0 z-50 bg-slate-900 border-b border-slate-800 safe-header-padding flex flex-col gap-2" id="app-header">
       {supportTargetUser && (
         <div
           className="max-w-7xl mx-auto w-full bg-amber-500/15 border border-amber-500/40 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
@@ -253,89 +253,28 @@ export default function Header({
           )}
         </div>
       )}
-      {/* Top Row: Logo, Stats, Core Controls */}
-      <div className="max-w-7xl mx-auto w-full flex items-center justify-between gap-3 flex-wrap md:flex-nowrap">
-        
-        <div className="flex items-center gap-3 shrink-0">
-          <div className="w-8 h-8 bg-emerald-500 rounded flex items-center justify-center font-black text-slate-950 text-base shadow-[0_0_12px_rgba(16,185,129,0.3)] select-none">
-            ح
-          </div>
-          <div className="hidden sm:block">
-            <h1 className="text-sm font-extrabold tracking-tight text-white flex items-center gap-1.5">
-              {lang === 'ar' ? 'تداول حمزه المحترف' : 'Hamza Al-Moharif'}
-              <span className="text-[9px] bg-indigo-950 text-indigo-400 font-mono px-1.5 py-0.5 rounded border border-indigo-900">PRO</span>
-            </h1>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap sm:flex-nowrap text-[10px] sm:text-xs shrink-0" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
-          {/* UTC Clock */}
-          <div className="hidden lg:flex font-mono text-slate-400 bg-slate-800 px-2 py-1 rounded border border-slate-700 items-center gap-1.5">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
-            {time}
-          </div>
-
-          {/* Balances */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-1.5 sm:gap-2">
-            <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 px-2 py-1 rounded font-mono group relative">
-              <Wallet className="w-3.5 h-3.5 text-emerald-500" />
-              <div className="flex flex-col">
-                <div className="flex items-center gap-1">
-                  <span className="text-white font-bold">{portfolio.usdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</span>
-                  <span className="text-slate-500 text-[9px]">USDT</span>
-                </div>
-                <div className="text-[8px] text-slate-400 -mt-0.5 font-bold">
-                  {lang === 'ar' ? 'المحفظة الفورية (Spot)' : 'Spot Wallet Balance'}
-                </div>
-              </div>
+      {/* Top Section: Brand + Controls Row, followed by Full-Width Balances & Status Row */}
+      <div className="max-w-7xl mx-auto w-full flex flex-col gap-2">
+        {/* Row 1: Brand Title & Utility Controls */}
+        <div className="w-full flex items-center justify-between gap-2 flex-wrap" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-8 h-8 bg-emerald-500 rounded flex items-center justify-center font-black text-slate-950 text-base shadow-[0_0_12px_rgba(16,185,129,0.3)] select-none shrink-0">
+              ح
             </div>
-
-            {/* Primary Balance on top, Margin separated below it */}
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/25 px-2 py-0.5 rounded font-mono shadow-[0_0_10px_rgba(16,185,129,0.05)]">
-                <Activity className="w-3 h-3 text-emerald-400 shrink-0" />
-                <div className="flex items-center justify-between gap-2 w-full">
-                  <span className="text-[9px] text-emerald-400/80 font-bold">
-                    {lang === 'ar' ? 'الرصيد الأساسي' : 'Primary Balance'}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <span className="text-emerald-400 font-bold text-[11px]">
-                      {(futuresPrimaryBalance ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
-                    </span>
-                    <span className="text-emerald-600 text-[9px]">USDT</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/25 px-2 py-0.5 rounded font-mono">
-                <Coins className="w-3 h-3 text-amber-400 shrink-0" />
-                <div className="flex items-center justify-between gap-2 w-full">
-                  <span className="text-[9px] text-amber-400/85 font-bold">
-                    {lang === 'ar' ? 'الهامش المتاح' : 'Margin'}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-amber-300 font-bold text-[11px]">
-                      {(futuresAvailableMargin ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
-                    </span>
-                    <span className="text-amber-500/80 text-[9px]">USDT</span>
-                    {futuresUsedMargin > 0 && (
-                      <span className="text-[8px] text-slate-400">
-                        ({lang === 'ar' ? 'محجوز' : 'Used'}: {futuresUsedMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
+            <div className="min-w-0">
+              <h1 className="text-xs sm:text-sm font-extrabold tracking-tight text-white flex items-center gap-1.5 flex-wrap leading-snug">
+                <span>{lang === 'ar' ? 'تداول حمزه المحترف' : 'Hamza Al-Moharif'}</span>
+                <span className="text-[9px] bg-indigo-950 text-indigo-400 font-mono px-1.5 py-0.5 rounded border border-indigo-900 shrink-0">PRO</span>
+              </h1>
             </div>
           </div>
 
-          {/* Modes Toggle - Fixed to Live */}
-          <div className="flex items-center bg-emerald-500/10 px-2.5 py-1.5 rounded border border-emerald-500/30 shrink-0 shadow-[0_0_12px_rgba(16,185,129,0.1)]">
-            <span className="flex items-center gap-1.5 text-[10px] font-black text-emerald-400 uppercase tracking-tight">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.5)]" />
-              {lang === 'ar' ? 'التداول الحقيقي نشط ⚡' : 'LIVE TRADING ACTIVE ⚡'}
-            </span>
-          </div>
+          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap text-[10px] sm:text-xs ms-auto">
+            {/* UTC Clock */}
+            <div className="hidden lg:flex font-mono text-slate-400 bg-slate-800 px-2 py-1 rounded border border-slate-700 items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse"></span>
+              {time}
+            </div>
 
           {/* Install App */}
           {!isAlreadyInstalled && (
@@ -429,8 +368,8 @@ export default function Header({
             {/* Floating Dropdown Log Panel */}
             {isNotificationsOpen && (
               <div 
-                className={`absolute mt-2 w-72 sm:w-80 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-3 z-50 overflow-hidden ${
-                  lang === 'ar' ? '-left-12 sm:left-0' : '-right-12 sm:right-0'
+                className={`absolute mt-2 w-72 max-w-[calc(100vw-1.5rem)] sm:w-80 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-3 z-50 overflow-hidden ${
+                  lang === 'ar' ? 'left-0' : 'right-0'
                 }`}
                 style={{ top: '100%' }}
                 id="header-notification-log-panel"
@@ -620,6 +559,71 @@ export default function Header({
               </button>
             </div>
           )}
+          </div>
+        </div>
+
+        {/* Row 2: Wallet Balances & Live Trading Status */}
+        <div className="w-full flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-slate-800/70 text-[10px] sm:text-xs" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+          <div className="flex flex-wrap items-stretch sm:items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
+            <div className="flex items-center gap-2 bg-slate-800 border border-slate-700 px-2.5 py-1 rounded font-mono min-w-0">
+              <Wallet className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <div className="flex flex-col min-w-0">
+                <div className="flex items-center gap-1 flex-wrap">
+                  <span className="text-white font-bold">{portfolio.usdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}</span>
+                  <span className="text-slate-500 text-[9px]">USDT</span>
+                </div>
+                <div className="text-[9px] text-slate-400 font-bold leading-tight">
+                  {lang === 'ar' ? 'المحفظة الفورية (Spot)' : 'Spot Wallet Balance'}
+                </div>
+              </div>
+            </div>
+
+            {/* Primary Balance & Available Margin */}
+            <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 min-w-0">
+              <div className="flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded font-mono shadow-[0_0_10px_rgba(16,185,129,0.05)]">
+                <Activity className="w-3 h-3 text-emerald-400 shrink-0" />
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[9px] text-emerald-400/90 font-bold whitespace-nowrap">
+                    {lang === 'ar' ? 'الرصيد الأساسي' : 'Primary Balance'}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <span className="text-emerald-400 font-bold text-[11px]">
+                      {(futuresPrimaryBalance ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                    </span>
+                    <span className="text-emerald-600 text-[9px]">USDT</span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 bg-amber-500/10 border border-amber-500/25 px-2.5 py-1 rounded font-mono">
+                <Coins className="w-3 h-3 text-amber-400 shrink-0" />
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-[9px] text-amber-400/90 font-bold whitespace-nowrap">
+                    {lang === 'ar' ? 'الهامش المتاح' : 'Margin'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-amber-300 font-bold text-[11px]">
+                      {(futuresAvailableMargin ?? futuresEquity).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                    </span>
+                    <span className="text-amber-500/80 text-[9px]">USDT</span>
+                    {futuresUsedMargin > 0 && (
+                      <span className="text-[8px] text-slate-400">
+                        ({lang === 'ar' ? 'محجوز' : 'Used'}: {futuresUsedMargin.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Modes Toggle - Fixed to Live */}
+          <div className="flex items-center bg-emerald-500/10 px-2.5 py-1 rounded border border-emerald-500/30 shadow-[0_0_12px_rgba(16,185,129,0.1)]">
+            <span className="flex items-center gap-1.5 text-[10px] font-black text-emerald-400 uppercase tracking-tight leading-tight">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_6px_rgba(16,185,129,0.5)] shrink-0" />
+              <span>{lang === 'ar' ? 'التداول الحقيقي نشط ⚡' : 'LIVE TRADING ACTIVE ⚡'}</span>
+            </span>
+          </div>
         </div>
       </div>
 

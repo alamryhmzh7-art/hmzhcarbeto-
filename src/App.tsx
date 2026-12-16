@@ -5441,7 +5441,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     };
 
     return (
-      <div className="min-h-[100dvh] w-full bg-slate-950 flex flex-col items-center justify-center p-4 sm:p-6 overflow-y-auto relative z-0 selection:bg-indigo-500 selection:text-white">
+      <div className="min-h-[100dvh] w-full bg-slate-950 flex flex-col items-center justify-center safe-screen-padding sm:p-6 overflow-y-auto relative z-0 selection:bg-indigo-500 selection:text-white">
         {/* Background Ambient Glow Effects */}
         <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-96 h-96 bg-indigo-600/15 rounded-full blur-3xl pointer-events-none" />
         <div className="absolute bottom-1/4 left-1/3 -translate-x-1/2 w-80 h-80 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none" />

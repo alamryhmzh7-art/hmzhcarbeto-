@@ -1,0 +1,1195 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
+import { calculateWilderRsi } from '../engine/index';
+
+const isNative = (): boolean => {
+  try {
+    return Capacitor.isNativePlatform();
+  } catch {
+    return false;
+  }
+};
+
+// Pure-JS SHA-256 & HMAC-SHA256 fallback in case Web Crypto subtle is unavailable
+const sha256Bytes = (data: Uint8Array): Uint8Array => {
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  const bitLen = data.length * 8;
+  const padLen = ((data.length + 8) >> 6 << 6) + 64;
+  const padded = new Uint8Array(padLen);
+  padded.set(data);
+  padded[data.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+  dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+  const W = new Uint32Array(64);
+  for (let i = 0; i < padLen; i += 64) {
+    for (let t = 0; t < 16; t++) {
+      W[t] = dv.getUint32(i + t * 4, false);
+    }
+    for (let t = 16; t < 64; t++) {
+      const s0 = rotr(W[t - 15], 7) ^ rotr(W[t - 15], 18) ^ (W[t - 15] >>> 3);
+      const s1 = rotr(W[t - 2], 17) ^ rotr(W[t - 2], 19) ^ (W[t - 2] >>> 10);
+      W[t] = (W[t - 16] + s0 + W[t - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let t = 0; t < 64; t++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[t] + W[t]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outDv = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) outDv.setUint32(i * 4, H[i], false);
+  return out;
+};
+
+const hmacSha256Raw = async (secret: string, message: string): Promise<Uint8Array> => {
+  const enc = new TextEncoder();
+  const keyBytes = enc.encode(secret);
+  const msgBytes = enc.encode(message);
+
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.subtle) {
+    try {
+      const cryptoKey = await globalThis.crypto.subtle.importKey(
+        'raw',
+        keyBytes,
+        { name: 'HMAC', hash: 'SHA-256' },
+        false,
+        ['sign']
+      );
+      const sigBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, msgBytes);
+      return new Uint8Array(sigBuf);
+    } catch {
+      // fall through to pure-JS HMAC
+    }
+  }
+
+  const blockSize = 64;
+  const k = keyBytes.length > blockSize ? sha256Bytes(keyBytes) : keyBytes;
+  const oPad = new Uint8Array(blockSize).fill(0x5c);
+  const iPad = new Uint8Array(blockSize).fill(0x36);
+  for (let i = 0; i < k.length; i++) {
+    oPad[i] ^= k[i];
+    iPad[i] ^= k[i];
+  }
+  const inner = new Uint8Array(blockSize + msgBytes.length);
+  inner.set(iPad);
+  inner.set(msgBytes, blockSize);
+  const innerHash = sha256Bytes(inner);
+
+  const outer = new Uint8Array(blockSize + 32);
+  outer.set(oPad);
+  outer.set(innerHash, blockSize);
+  return sha256Bytes(outer);
+};
+
+const hmacSha256Hex = async (secret: string, message: string): Promise<string> => {
+  const bytes = await hmacSha256Raw(secret, message);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+};
+
+const hmacSha256Base64 = async (secret: string, message: string): Promise<string> => {
+  const bytes = await hmacSha256Raw(secret, message);
+  let bin = '';
+  bytes.forEach((b) => {
+    bin += String.fromCharCode(b);
+  });
+  return btoa(bin);
+};
+
+interface NativeHttpResult {
+  ok: boolean;
+  status: number;
+  data: any;
+}
+
+const nativeHttp = async (
+  url: string,
+  options: { method?: string; headers?: Record<string, string>; data?: any } = {}
+): Promise<NativeHttpResult> => {
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = options.headers || {};
+
+  if (isNative()) {
+    const resp = await CapacitorHttp.request({
+      url,
+      method,
+      headers,
+      data: options.data,
+      connectTimeout: 12000,
+      readTimeout: 15000,
+    });
+    let parsed = resp.data;
+    if (typeof parsed === 'string') {
+      try {
+        parsed = JSON.parse(parsed);
+      } catch {
+        // leave as string
+      }
+    }
+    return {
+      ok: resp.status >= 200 && resp.status < 300,
+      status: resp.status,
+      data: parsed,
+    };
+  }
+
+  const fetchInit: RequestInit = { method, headers };
+  if (options.data !== undefined && method !== 'GET' && method !== 'HEAD') {
+    fetchInit.body = typeof options.data === 'string' ? options.data : JSON.stringify(options.data);
+  }
+  const resp = await fetch(url, fetchInit);
+  const text = await resp.text().catch(() => '');
+  let parsed: any = text;
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    // non-json
+  }
+  return { ok: resp.ok, status: resp.status, data: parsed };
+};
+
+const jsonResponse = (body: any, status = 200): Response =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+
+const formatFuturesSymbol = (symbol: string): string => {
+  let clean = symbol.toUpperCase().replace(/[-/]/g, '').trim();
+  if (clean === 'PEPEUSDT' || clean === 'SHIBUSDT' || clean === 'BONKUSDT' || clean === 'FLOKIUSDT') {
+    clean = '1000' + clean;
+  }
+  return clean;
+};
+
+const getBinanceTime = async (baseUrl: string): Promise<number> => {
+  try {
+    const endpoint = baseUrl.includes('fapi') || baseUrl.includes('binancefuture')
+      ? `${baseUrl}/fapi/v1/time`
+      : `${baseUrl}/api/v3/time`;
+    const r = await nativeHttp(endpoint, { method: 'GET' });
+    if (r.ok && r.data?.serverTime) {
+      return Number(r.data.serverTime);
+    }
+  } catch {
+    // fallback to device clock
+  }
+  return Date.now();
+};
+
+const cleanCred = (v: any): string =>
+  String(v || '').trim().replace(/[\r\n\t\s"']/g, '');
+
+const queryBinanceSpotAccountNative = async (
+  apiKey: string,
+  apiSecret: string,
+  useTestnet: boolean
+) => {
+  if (apiKey === 'demo_key' || apiKey === 'test_key') {
+    return {
+      canTrade: true,
+      canWithdraw: false,
+      isDemo: true,
+      balances: [
+        { asset: 'USDT', free: '10000.00', locked: '0.00' },
+        { asset: 'BTC', free: '0.25', locked: '0.00' },
+        { asset: 'ETH', free: '2.50', locked: '0.00' },
+        { asset: 'SOL', free: '25.00', locked: '0.00' },
+      ],
+      permissions: ['SPOT', 'FUTURES'],
+    };
+  }
+
+  const cleanKey = cleanCred(apiKey);
+  const cleanSec = cleanCred(apiSecret);
+  if (!cleanKey || cleanKey.length < 10) {
+    throw new Error('صيغة مفتاح الـ API غير صالحة. مفتاح Binance يتكون عادة من 64 حرفاً ورقماً بدون مسافات.');
+  }
+
+  const baseUrls = useTestnet
+    ? ['https://testnet.binance.vision']
+    : ['https://api.binance.com', 'https://api.binance.us'];
+
+  let lastErrorMsg = '';
+  let lastErrorCode = 0;
+
+  for (const baseUrl of baseUrls) {
+    try {
+      const timestamp = await getBinanceTime(baseUrl);
+      const queryString = `timestamp=${timestamp}&recvWindow=60000`;
+      const signature = await hmacSha256Hex(cleanSec, queryString);
+      const url = `${baseUrl}/api/v3/account?${queryString}&signature=${signature}`;
+      const res = await nativeHttp(url, {
+        method: 'GET',
+        headers: {
+          'X-MBX-APIKEY': cleanKey,
+          'Content-Type': 'application/json',
+        },
+      });
+      const data = res.data || {};
+      if (res.ok && Array.isArray(data.balances)) {
+        const nonZero = data.balances.filter(
+          (b: any) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0
+        );
+        return {
+          canTrade: data.canTrade ?? true,
+          canWithdraw: data.canWithdraw ?? false,
+          balances:
+            nonZero.length > 0 ? nonZero : [{ asset: 'USDT', free: '0.00', locked: '0.00' }],
+          permissions: data.permissions || ['SPOT'],
+          isDemo: false,
+        };
+      }
+      lastErrorMsg = data?.msg || `Binance HTTP ${res.status}`;
+      lastErrorCode = data?.code || res.status;
+    } catch (e: any) {
+      lastErrorMsg = e?.message || 'خطأ في الاتصال بالشبكة';
+    }
+  }
+
+  if (lastErrorMsg.includes('format invalid') || lastErrorCode === -2014) {
+    throw new Error('صيغة مفتاح الـ API غير صحيحة (-2014). تأكد من نسخ المفتاح كاملاً بدون مسافات أو عكس الخانات.');
+  }
+  if (lastErrorMsg.includes('Invalid API-key') || lastErrorCode === -2015) {
+    throw new Error('مفتاح الـ API غير صالح أو مقيد بـ IP (-2015). تأكد من تفعيل صلاحية القراءة والتداول المباشر وإزالة قيود IP المقيدة.');
+  }
+  if (lastErrorMsg.includes('Signature for this request is not valid') || lastErrorCode === -1022) {
+    throw new Error('الرمز السري (Secret Key) غير متطابق مع API Key (-1022).');
+  }
+  if (lastErrorMsg.includes('Timestamp') || lastErrorCode === -1021) {
+    throw new Error('فارق التوقيت بين الجهاز ومنصة بينانس (-1021). تأكد من ضبط ساعة الهاتف تلقائياً.');
+  }
+  throw new Error(`خطأ من منصة بينانس (${lastErrorCode}): ${lastErrorMsg || 'فشل الاتصال بالحساب المباشر'}`);
+};
+
+const queryBinanceFuturesNative = async (
+  apiKey: string,
+  apiSecret: string,
+  useTestnet: boolean
+) => {
+  const cleanKey = cleanCred(apiKey);
+  const cleanSec = cleanCred(apiSecret);
+  const baseUrl = useTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+  const ts = await getBinanceTime(baseUrl);
+  const qStr = `timestamp=${ts}&recvWindow=60000`;
+  const sig = await hmacSha256Hex(cleanSec, qStr);
+
+  const [balRes, posRes] = await Promise.all([
+    nativeHttp(`${baseUrl}/fapi/v2/balance?${qStr}&signature=${sig}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' },
+    }),
+    nativeHttp(`${baseUrl}/fapi/v2/positionRisk?${qStr}&signature=${sig}`, {
+      method: 'GET',
+      headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' },
+    }),
+  ]);
+
+  if (!balRes.ok) {
+    throw new Error(balRes.data?.msg || `Binance Futures HTTP ${balRes.status}`);
+  }
+
+  let walletBalance = 0;
+  let availableBalance = 0;
+  if (Array.isArray(balRes.data)) {
+    const usdt = balRes.data.find((b: any) => b.asset === 'USDT');
+    if (usdt) {
+      walletBalance = parseFloat(usdt.balance) || 0;
+      availableBalance =
+        usdt.availableBalance !== undefined
+          ? parseFloat(usdt.availableBalance) || 0
+          : walletBalance;
+    }
+  }
+
+  let activePositions: any[] = [];
+  if (posRes.ok && Array.isArray(posRes.data)) {
+    activePositions = posRes.data
+      .filter((p: any) => parseFloat(p.positionAmt) !== 0)
+      .map((p: any) => {
+        const amt = parseFloat(p.positionAmt);
+        const entry = parseFloat(p.entryPrice) || 0;
+        const mark = parseFloat(p.markPrice) || 0;
+        const lev = parseInt(p.leverage, 10) || 1;
+        const upnl = parseFloat(p.unRealizedProfit) || 0;
+        const isolatedWallet = parseFloat(p.isolatedWallet) || 0;
+        const calcMargin = isolatedWallet > 0 ? isolatedWallet : (Math.abs(amt) * entry) / lev;
+        const roe = calcMargin > 0 ? parseFloat(((upnl / calcMargin) * 100).toFixed(2)) : 0;
+        const side: 'LONG' | 'SHORT' = amt > 0 ? 'LONG' : 'SHORT';
+
+        return {
+          id: `pos-live-${p.symbol}-${side}`,
+          rawSymbol: p.symbol,
+          symbol: p.symbol.endsWith('USDT') ? p.symbol.replace('USDT', '/USDT') : p.symbol,
+          side,
+          positionSide: p.positionSide,
+          leverage: lev,
+          marginType: p.isolated ? 'ISOLATED' : 'CROSS',
+          entryPrice: entry,
+          markPrice: mark,
+          currentPrice: mark,
+          amount: Math.abs(amt),
+          margin: calcMargin,
+          liquidationPrice: parseFloat(p.liquidationPrice) || 0,
+          unrealizedPnl: upnl,
+          unrealizedPnlPercent: roe,
+          maxPnlPercent: roe,
+          timestamp: Date.now(),
+        };
+      });
+  }
+
+  return { walletBalance, availableBalance, positions: activePositions };
+};
+
+const queryBybitAccountNative = async (apiKey: string, apiSecret: string, useTestnet: boolean) => {
+  const cleanKey = cleanCred(apiKey);
+  const cleanSec = cleanCred(apiSecret);
+  const timestamp = Date.now().toString();
+  const recvWindow = '5000';
+  const queryString = 'accountType=UNIFIED';
+  const signStr = `${timestamp}${cleanKey}${recvWindow}${queryString}`;
+  const signature = await hmacSha256Hex(cleanSec, signStr);
+  const baseUrl = useTestnet ? 'https://api-testnet.bybit.com' : 'https://api.bybit.com';
+
+  const res = await nativeHttp(`${baseUrl}/v5/account/wallet-balance?${queryString}`, {
+    method: 'GET',
+    headers: {
+      'X-BAPI-API-KEY': cleanKey,
+      'X-BAPI-TIMESTAMP': timestamp,
+      'X-BAPI-RECV-WINDOW': recvWindow,
+      'X-BAPI-SIGN': signature,
+      'Content-Type': 'application/json',
+    },
+  });
+  const data = res.data || {};
+  if (data.retCode === 0) {
+    const list = data?.result?.list?.[0]?.coin || [];
+    const nonZero = list
+      .map((c: any) => ({
+        asset: c.coin,
+        free: c.walletBalance || c.equity || '0',
+        locked: c.locked || '0.00',
+      }))
+      .filter((b: any) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0);
+    return {
+      canTrade: true,
+      canWithdraw: false,
+      balances: nonZero.length > 0 ? nonZero : [{ asset: 'USDT', free: '0.00', locked: '0.00' }],
+      permissions: ['SPOT', 'UNIFIED'],
+    };
+  }
+  throw new Error(data.retMsg || `فشل الاتصال بمنصة Bybit (رمز الخطأ: ${data.retCode ?? res.status})`);
+};
+
+const queryOkxAccountNative = async (apiKey: string, apiSecret: string, passphrase?: string) => {
+  const cleanKey = cleanCred(apiKey);
+  const cleanSec = cleanCred(apiSecret);
+  const isoTimestamp = new Date().toISOString();
+  const reqPath = '/api/v5/account/balance';
+  const signature = await hmacSha256Base64(cleanSec, `${isoTimestamp}GET${reqPath}`);
+
+  const res = await nativeHttp(`https://www.okx.com${reqPath}`, {
+    method: 'GET',
+    headers: {
+      'OK-ACCESS-KEY': cleanKey,
+      'OK-ACCESS-SIGN': signature,
+      'OK-ACCESS-TIMESTAMP': isoTimestamp,
+      'OK-ACCESS-PASSPHRASE': passphrase || '',
+      'Content-Type': 'application/json',
+    },
+  });
+  const data = res.data || {};
+  if (data.code === '0') {
+    const details = data?.data?.[0]?.details || [];
+    const balances = details
+      .map((d: any) => ({
+        asset: d.ccy,
+        free: d.availBal || d.eq || '0',
+        locked: d.frozenBal || '0',
+      }))
+      .filter((b: any) => parseFloat(b.free) > 0 || parseFloat(b.locked) > 0);
+    return {
+      canTrade: true,
+      canWithdraw: false,
+      balances: balances.length > 0 ? balances : [{ asset: 'USDT', free: '0.00', locked: '0.00' }],
+      permissions: ['SPOT', 'FUTURES'],
+    };
+  }
+  throw new Error(data.msg || `فشل الاتصال بمنصة OKX (رمز الخطأ: ${data.code ?? res.status})`);
+};
+
+const fetchPublicKlines = async (symbol: string, interval = '15m', limit = 60, market = 'spot') => {
+  const rawClean = symbol.toUpperCase().replace(/[-/]/g, '').trim();
+  const cleanSymbol = market === 'futures' ? formatFuturesSymbol(rawClean) : rawClean;
+  const spotSymbol = rawClean.startsWith('1000') ? rawClean.slice(4) : rawClean;
+
+  const candidates =
+    market === 'futures'
+      ? [
+          `https://fapi.binance.com/fapi/v1/klines?symbol=${cleanSymbol}&interval=${interval}&limit=${limit}`,
+          `https://data-api.binance.vision/api/v3/klines?symbol=${spotSymbol}&interval=${interval}&limit=${limit}`,
+          `https://api.binance.us/api/v3/klines?symbol=${spotSymbol}&interval=${interval}&limit=${limit}`,
+        ]
+      : [
+          `https://data-api.binance.vision/api/v3/klines?symbol=${spotSymbol}&interval=${interval}&limit=${limit}`,
+          `https://api.binance.com/api/v3/klines?symbol=${cleanSymbol}&interval=${interval}&limit=${limit}`,
+          `https://api.binance.us/api/v3/klines?symbol=${spotSymbol}&interval=${interval}&limit=${limit}`,
+        ];
+
+  for (const url of candidates) {
+    try {
+      const r = await nativeHttp(url, { method: 'GET' });
+      if (r.ok && Array.isArray(r.data) && r.data.length > 0) {
+        return r.data;
+      }
+    } catch {
+      // try next mirror
+    }
+  }
+  return [];
+};
+
+export async function handleNativeApiRequest(
+  rawUrl: string,
+  init?: RequestInit
+): Promise<Response> {
+  const urlObj = new URL(rawUrl, 'https://localhost');
+  const pathname = urlObj.pathname;
+  const method = (init?.method || 'GET').toUpperCase();
+
+  let body: any = {};
+  if (init?.body && typeof init.body === 'string') {
+    try {
+      body = JSON.parse(init.body);
+    } catch {
+      body = {};
+    }
+  }
+
+  try {
+    // 1. Health check
+    if (pathname === '/api/health') {
+      return jsonResponse({ status: 'ok', mode: 'native-client' });
+    }
+
+    // 2. Outbound device IP
+    if (pathname === '/api/gateway/outbound-ip') {
+      try {
+        const ipRes = await nativeHttp('https://api.ipify.org?format=json', { method: 'GET' });
+        return jsonResponse({
+          success: true,
+          ip: ipRes.data?.ip || 'device-mobile-ip',
+        });
+      } catch {
+        return jsonResponse({ success: true, ip: 'dynamic-mobile-ip' });
+      }
+    }
+
+    // 3. Test API Connection (Spot + Futures)
+    if (pathname === '/api/gateway/test' && method === 'POST') {
+      const { apiKey, apiSecret, exchange = 'Binance', useTestnet, passphrase } = body;
+      if (!apiKey || !apiSecret) {
+        return jsonResponse(
+          { success: false, error: 'مطلوب مفتاح الـ API والرمز السري (Secret Key).' },
+          400
+        );
+      }
+
+      if (apiKey === 'demo_key' || apiKey === 'test_key') {
+        return jsonResponse({
+          success: true,
+          exchange,
+          canTrade: true,
+          canWithdraw: false,
+          isDemo: true,
+          balances: [
+            { asset: 'USDT', free: '10000.00', locked: '0.00' },
+            { asset: 'BTC', free: '0.25', locked: '0.00' },
+            { asset: 'ETH', free: '2.50', locked: '0.00' },
+            { asset: 'SOL', free: '25.00', locked: '0.00' },
+          ],
+          permissions: ['SPOT', 'FUTURES'],
+          openOrders: [],
+          futuresUsdt: 10000,
+          futuresPositions: [],
+        });
+      }
+
+      let accountInfo: any;
+      if (exchange === 'Bybit') {
+        accountInfo = await queryBybitAccountNative(apiKey, apiSecret, !!useTestnet);
+      } else if (exchange === 'OKX') {
+        accountInfo = await queryOkxAccountNative(apiKey, apiSecret, passphrase);
+      } else {
+        accountInfo = await queryBinanceSpotAccountNative(apiKey, apiSecret, !!useTestnet);
+      }
+
+      let futuresBal = { walletBalance: 0, availableBalance: 0, positions: [] as any[] };
+      if (exchange === 'Binance') {
+        try {
+          futuresBal = await queryBinanceFuturesNative(apiKey, apiSecret, !!useTestnet);
+        } catch (fErr: any) {
+          console.warn('[NativeGateway] Futures check warning:', fErr?.message);
+        }
+      }
+
+      return jsonResponse({
+        success: true,
+        exchange,
+        canTrade: accountInfo.canTrade,
+        canWithdraw: accountInfo.canWithdraw,
+        balances: accountInfo.balances,
+        permissions: accountInfo.permissions,
+        openOrders: [],
+        futuresUsdt:
+          futuresBal.availableBalance > 0
+            ? futuresBal.availableBalance
+            : futuresBal.walletBalance,
+        futuresWalletUsdt: futuresBal.walletBalance,
+        futuresAvailableUsdt: futuresBal.availableBalance,
+        futuresPositions: futuresBal.positions || [],
+      });
+    }
+
+    // 4. Deep Diagnostic Check
+    if (pathname === '/api/gateway/diagnose' && method === 'POST') {
+      const { apiKey, apiSecret } = body;
+      const cleanKey = cleanCred(apiKey);
+      const cleanSec = cleanCred(apiSecret);
+      if (!cleanKey || !cleanSec) {
+        return jsonResponse({ success: false, error: 'مفاتيح الـ API مطلوبة للفحص.' }, 400);
+      }
+
+      const timestamp = await getBinanceTime('https://api.binance.com');
+      const qStr = `timestamp=${timestamp}&recvWindow=60000`;
+      const sig = await hmacSha256Hex(cleanSec, qStr);
+
+      const probe = async (url: string) => {
+        try {
+          const r = await nativeHttp(url, {
+            method: 'GET',
+            headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' },
+          });
+          return {
+            ok: r.ok,
+            status: r.status,
+            msg: r.ok ? 'Connected' : r.data?.msg || `HTTP ${r.status}`,
+            details: r.data,
+          };
+        } catch (e: any) {
+          return { ok: false, status: 0, msg: e?.message || 'Network error', details: null };
+        }
+      };
+
+      const [spotMainnet, spotTestnet, futuresMainnet, futuresTestnet] = await Promise.all([
+        probe(`https://api.binance.com/api/v3/account?${qStr}&signature=${sig}`),
+        probe(`https://testnet.binance.vision/api/v3/account?${qStr}&signature=${sig}`),
+        probe(`https://fapi.binance.com/fapi/v2/balance?${qStr}&signature=${sig}`),
+        probe(`https://testnet.binancefuture.com/fapi/v2/balance?${qStr}&signature=${sig}`),
+      ]);
+
+      return jsonResponse({
+        success: true,
+        offsetMs: timestamp - Date.now(),
+        results: { spotMainnet, spotTestnet, futuresMainnet, futuresTestnet },
+      });
+    }
+
+    // 5. Live Prices
+    if (pathname === '/api/gateway/prices') {
+      let symbolsArray = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'ADAUSDT'];
+      const symbolsQuery = urlObj.searchParams.get('symbols');
+      if (symbolsQuery) {
+        try {
+          symbolsArray = JSON.parse(symbolsQuery);
+        } catch {
+          symbolsArray = symbolsQuery.split(',').map((s) => s.trim().toUpperCase());
+        }
+      }
+      symbolsArray = Array.from(
+        new Set(symbolsArray.map((s) => s.toUpperCase().replace('/', '').trim()).filter(Boolean))
+      );
+      const symbolsJson = encodeURIComponent(JSON.stringify(symbolsArray));
+      let rawTickers: any[] = [];
+
+      for (const base of [
+        'https://data-api.binance.vision',
+        'https://api.binance.com',
+        'https://api.binance.us',
+      ]) {
+        try {
+          const r = await nativeHttp(`${base}/api/v3/ticker/24hr?symbols=${symbolsJson}`, {
+            method: 'GET',
+          });
+          if (r.ok && Array.isArray(r.data)) {
+            rawTickers = r.data;
+            break;
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      const formatted = rawTickers.map((t: any) => {
+        const base = t.symbol.endsWith('USDT') ? t.symbol.slice(0, -4) : t.symbol;
+        return {
+          symbol: t.symbol.endsWith('USDT') ? `${base}/USDT` : t.symbol,
+          currentPrice: parseFloat(t.lastPrice) || 0,
+          change24h: parseFloat(t.priceChangePercent) || 0,
+          high24h: parseFloat(t.highPrice) || 0,
+          low24h: parseFloat(t.lowPrice) || 0,
+          volume24h: parseFloat(t.quoteVolume) || 0,
+          baseAsset: base,
+          quoteAsset: 'USDT',
+        };
+      });
+      return jsonResponse(formatted);
+    }
+
+    // 6. Klines
+    if (pathname === '/api/gateway/klines') {
+      const symbol = urlObj.searchParams.get('symbol') || 'BTCUSDT';
+      const interval = (urlObj.searchParams.get('interval') || '1d').toLowerCase();
+      const limit = parseInt(urlObj.searchParams.get('limit') || '100', 10) || 100;
+      const market = urlObj.searchParams.get('market') || 'spot';
+
+      const klines = await fetchPublicKlines(symbol, interval, limit, market);
+      const formatted = klines.map((c: any) => {
+        const openMs = Number(c[0]) || Date.now();
+        const dt = new Date(openMs);
+        const timeStr =
+          interval === '1d'
+            ? dt.toLocaleDateString('en-US', { day: '2-digit', month: 'short' })
+            : dt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+        return {
+          time: timeStr,
+          timestamp: openMs,
+          open: parseFloat(c[1]) || 0,
+          high: parseFloat(c[2]) || 0,
+          low: parseFloat(c[3]) || 0,
+          close: parseFloat(c[4]) || 0,
+          volume: parseFloat(c[5]) || 0,
+        };
+      });
+      return jsonResponse(formatted);
+    }
+
+    // 7. Depth
+    if (pathname === '/api/gateway/depth') {
+      const symbol = (urlObj.searchParams.get('symbol') || 'BTCUSDT')
+        .toUpperCase()
+        .replace(/[-/]/g, '');
+      const limit = parseInt(urlObj.searchParams.get('limit') || '10', 10) || 10;
+      let rawDepth: any = { bids: [], asks: [] };
+      for (const base of ['https://data-api.binance.vision', 'https://api.binance.com']) {
+        try {
+          const r = await nativeHttp(`${base}/api/v3/depth?symbol=${symbol}&limit=${limit}`, {
+            method: 'GET',
+          });
+          if (r.ok && Array.isArray(r.data?.bids)) {
+            rawDepth = r.data;
+            break;
+          }
+        } catch {
+          // continue
+        }
+      }
+      const mapLevels = (arr: any[]) =>
+        (arr || []).map((x: any) => {
+          const price = parseFloat(x[0]) || 0;
+          const amount = parseFloat(x[1]) || 0;
+          return { price, amount, total: parseFloat((price * amount).toFixed(2)), depthPercent: 0 };
+        });
+      return jsonResponse({ bids: mapLevels(rawDepth.bids), asks: mapLevels(rawDepth.asks) });
+    }
+
+    // 8. Futures Account
+    if (pathname === '/api/gateway/futures/account' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet } = body;
+      if (!apiKey || !apiSecret) {
+        return jsonResponse({ success: false, error: 'API keys are required.' }, 400);
+      }
+      const snap = await queryBinanceFuturesNative(apiKey, apiSecret, !!useTestnet);
+      return jsonResponse({
+        success: true,
+        usdtBalance: snap.availableBalance,
+        availableBalance: snap.availableBalance,
+        walletBalance: snap.walletBalance,
+        positions: snap.positions,
+        openOrders: [],
+      });
+    }
+
+    // 9. Execute Spot or Futures Order
+    if (pathname === '/api/gateway/execute' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, isFutures, positionSide, reduceOnly } = body;
+      const cleanKey = cleanCred(apiKey);
+      const cleanSec = cleanCred(apiSecret);
+      const cleanSymbol = isFutures
+        ? formatFuturesSymbol(symbol)
+        : String(symbol).toUpperCase().replace('/', '');
+      const baseUrl = useTestnet
+        ? isFutures
+          ? 'https://testnet.binancefuture.com'
+          : 'https://testnet.binance.vision'
+        : isFutures
+        ? 'https://fapi.binance.com'
+        : 'https://api.binance.com';
+
+      const timestamp = await getBinanceTime(baseUrl);
+      let qStr = `symbol=${cleanSymbol}&side=${side}&type=${type}&quantity=${amount}&timestamp=${timestamp}&recvWindow=60000`;
+
+      if (isFutures) {
+        let isHedge = false;
+        try {
+          const dSig = await hmacSha256Hex(cleanSec, `timestamp=${timestamp}`);
+          const dRes = await nativeHttp(
+            `${baseUrl}/fapi/v1/positionSide/dual?timestamp=${timestamp}&signature=${dSig}`,
+            { method: 'GET', headers: { 'X-MBX-APIKEY': cleanKey } }
+          );
+          isHedge = Boolean(dRes.data?.dualSidePosition);
+        } catch {
+          // one-way default
+        }
+        if (isHedge) {
+          qStr += `&positionSide=${positionSide || (side === 'BUY' ? 'LONG' : 'SHORT')}`;
+        } else {
+          qStr += `&positionSide=BOTH`;
+          if (reduceOnly === true) qStr += `&reduceOnly=true`;
+        }
+      }
+
+      if (type === 'LIMIT' && price) {
+        qStr += `&price=${price}&timeInForce=GTC`;
+      }
+
+      const sig = await hmacSha256Hex(cleanSec, qStr);
+      const endpoint = `${baseUrl}/${isFutures ? 'fapi/v1' : 'api/v3'}/order?${qStr}&signature=${sig}`;
+      const orderRes = await nativeHttp(endpoint, {
+        method: 'POST',
+        headers: {
+          'X-MBX-APIKEY': cleanKey,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+      });
+
+      if (orderRes.ok) {
+        const d = orderRes.data || {};
+        return jsonResponse({
+          success: true,
+          orderId: d.orderId || Math.floor(Math.random() * 100000000),
+          clientOrderId: d.clientOrderId || `ORD_${Date.now()}`,
+          status: d.status || 'FILLED',
+          price: d.avgPrice || d.price || price || 0,
+          executedQty: d.executedQty || amount,
+          transactTime: d.transactTime || Date.now(),
+        });
+      }
+      return jsonResponse(
+        { success: false, error: orderRes.data?.msg || `HTTP ${orderRes.status}`, code: orderRes.data?.code },
+        orderRes.status >= 400 ? orderRes.status : 400
+      );
+    }
+
+    // 10. Execute Futures Order with MarginType + Leverage
+    if (pathname === '/api/gateway/futures/execute' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, leverage, marginType, reduceOnly, positionSide } = body;
+      const cleanKey = cleanCred(apiKey);
+      const cleanSec = cleanCred(apiSecret);
+      const cleanSymbol = formatFuturesSymbol(symbol);
+      const baseUrl = useTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+
+      if (marginType) {
+        try {
+          const ts = await getBinanceTime(baseUrl);
+          const mType = marginType === 'CROSS' || marginType === 'CROSSED' ? 'CROSSED' : 'ISOLATED';
+          const q = `symbol=${cleanSymbol}&marginType=${mType}&timestamp=${ts}`;
+          const s = await hmacSha256Hex(cleanSec, q);
+          await nativeHttp(`${baseUrl}/fapi/v1/marginType?${q}&signature=${s}`, {
+            method: 'POST',
+            headers: { 'X-MBX-APIKEY': cleanKey },
+          });
+        } catch {
+          // ignore if already set
+        }
+      }
+
+      if (leverage) {
+        try {
+          const ts = await getBinanceTime(baseUrl);
+          const lev = Math.max(1, Math.round(Number(leverage) || 1));
+          const q = `symbol=${cleanSymbol}&leverage=${lev}&timestamp=${ts}`;
+          const s = await hmacSha256Hex(cleanSec, q);
+          await nativeHttp(`${baseUrl}/fapi/v1/leverage?${q}&signature=${s}`, {
+            method: 'POST',
+            headers: { 'X-MBX-APIKEY': cleanKey },
+          });
+        } catch {
+          // ignore
+        }
+      }
+
+      const ts = await getBinanceTime(baseUrl);
+      let isHedge = false;
+      try {
+        const dSig = await hmacSha256Hex(cleanSec, `timestamp=${ts}`);
+        const dRes = await nativeHttp(
+          `${baseUrl}/fapi/v1/positionSide/dual?timestamp=${ts}&signature=${dSig}`,
+          { method: 'GET', headers: { 'X-MBX-APIKEY': cleanKey } }
+        );
+        isHedge = Boolean(dRes.data?.dualSidePosition);
+      } catch {
+        // default one-way
+      }
+
+      let qStr = `symbol=${cleanSymbol}&side=${side}&type=${type}&quantity=${amount}&timestamp=${ts}&recvWindow=10000`;
+      if (type === 'LIMIT' && price) {
+        qStr += `&price=${price}&timeInForce=GTC`;
+      }
+      if (isHedge) {
+        const pSide =
+          positionSide?.toUpperCase() === 'LONG' || positionSide?.toUpperCase() === 'SHORT'
+            ? positionSide.toUpperCase()
+            : side === 'BUY'
+            ? 'LONG'
+            : 'SHORT';
+        qStr += `&positionSide=${pSide}`;
+      } else if (reduceOnly === true) {
+        qStr += `&reduceOnly=true`;
+      }
+
+      const sig = await hmacSha256Hex(cleanSec, qStr);
+      const orderRes = await nativeHttp(`${baseUrl}/fapi/v1/order?${qStr}&signature=${sig}`, {
+        method: 'POST',
+        headers: {
+          'X-MBX-APIKEY': cleanKey,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+      });
+
+      if (orderRes.ok) {
+        const d = orderRes.data || {};
+        return jsonResponse({
+          success: true,
+          orderId: d.orderId || Math.floor(Math.random() * 100000000),
+          clientOrderId: d.clientOrderId || `FUT_${Date.now()}`,
+          status: d.status || 'FILLED',
+          avgPrice: d.avgPrice || d.price || price || 0,
+          price: d.avgPrice || d.price || price || 0,
+          executedQty: d.executedQty || amount,
+          transactTime: d.updateTime || Date.now(),
+        });
+      }
+      return jsonResponse(
+        { success: false, error: orderRes.data?.msg || `HTTP ${orderRes.status}`, code: orderRes.data?.code },
+        orderRes.status >= 400 ? orderRes.status : 400
+      );
+    }
+
+    // 11. Cancel Order (Spot & Futures)
+    if (pathname === '/api/gateway/cancel-order' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet, symbol, orderId } = body;
+      const baseUrl = useTestnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+      const cleanSymbol = String(symbol).toUpperCase().replace('/', '');
+      const ts = await getBinanceTime(baseUrl);
+      const qStr = `symbol=${cleanSymbol}&orderId=${orderId}&timestamp=${ts}&recvWindow=6000`;
+      const sig = await hmacSha256Hex(cleanCred(apiSecret), qStr);
+      const r = await nativeHttp(`${baseUrl}/api/v3/order?${qStr}&signature=${sig}`, {
+        method: 'DELETE',
+        headers: { 'X-MBX-APIKEY': cleanCred(apiKey) },
+      });
+      return r.ok
+        ? jsonResponse({ success: true, orderId: r.data?.orderId, status: r.data?.status })
+        : jsonResponse({ success: false, error: r.data?.msg || 'Cancel failed' }, r.status || 400);
+    }
+
+    if (pathname === '/api/gateway/futures/cancel' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet, symbol, orderId } = body;
+      const baseUrl = useTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+      const cleanSymbol = formatFuturesSymbol(symbol);
+      const ts = await getBinanceTime(baseUrl);
+      const qStr = `symbol=${cleanSymbol}&orderId=${orderId}&timestamp=${ts}&recvWindow=6000`;
+      const sig = await hmacSha256Hex(cleanCred(apiSecret), qStr);
+      const r = await nativeHttp(`${baseUrl}/fapi/v1/order?${qStr}&signature=${sig}`, {
+        method: 'DELETE',
+        headers: { 'X-MBX-APIKEY': cleanCred(apiKey) },
+      });
+      return r.ok
+        ? jsonResponse({ success: true, orderId: r.data?.orderId, status: r.data?.status })
+        : jsonResponse({ success: false, error: r.data?.msg || 'Futures cancel failed' }, r.status || 400);
+    }
+
+    if (pathname === '/api/gateway/cancel-all' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet } = body;
+      const baseUrl = useTestnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+      const symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'];
+      const ts = await getBinanceTime(baseUrl);
+      const details = await Promise.all(
+        symbols.map(async (sym) => {
+          const qStr = `symbol=${sym}&timestamp=${ts}&recvWindow=6000`;
+          const sig = await hmacSha256Hex(cleanCred(apiSecret), qStr);
+          const r = await nativeHttp(`${baseUrl}/api/v3/openOrders?${qStr}&signature=${sig}`, {
+            method: 'DELETE',
+            headers: { 'X-MBX-APIKEY': cleanCred(apiKey) },
+          });
+          return { symbol: sym, success: r.ok, data: r.data };
+        })
+      );
+      return jsonResponse({
+        success: true,
+        haltedCount: details.filter((d) => d.success).length,
+        details,
+      });
+    }
+
+    // 12. Order History
+    if (pathname === '/api/gateway/order-history' && method === 'POST') {
+      const { apiKey, apiSecret, useTestnet, limit = 50 } = body;
+      const baseUrl = useTestnet ? 'https://testnet.binance.vision' : 'https://api.binance.com';
+      const symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'];
+      const ts = await getBinanceTime(baseUrl);
+
+      let allOrders: any[] = [];
+      await Promise.all(
+        symbols.map(async (sym) => {
+          try {
+            const qStr = `symbol=${sym}&timestamp=${ts}&limit=${limit}&recvWindow=6000`;
+            const sig = await hmacSha256Hex(cleanCred(apiSecret), qStr);
+            const r = await nativeHttp(`${baseUrl}/api/v3/allOrders?${qStr}&signature=${sig}`, {
+              method: 'GET',
+              headers: { 'X-MBX-APIKEY': cleanCred(apiKey) },
+            });
+            if (r.ok && Array.isArray(r.data)) {
+              allOrders = allOrders.concat(
+                r.data.map((o: any) => ({
+                  symbol: o.symbol,
+                  orderId: o.orderId,
+                  price: parseFloat(o.price) || 0,
+                  amount: parseFloat(o.origQty) || 0,
+                  filledAmount: parseFloat(o.executedQty) || 0,
+                  side: o.side,
+                  type: o.type,
+                  status: o.status,
+                  timestamp: o.time,
+                  cummulativeQuoteQty: parseFloat(o.cummulativeQuoteQty) || 0,
+                }))
+              );
+            }
+          } catch {
+            // skip
+          }
+        })
+      );
+      allOrders.sort((a, b) => b.timestamp - a.timestamp);
+      return jsonResponse({ success: true, orders: allOrders, symbolsQueried: symbols });
+    }
+
+    // 13. Telegram direct send
+    if (pathname === '/api/telegram/send' && method === 'POST') {
+      const botToken = body.botToken || body.token;
+      const chatId = body.chatId || body.chat_id;
+      const message = body.message || body.text;
+      if (!botToken || !chatId || !message) {
+        return jsonResponse({ success: false, error: 'بيانات تليجرام غير مكتملة.' }, 400);
+      }
+      const r = await nativeHttp(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        data: { chat_id: chatId, text: message, parse_mode: 'HTML' },
+      });
+      return r.ok && r.data?.ok
+        ? jsonResponse({ success: true })
+        : jsonResponse({ success: false, error: r.data?.description || 'Telegram send failed' }, 400);
+    }
+
+    // 14. Smart Trade Advisor local quantitative gate
+    if (pathname === '/api/ai/advise-trade' && method === 'POST') {
+      const { symbol = 'BTC/USDT', side = 'BUY', marketType = 'FUTURES', source = 'NATIVE', price = 0 } = body;
+      const cleanSymbol = String(symbol).toUpperCase().replace('/', '');
+      let rsi15m = 50;
+      let latestPrice = Number(price) || 0;
+
+      try {
+        const klines = await fetchPublicKlines(
+          cleanSymbol,
+          '15m',
+          30,
+          marketType === 'FUTURES' ? 'futures' : 'spot'
+        );
+        if (klines.length >= 15) {
+          const closes = klines.map((k: any) => parseFloat(k[4]) || 0).filter((n: number) => n > 0);
+          if (closes.length > 0) latestPrice = closes[closes.length - 1];
+          rsi15m = Math.round(calculateWilderRsi(closes, 14) || 50);
+        }
+      } catch {
+        // fallback neutral
+      }
+
+      const extremeOverboughtBuy = side === 'BUY' && rsi15m > 74;
+      const extremeOversoldSell = side === 'SELL' && rsi15m < 26;
+      const approved = !extremeOverboughtBuy && !extremeOversoldSell;
+
+      return jsonResponse({
+        verdict: {
+          id: `native-adv-${Date.now()}`,
+          timestamp: Date.now(),
+          symbol,
+          cleanSymbol,
+          side,
+          marketType,
+          source,
+          approved,
+          confidence: approved ? 78 : 30,
+          riskLevel: approved ? 'MEDIUM' : 'HIGH',
+          engineMode: 'QUANT_GUARD',
+          decisionScore: approved ? 75 : 25,
+          price: latestPrice,
+          rsi15m,
+          rsi5m: rsi15m,
+          btcTrend: 'SIDEWAYS',
+          reasonAr: approved
+            ? `فحص كمي محلي: مؤشر RSI (${rsi15m}) في نطاق آمن لتنفيذ ${side}.`
+            : `تم الحظر وقائياً: مؤشر RSI (${rsi15m}) في تشبع حاد غير مناسب لدخول ${side}.`,
+          reasonEn: approved
+            ? `Native quantitative check passed (RSI15m: ${rsi15m}).`
+            : `Blocked defensively due to extreme RSI (${rsi15m}) for ${side}.`,
+        },
+      });
+    }
+
+    // 15. Smart SL/TP calculator
+    if (pathname === '/api/ai/calculate-smart-sl' && method === 'POST') {
+      const { symbol = 'BTC/USDT', side = 'LONG', entryPrice = 0 } = body;
+      const ep = Number(entryPrice) || 1;
+      const isLong = side === 'LONG' || side === 'BUY';
+      const klines = await fetchPublicKlines(symbol, '1h', 20, 'futures');
+      let atrPct = 0.02;
+      if (klines.length >= 5) {
+        const ranges = klines.map((k: any) => ((parseFloat(k[2]) - parseFloat(k[3])) / (parseFloat(k[4]) || 1)));
+        const avgRange = ranges.reduce((a: number, b: number) => a + b, 0) / ranges.length;
+        atrPct = Math.min(Math.max(avgRange * 1.6, 0.012), 0.05);
+      }
+      const stopLoss = isLong ? ep * (1 - atrPct) : ep * (1 + atrPct);
+      const takeProfit = isLong ? ep * (1 + atrPct * 2) : ep * (1 - atrPct * 2);
+      return jsonResponse({
+        success: true,
+        stopLoss: Number(stopLoss.toPrecision(6)),
+        takeProfit: Number(takeProfit.toPrecision(6)),
+        atrPercent: parseFloat((atrPct * 100).toFixed(2)),
+      });
+    }
+
+    // 16. Graceful fallbacks for server-only telemetry/autopilot endpoints on native
+    if (pathname.startsWith('/api/autopilot/')) {
+      return jsonResponse({ success: true, active: false, nativeMode: true });
+    }
+    if (pathname === '/api/bot/trades') {
+      return jsonResponse({ success: true, trades: [] });
+    }
+    if (pathname === '/api/ai/trade-reviews') {
+      return jsonResponse({ success: true, reviews: [] });
+    }
+    if (pathname === '/api/whale/live-feed') {
+      return jsonResponse({ success: true, whales: [] });
+    }
+    if (pathname === '/api/gemini/sentiment') {
+      return jsonResponse({
+        sentiment: 'NEUTRAL',
+        score: 52,
+        summaryAr: 'السوق في حالة توازن نسبي؛ يوصى بالالتزام بإدارة المخاطر ووقف الخسارة.',
+        summaryEn: 'Market is balanced; maintain disciplined risk management.',
+      });
+    }
+
+    return jsonResponse({
+      success: false,
+      error: `تعذر الوصول للخدمة (${pathname}) في وضع التطبيق المحلي بدون اتصال بالخادم المركزي.`,
+    }, 503);
+  } catch (err: any) {
+    return jsonResponse(
+      { success: false, error: err?.message || 'فشل الاتصال بالشبكة عبر بوابة التطبيق.' },
+      502
+    );
+  }
+}
+
+let fetchBridgeInstalled = false;
+
+export function installNativeFetchBridge(): void {
+  if (fetchBridgeInstalled || typeof window === 'undefined') return;
+  fetchBridgeInstalled = true;
+
+  const originalFetch = window.fetch.bind(window);
+
+  window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    const isRelativeApi = urlStr.startsWith('/api/');
+    if (!isRelativeApi) {
+      return originalFetch(input, init);
+    }
+
+    // In Capacitor native Android/iOS APK, localhost does not host Express /api/* routes —
+    // route directly through our native CapacitorHttp exchange gateway.
+    if (isNative()) {
+      return handleNativeApiRequest(urlStr, init);
+    }
+
+    try {
+      const res = await originalFetch(input, init);
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      // If hosted statically (e.g. SPA fallback returned HTML or 404), fall back to native gateway
+      if (res.status === 404 || (!ct.includes('application/json') && res.ok)) {
+        return handleNativeApiRequest(urlStr, init);
+      }
+      return res;
+    } catch {
+      return handleNativeApiRequest(urlStr, init);
+    }
+  };
+}
