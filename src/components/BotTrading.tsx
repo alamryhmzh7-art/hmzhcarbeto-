@@ -55,19 +55,9 @@ const RsiSpectrumTooltip = React.memo(({ active, payload, lang }: any) => {
 });
 
 const FalconSweepArm = React.memo(() => {
-  const [radialSweepAngle, setRadialSweepAngle] = useState<number>(0);
-
-  useEffect(() => {
-    const sweepInterval = setInterval(() => {
-      setRadialSweepAngle(prev => (prev + 3) % 360);
-    }, 45);
-    return () => clearInterval(sweepInterval);
-  }, []);
-
   return (
     <div
-      className="absolute top-1/2 left-1/2 w-24 h-1 bg-gradient-to-l from-amber-500/60 to-transparent origin-left"
-      style={{ transform: `rotate(${radialSweepAngle}deg) translate(-100%, -50%)` }}
+      className="absolute top-1/2 left-1/2 w-24 h-0.5 bg-gradient-to-l from-amber-400/50 to-transparent origin-left animate-[spin_8s_linear_infinite]"
     />
   );
 });
@@ -238,25 +228,21 @@ export default function BotTrading({
     try {
       if (!symbol || typeof symbol !== 'string') return 50;
       const safeChange = typeof change24h === 'number' && !isNaN(change24h) ? change24h : 0;
-      let baseRsi = 50 + (safeChange * 3.8);
-      const hash = symbol.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0);
-      const wave = Math.sin((Date.now() / 15000) + hash) * 4.5;
-      baseRsi += wave;
+      const baseRsi = 50 + (safeChange * 3.8);
       return Math.min(Math.max(Math.round(baseRsi), 14), 86);
-    } catch (e) {
+    } catch {
       return 50;
     }
   };
 
-  const getVolatility = (symbol: string, change24h: number = 0) => {
+  const getVolatility = (symbol: string, change24h: number = 0, high24h?: number, low24h?: number) => {
     try {
       if (!symbol || typeof symbol !== 'string') return 3.5;
       const safeChange = typeof change24h === 'number' && !isNaN(change24h) ? change24h : 0;
-      const hash = symbol.split('').reduce((acc, c) => acc + c.charCodeAt(0), 0);
-      const baseVol = Math.abs(safeChange) * 1.25 + 1.1;
-      const waveByTime = Math.sin((Date.now() / 25000) + hash) * 0.35;
-      return parseFloat(Math.min(Math.max(baseVol + waveByTime, 0.6), 18.2).toFixed(2));
-    } catch (e) {
+      const rangePct = high24h && low24h && low24h > 0 ? ((high24h - low24h) / low24h) * 100 : 0;
+      const baseVol = rangePct > 0 ? rangePct * 0.45 + Math.abs(safeChange) * 0.4 : Math.abs(safeChange) * 1.25 + 1.1;
+      return parseFloat(Math.min(Math.max(baseVol, 0.6), 18.2).toFixed(2));
+    } catch {
       return 3.5;
     }
   };
@@ -273,7 +259,7 @@ export default function BotTrading({
         const volume24h = typeof coin.volume24h === 'number' && !isNaN(coin.volume24h) ? coin.volume24h : 0;
 
         const rsi = getLiveRsi(symbol, change24h);
-        const vol = getVolatility(symbol, change24h);
+        const vol = getVolatility(symbol, change24h, coin.high24h, coin.low24h);
         
         let recBotType: BotType = 'GRID';
         let recommendation = '';
@@ -2587,9 +2573,8 @@ export default function BotTrading({
                   <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
                     <div className="flex items-center gap-3">
                       <div className="relative flex items-center justify-center">
-                        <span className="absolute inline-flex h-5 w-5 rounded-full bg-indigo-500/30 opacity-75 animate-ping" />
-                        <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-indigo-500 flex items-center justify-center animate-pulse">
-                          <Activity className="w-2.5 h-2.5 text-white" />
+                        <span className="relative inline-flex rounded-full h-5 w-5 bg-indigo-500/90 flex items-center justify-center">
+                          <Activity className="w-3 h-3 text-white" />
                         </span>
                       </div>
                       <div className="text-right">
@@ -2715,7 +2700,7 @@ export default function BotTrading({
                                   
                                   {/* Dynamic High Confidence Visual Badge */}
                                   {item.isHighConfidence && (
-                                    <span className="text-[8.5px] font-black px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-350 border border-emerald-500/30 animate-pulse flex items-center gap-0.5 shadow-sm">
+                                    <span className="text-[8.5px] font-black px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-350 border border-emerald-500/30 flex items-center gap-0.5 shadow-sm">
                                       <Sparkles className="w-2.5 h-2.5 text-emerald-400" />
                                       <span>{lang === 'ar' ? 'ثقة عالية' : 'High Conf.'} ({item.confidenceScore}%)</span>
                                     </span>
@@ -2759,7 +2744,7 @@ export default function BotTrading({
                                 <span className={`font-bold flex items-center gap-1 text-[9.5px] ${
                                   isOversold ? 'text-cyan-400' : isOverbought ? 'text-orange-400' : 'text-indigo-400'
                                 }`}>
-                                  <Sparkles className="w-3.5 h-3.5 text-amber-400 animate-pulse shrink-0" />
+                                  <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                                   <span className="whitespace-nowrap">{item.recommendation}</span>
                                 </span>
                               </div>
@@ -2848,25 +2833,24 @@ export default function BotTrading({
                   <div className="w-44 h-44 rounded-full border border-dashed border-amber-500/15 flex items-center justify-center relative">
                     <div className="w-32 h-32 rounded-full border border-amber-500/20 flex items-center justify-center relative">
                       <div className="w-20 h-20 rounded-full border border-amber-500/30 flex items-center justify-center relative">
-                        <div className="w-2.5 h-2.5 rounded-full bg-amber-500 animate-ping absolute" />
-                        <div className="w-1.5 h-1.5 rounded-full bg-amber-400 absolute" />
+                        <div className="w-2 h-2 rounded-full bg-amber-400 absolute" />
                       </div>
                     </div>
 
                     {/* Sweep Line */}
                     <FalconSweepArm />
                     
-                    {/* Glowing prey targets on radar map */}
-                    <span className="absolute top-8 left-12 w-2 h-2 rounded-full bg-cyan-400 animate-pulse" title="BTC" />
-                    <span className="absolute bottom-10 right-14 w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" title="SOL" />
-                    <span className="absolute top-24 right-6 w-1.5 h-1.5 rounded-full bg-orange-400 animate-pulse" title="ETH" />
+                    {/* Target markers on radar map */}
+                    <span className="absolute top-8 left-12 w-2 h-2 rounded-full bg-cyan-400" title="BTC" />
+                    <span className="absolute bottom-10 right-14 w-2.5 h-2.5 rounded-full bg-emerald-400" title="SOL" />
+                    <span className="absolute top-24 right-6 w-1.5 h-1.5 rounded-full bg-orange-400" title="ETH" />
                   </div>
 
                   {/* Airspace telemetry overlay */}
                   <div className="absolute bottom-2 left-3 right-3 flex justify-between items-center text-[9px] font-mono text-slate-500">
                     <span>ALT: 24,000 FT</span>
                     <span className="text-amber-500 flex items-center gap-1">
-                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                       HAMZA FALCON SCANNER LIVE
                     </span>
                   </div>
@@ -2912,7 +2896,7 @@ export default function BotTrading({
                           <span className="text-xs font-black font-mono text-emerald-400 text-right block" dir="ltr">{activeEagleHunt.signalStrength}%</span>
                         </div>
                         <div className="flex items-center gap-1 bg-amber-500/10 px-2 py-1 rounded text-[9px] text-amber-300 font-bold">
-                          <Crosshair className="w-3 h-3 text-amber-400 animate-spin" />
+                          <Crosshair className="w-3 h-3 text-amber-400" />
                           <span>{lang === 'ar' ? 'تتبع القفل' : 'LOCK'}</span>
                         </div>
                       </div>
@@ -2955,11 +2939,11 @@ export default function BotTrading({
               <div className="bg-slate-950/80 border border-slate-900 rounded-xl p-4 space-y-3.5 shadow-inner">
                 <div className="flex justify-between items-center border-b border-slate-900 pb-2">
                   <span className="text-[10px] font-black text-slate-400 flex items-center gap-1.5 font-mono">
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
                     FALCON_QUANT_RADAR_LOGS // {new Date().toLocaleDateString('ar-EG')}
                   </span>
                   <span className="text-[10px] text-slate-500 flex items-center gap-1">
-                    <Compass className="w-3.5 h-3.5 text-slate-400 animate-pulse" />
+                    <Compass className="w-3.5 h-3.5 text-slate-400" />
                     {lang === 'ar' ? 'سماء تداول بينانس مفتوحة' : 'Binance Airspace Clear'}
                   </span>
                 </div>

@@ -53,10 +53,10 @@ export interface FirestoreErrorInfo {
 const app = initializeApp(firebaseConfig);
 const databaseId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
 
-// Use auto-detected long-polling (Firebase SDK default) so modern browsers stream
-// cleanly while falling back to long-polling only when proxies require it.
+// Force HTTP long-polling in browser/WebView environments so proxies, iframes,
+// and mobile networks do not fail WebChannel streaming with [code=unavailable].
 const firestoreSettings: FirestoreSettings = {
-  experimentalAutoDetectLongPolling: true,
+  ...(typeof window !== 'undefined' ? { experimentalForceLongPolling: true } : {}),
   ignoreUndefinedProperties: true,
 };
 
@@ -108,16 +108,27 @@ export function handleFirestoreError(
 }
 
 async function testConnection() {
+  if (typeof window === 'undefined') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+
   try {
     await auth.authStateReady().catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 350));
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      await new Promise((resolve) => setTimeout(resolve, 2500));
+    const msg =
+      error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
+    if (msg.includes('the client is offline') || msg.includes('unavailable')) {
+      await new Promise((resolve) => setTimeout(resolve, 3500));
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       try {
         await getDocFromServer(doc(db, 'test', 'connection'));
       } catch (retryError) {
-        if (retryError instanceof Error && retryError.message.includes('the client is offline')) {
+        const retryMsg =
+          retryError instanceof Error
+            ? retryError.message.toLowerCase()
+            : String(retryError).toLowerCase();
+        if (retryMsg.includes('the client is offline')) {
           console.error('Please check your Firebase configuration.');
         }
       }

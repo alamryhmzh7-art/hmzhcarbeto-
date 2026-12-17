@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { ARABIC_DICT, INITIAL_PAIRS } from '../utils/marketData';
 import { 
@@ -72,6 +72,10 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   });
   const [tradeReviews, setTradeReviews] = useState<SmartAdvisorVerdict[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState<boolean>(false);
+  const [isVolDropdownOpen, setIsVolDropdownOpen] = useState<boolean>(false);
+  const [volOrderSymbols, setVolOrderSymbols] = useState<string[]>([]);
+  const lastVolOrderRefreshRef = useRef<number>(0);
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     try {
@@ -80,6 +84,13 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
       // ignore storage quota
     }
   }, [messages]);
+
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages, loading]);
 
   useEffect(() => {
     try {
@@ -101,8 +112,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
     }
   }, [selectedSymbol]);
 
-  const fetchTradeReviews = useCallback(async () => {
-    setReviewsLoading(true);
+  const fetchTradeReviews = useCallback(async (isManual = false) => {
+    if (isManual) setReviewsLoading(true);
     try {
       const resp = await nativeApiFetch('/api/ai/trade-reviews');
       if (resp.ok) {
@@ -115,13 +126,13 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
     } catch {
       // ignore transient poll failure
     } finally {
-      setReviewsLoading(false);
+      if (isManual) setReviewsLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchTradeReviews();
-    const timer = setInterval(fetchTradeReviews, 10000);
+    fetchTradeReviews(false);
+    const timer = setInterval(() => fetchTradeReviews(false), 12000);
     return () => clearInterval(timer);
   }, [fetchTradeReviews]);
 
@@ -160,19 +171,52 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
 
   // Process pairs to calculate real high-fidelity Volatility rating: Volatility = ((High - Low) / Low) * 100
   const rawPairsList = allPairs.length > 0 ? allPairs : INITIAL_PAIRS;
-  const pairsList = Array.from(new Map(rawPairsList.map((p) => [p.symbol, p])).values());
-  const parsedPairs = pairsList.map(p => {
-    const price = Number(p.currentPrice) || 0;
-    const low = p.low24h > 0 ? p.low24h : price * 0.96;
-    const high = p.high24h > 0 ? p.high24h : price * 1.04;
-    const rawVolatility = low > 0 ? ((high - low) / low) * 100 : 0;
-    // Ensure deterministic high quality volatility values for user's satisfaction
-    const volatility = parseFloat(Math.max(1.5, rawVolatility + Math.abs(p.change24h || 0) * 0.3).toFixed(2));
-    return { ...p, volatility };
-  });
+  const pairsList = useMemo(
+    () => Array.from(new Map(rawPairsList.map((p) => [p.symbol, p])).values()),
+    [rawPairsList]
+  );
 
-  // Sort descending by highest volatility
-  const sortedPairsByVol = [...parsedPairs].sort((a, b) => b.volatility - a.volatility);
+  const parsedPairs = useMemo(
+    () =>
+      pairsList.map(p => {
+        const price = Number(p.currentPrice) || 0;
+        const low = p.low24h > 0 ? p.low24h : price * 0.96;
+        const high = p.high24h > 0 ? p.high24h : price * 1.04;
+        const rawVolatility = low > 0 ? ((high - low) / low) * 100 : 0;
+        const volatility = parseFloat(Math.max(1.5, rawVolatility + Math.abs(p.change24h || 0) * 0.3).toFixed(2));
+        return { ...p, volatility };
+      }),
+    [pairsList]
+  );
+
+  // Stabilize volatility sort order so opening/browsing the select dropdown or coin list never flickers/reorders every second
+  useEffect(() => {
+    if (isVolDropdownOpen || parsedPairs.length === 0) return;
+    const now = Date.now();
+    const knownSet = new Set(volOrderSymbols);
+    const hasNewSymbol = parsedPairs.some((p) => !knownSet.has(p.symbol));
+    if (volOrderSymbols.length === 0 || hasNewSymbol || now - lastVolOrderRefreshRef.current >= 30_000) {
+      lastVolOrderRefreshRef.current = now;
+      const nextOrder = [...parsedPairs].sort((a, b) => b.volatility - a.volatility).map((p) => p.symbol);
+      setVolOrderSymbols(nextOrder);
+      if (!selectedSymbol && nextOrder[0]) {
+        setSelectedSymbol(nextOrder[0]);
+      }
+    }
+  }, [parsedPairs, isVolDropdownOpen, volOrderSymbols, selectedSymbol]);
+
+  const sortedPairsByVol = useMemo(() => {
+    if (volOrderSymbols.length === 0) {
+      return [...parsedPairs].sort((a, b) => b.volatility - a.volatility);
+    }
+    const orderIdx = new Map(volOrderSymbols.map((sym, i) => [sym, i]));
+    return [...parsedPairs].sort((a, b) => {
+      const ia = orderIdx.get(a.symbol) ?? 9999;
+      const ib = orderIdx.get(b.symbol) ?? 9999;
+      return ia - ib;
+    });
+  }, [parsedPairs, volOrderSymbols]);
+
   const bestPair = sortedPairsByVol[0] || parsedPairs[0];
   const inspectedPair = (selectedSymbol ? parsedPairs.find((p) => p.symbol === selectedSymbol) : null) || bestPair;
 
@@ -180,6 +224,15 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   const handleSubmitMessage = async (customPrompt?: string) => {
     const textToSend = customPrompt || promptInput;
     if (!textToSend.trim() || loading) return;
+
+    const historySnapshot = messages
+      .filter((m) => m.id !== 'welcome')
+      .slice(-8)
+      .map((m) => ({
+        id: m.id,
+        sender: m.sender,
+        text: m.text,
+      }));
 
     // Append User Message
     const userMsg: ChatMessage = {
@@ -194,7 +247,6 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
     setLoading(true);
 
     try {
-      // Stream or POST request to backend server proxy (with seamless native fallback)
       const response = await nativeApiFetch('/api/gemini/analysis', {
         method: 'POST',
         headers: {
@@ -205,6 +257,20 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
           lang,
           selectedSymbol: inspectedPair?.symbol || selectedSymbol || null,
           watchlistSymbols: parsedPairs.map((p) => p.symbol),
+          history: historySnapshot,
+          activeBotsSummary: reportedBots.slice(0, 8).map((b) => ({
+            symbol: b.symbol,
+            type: b.type,
+            status: b.status,
+            accumulatedProfit: b.accumulatedProfit,
+            arbitrageCount: b.arbitrageCount,
+          })),
+          watchlistSummary: sortedPairsByVol.slice(0, 8).map((p) => ({
+            symbol: p.symbol,
+            price: p.currentPrice,
+            change24h: p.change24h,
+            volatility: p.volatility,
+          })),
         }),
       });
 
@@ -224,7 +290,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
       const assistantMsg: ChatMessage = {
         id: Math.random().toString(),
         sender: 'assistant',
-        text: data.reply || (lang === 'ar' ? 'عذراً، لم أتمكن من الحصول على الإجابة من خوادم لغة التداول.' : 'Unable to parse target response.'),
+        text: data.reply || (lang === 'ar' ? 'عذراً، لم أتمكن من الحصول على الإجابة من خادم Gemini.' : 'Unable to parse Gemini response.'),
         timestamp: Date.now(),
       };
       setMessages((prev) => [...prev, assistantMsg]);
@@ -236,8 +302,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
         id: Math.random().toString(),
         sender: 'assistant',
         text: lang === 'ar' 
-          ? `❌ حدث خطأ في النظام أثناء محاولة معالجة التحليل الفني: ${err.message || 'فحص اتصال السيرفر مفقود.'}` 
-          : `❌ System node failure: ${err.message || 'Proxy request returned empty.'}`,
+          ? `❌ تعذر إتمام طلب التحليل من Gemini: ${err.message || 'يرجى التحقق من اتصال السيرفر ومفتاح API.'}` 
+          : `❌ Gemini analysis request failed: ${err.message || 'Please check server connection and API key.'}`,
         timestamp: Date.now(),
       };
       setMessages((prev) => [...prev, errMsg]);
@@ -259,7 +325,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
           <p className="text-xs text-slate-400 mt-1">{d.aiAnalystDesc}</p>
         </div>
         <div className="w-9 h-9 rounded-full bg-indigo-950/40 border border-indigo-800 flex items-center justify-center">
-          <Sparkles className="w-4 h-4 text-indigo-400 animate-pulse" />
+          <Sparkles className="w-4 h-4 text-indigo-400" />
         </div>
       </div>
 
@@ -290,7 +356,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             </span>
             <button
               type="button"
-              onClick={fetchTradeReviews}
+              onClick={() => fetchTradeReviews(true)}
               disabled={reviewsLoading}
               className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 transition cursor-pointer disabled:opacity-50"
               title={lang === 'ar' ? 'تحديث سجل الفحص' : 'Refresh gate audit'}
@@ -389,7 +455,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
               <span className="text-[9px] text-slate-500 block">
                 {lang === 'ar' ? 'إجمالي الأرباح 24س' : '24h Total Profit'}
               </span>
-              <span className="text-xs font-mono font-black text-emerald-400 block mt-0.5 animate-pulse">
+              <span className="text-xs font-mono font-black text-emerald-400 block mt-0.5">
                 +{reportedBots.reduce((acc, bot) => acc + (bot.accumulatedProfit || 0), 0).toFixed(2)} USDT
               </span>
             </div>
@@ -418,7 +484,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             {reportedBots.map((bot, idx) => (
               <div key={idx} className="flex justify-between items-center text-[10px] bg-slate-900/30 hover:bg-slate-900/50 p-2 rounded-lg border border-slate-850/50">
                 <div className="flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
                   <span className="font-bold text-slate-300">{bot.symbol}</span>
                   <span className="text-slate-500 font-mono">[{bot.type}]</span>
                 </div>
@@ -443,14 +509,20 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
 
             <select
               value={inspectedPair.symbol}
-              onChange={(e) => setSelectedSymbol(e.target.value)}
+              onMouseDown={() => setIsVolDropdownOpen(true)}
+              onFocus={() => setIsVolDropdownOpen(true)}
+              onBlur={() => setIsVolDropdownOpen(false)}
+              onChange={(e) => {
+                setSelectedSymbol(e.target.value);
+                setIsVolDropdownOpen(false);
+              }}
               aria-label={lang === 'ar' ? 'اختر العملة للفحص' : 'Select coin to inspect'}
               className="bg-slate-900 border border-indigo-500/40 hover:border-indigo-400 text-indigo-200 text-[11px] font-mono font-bold rounded-lg px-2.5 py-1 focus:outline-none focus:border-indigo-400 cursor-pointer"
               dir="ltr"
             >
               {sortedPairsByVol.map((p, idx) => (
                 <option key={p.symbol} value={p.symbol} className="bg-slate-900 text-slate-100">
-                  {`#${idx + 1} ${p.symbol} (${p.volatility}%)`}
+                  {`#${idx + 1} ${p.symbol} (${isVolDropdownOpen ? '•' : `${p.volatility}%`})`}
                 </option>
               ))}
             </select>
@@ -529,7 +601,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             disabled={loading}
             className="w-full flex items-center justify-center gap-2 py-2 px-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition cursor-pointer disabled:opacity-40 shadow-md shadow-indigo-900/20"
           >
-            <Sparkles className="w-3.5 h-3.5 animate-pulse text-yellow-300" />
+            <Sparkles className="w-3.5 h-3.5 text-yellow-300" />
             <span>
               {lang === 'ar' 
                 ? `طلب تقرير الذكاء الاصطناعي الشامل لـ ${inspectedPair.symbol} ⚡` 
@@ -570,9 +642,9 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
               <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
               <p>
                 {lang === 'ar' ? (
-                  'تنسق الإجابات بواسطة فحص رياضي وفني متقن يدعم متطلبات حماية حسابات تداولك وقائمة عناوين السرفير الموثقة فقط.'
+                  'المستشار متصل مباشرة بمحرك Google Gemini مع تزويده ببيانات السوق اللحظية وحالة البوتات وسياق المحادثة الكامل.'
                 ) : (
-                  'Analytical responses are server-processed via the highly modern Google Gemini API for absolute security.'
+                  'Advisor is connected directly to Google Gemini with live market telemetry, active bot status, and multi-turn conversation memory.'
                 )}
               </p>
             </div>
@@ -583,7 +655,11 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
         <div className="lg:col-span-8 flex flex-col justify-between bg-slate-950 rounded-xl p-4 border border-slate-850 min-h-[380px]">
           
           {/* Scrollable messages box */}
-          <div className="space-y-4 overflow-y-auto max-h-[350px] pr-1 flex-1 mb-4 flex flex-col gap-2" id="chat-messages-container">
+          <div
+            ref={messagesContainerRef}
+            className="space-y-4 overflow-y-auto max-h-[350px] pr-1 flex-1 mb-4 flex flex-col gap-2"
+            id="chat-messages-container"
+          >
             {messages.map((msg) => {
               const isUser = msg.sender === 'user';
               return (
@@ -653,7 +729,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
               <button
                 type="submit"
                 disabled={loading || !promptInput.trim()}
-                className="px-4 py-3 bg-indigo-650 hover:bg-indigo-600 disabled:bg-slate-800 disabled:text-slate-600 text-white rounded-xl transition flex items-center justify-center shrink-0"
+                className="px-4 py-3 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 text-white rounded-xl transition flex items-center justify-center shrink-0"
               >
                 <Send className="w-4 h-4" />
               </button>

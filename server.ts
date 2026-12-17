@@ -8,7 +8,7 @@ import path from 'path';
 import fs from 'fs';
 import cors from 'cors';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type, GenerateContentParameters, GenerateContentResponse } from '@google/genai';
+import { GoogleGenAI, Type, GenerateContentParameters } from '@google/genai';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
 import dns from 'dns';
@@ -23,54 +23,185 @@ dns.setDefaultResultOrder('ipv4first');
 dotenv.config();
 
 const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY || "OFFLINE_PLACEHOLDER",
+  apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
-    }
+    },
+    timeout: 12000,
   }
 });
 
-let isGeminiOffline = false;
+let geminiOfflineUntil = 0;
+let hydrogenCooldownUntil = 0;
+
+function hasValidGeminiApiKey(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY' && apiKey !== 'OFFLINE_PLACEHOLDER' && apiKey.trim() !== '');
+}
+
+function isTransientNetworkError(err: any): boolean {
+  const errStr = String(err?.message || err || '').toLowerCase();
+  return (
+    errStr.includes('fetch failed') ||
+    errStr.includes('timeout') ||
+    errStr.includes('econnreset') ||
+    errStr.includes('enetunreach') ||
+    errStr.includes('socket hang up') ||
+    errStr.includes('undici')
+  );
+}
+
+function convertLegacySchemaToJsonSchema(schema: any): any {
+  if (!schema || typeof schema !== 'object') return schema;
+  const copy: any = { ...schema };
+  if (typeof copy.type === 'string') {
+    copy.type = copy.type.toLowerCase();
+  }
+  if (copy.properties && typeof copy.properties === 'object') {
+    const nextProps: Record<string, any> = {};
+    for (const [k, v] of Object.entries(copy.properties)) {
+      nextProps[k] = convertLegacySchemaToJsonSchema(v);
+    }
+    copy.properties = nextProps;
+  }
+  if (copy.items) {
+    copy.items = convertLegacySchemaToJsonSchema(copy.items);
+  }
+  return copy;
+}
+
+interface GeminiInteractionOptions {
+  input: any;
+  systemInstruction?: string;
+  model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+  thinkingLevel?: 'low' | 'medium' | 'high';
+  responseFormat?: {
+    type: 'text';
+    mime_type: 'application/json';
+    schema?: Record<string, any>;
+  };
+  retries?: number;
+}
+
+async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ text: string; modelUsed: string }> {
+  if (!hasValidGeminiApiKey()) {
+    const keyErr: any = new Error('Gemini API key is not configured in Settings > Secrets.');
+    keyErr.status = 503;
+    throw keyErr;
+  }
+  if (Date.now() < geminiOfflineUntil) {
+    const offlineErr: any = new Error('Gemini API network cooldown active; retrying shortly.');
+    offlineErr.status = 503;
+    throw offlineErr;
+  }
+
+  const requestedModel = opts.model || 'gemini-4-hydrogen';
+  const primaryModel =
+    requestedModel === 'gemini-4-hydrogen' && Date.now() < hydrogenCooldownUntil
+      ? 'gemini-3.5-flash-lite'
+      : requestedModel;
+  const maxRetries = opts.retries ?? 1;
+
+  const invokeModel = async (targetModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite') => {
+    const payload: any = {
+      model: targetModel,
+      input: opts.input,
+      store: false,
+    };
+    if (opts.systemInstruction) {
+      payload.system_instruction = opts.systemInstruction;
+    }
+    if (opts.thinkingLevel && targetModel === 'gemini-4-hydrogen') {
+      payload.generation_config = { thinking_level: opts.thinkingLevel };
+    }
+    if (opts.responseFormat) {
+      payload.response_format = opts.responseFormat;
+    }
+    const timeoutMs = targetModel === 'gemini-4-hydrogen' ? 6500 : 12000;
+    const interaction: any = await Promise.race([
+      ai.interactions.create(payload),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`Gemini timeout (${targetModel})`)), timeoutMs)
+      ),
+    ]);
+    return {
+      text: interaction?.output_text ?? '',
+      modelUsed: targetModel,
+    };
+  };
+
+  let lastErr: any;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await invokeModel(primaryModel);
+    } catch (err: any) {
+      lastErr = err;
+      const errStr = String(err?.message || err || '').toLowerCase();
+      const isBadKey = errStr.includes('api_key_invalid') || errStr.includes('permission_denied') || err?.status === 403;
+      if (isBadKey) {
+        throw err;
+      }
+
+      if (primaryModel === 'gemini-4-hydrogen') {
+        const shouldCooldownHydrogen =
+          err?.status === 429 ||
+          err?.status === 503 ||
+          errStr.includes('429') ||
+          errStr.includes('503') ||
+          errStr.includes('quota') ||
+          errStr.includes('resource_exhausted') ||
+          errStr.includes('timeout') ||
+          errStr.includes('unavailable') ||
+          errStr.includes('high demand');
+        if (shouldCooldownHydrogen) {
+          hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+          try {
+            return await invokeModel('gemini-3.5-flash-lite');
+          } catch (liteErr: any) {
+            lastErr = liteErr;
+            break;
+          }
+        }
+      }
+
+      if (isTransientNetworkError(err) && attempt < maxRetries) {
+        await new Promise(resolve => setTimeout(resolve, 600));
+        continue;
+      }
+
+      if (isTransientNetworkError(err)) {
+        geminiOfflineUntil = Date.now() + 30_000;
+      }
+      break;
+    }
+  }
+
+  throw lastErr;
+}
 
 /**
- * Shared helper for calling Gemini with automatic retry for transient network failures.
+ * Shared compatibility helper delegating all calls to ai.interactions.create.
  */
-async function callGeminiWithRetry(params: GenerateContentParameters, retries = 2): Promise<GenerateContentResponse> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  const isApiKeyPlaceholder = !apiKey || apiKey === "MY_GEMINI_API_KEY" || apiKey.trim() === "";
+async function callGeminiWithRetry(params: GenerateContentParameters, retries = 1): Promise<{ text: string }> {
+  const cfg: any = params.config || {};
+  const schema = cfg.responseSchema ? convertLegacySchemaToJsonSchema(cfg.responseSchema) : undefined;
+  const responseFormat =
+    cfg.responseMimeType === 'application/json'
+      ? { type: 'text' as const, mime_type: 'application/json' as const, ...(schema ? { schema } : {}) }
+      : undefined;
 
-  if (isGeminiOffline || isApiKeyPlaceholder) {
-    throw new Error('Gemini offline mode');
-  }
+  const modelName =
+    params.model === 'gemini-3.5-flash-lite' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen';
 
-  try {
-    return await ai.models.generateContent(params);
-  } catch (err: any) {
-    const errStr = String(err.message || err).toLowerCase();
-    const isNetworkError = (
-      errStr.includes('fetch failed') || 
-      errStr.includes('timeout') || 
-      errStr.includes('econnreset') || 
-      errStr.includes('enetunreach') || 
-      errStr.includes('socket hang up') ||
-      errStr.includes('undici')
-    );
-    
-    if (isNetworkError && retries > 0) {
-      console.log(`[Gemini Retry] Connection issue, retrying... (${retries} left).`);
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      return callGeminiWithRetry(params, retries - 1);
-    }
-    
-    if (isNetworkError) {
-      // Mark as offline to avoid slow hangs on future requests
-      isGeminiOffline = true;
-      console.log('[Gemini Retry Info] Network connection to Gemini is currently unreachable. Switching to local simulated engine.');
-    }
-    
-    throw err;
-  }
+  const result = await runGeminiInteraction({
+    model: modelName,
+    input: params.contents as any,
+    systemInstruction: typeof cfg.systemInstruction === 'string' ? cfg.systemInstruction : undefined,
+    responseFormat,
+    retries,
+  });
+  return { text: result.text };
 }
 
 console.log('[DEBUG] Server starting up...');
@@ -1572,14 +1703,13 @@ async function startServer() {
         });
       }
 
-      // 4. Gemini AI Advisor Pre-Trade Evaluation ('gemini-4-hydrogen' with structured JSON + 4s timeout)
+      // 4. Gemini AI Advisor Pre-Trade Evaluation ('gemini-4-hydrogen' via Interactions API with 4s timeout)
       const recentLossesCount = botTrades.slice(0, 10).filter((t) => Number(t?.realizedPnl) < 0).length;
       const recentWinsCount = botTrades.slice(0, 10).filter((t) => Number(t?.realizedPnl) > 0).length;
       const isGeminiAvailable =
-        !isGeminiOffline &&
+        Date.now() >= geminiOfflineUntil &&
         Date.now() >= geminiRateLimitActiveUntil &&
-        !!process.env.GEMINI_API_KEY &&
-        process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY';
+        hasValidGeminiApiKey();
 
       if (isGeminiAvailable) {
         try {
@@ -1602,29 +1732,27 @@ STRICT RULES:
 2. APPROVE only if structure, momentum, BTC regime, and risk/reward clearly support ${side}.
 3. Provide concise, clear reasons in both Arabic (reasonAr) and English (reasonEn).`;
 
-          const geminiPromise = callGeminiWithRetry(
-            {
-              model: 'gemini-4-hydrogen',
-              contents: snapshotPrompt,
-              config: {
-                systemInstruction: 'Return strict JSON verdict. Prioritize avoiding losing trades over trade frequency.',
-                temperature: 0.2,
-                responseMimeType: 'application/json',
-                responseSchema: {
-                  type: Type.OBJECT,
-                  properties: {
-                    approved: { type: Type.BOOLEAN },
-                    confidence: { type: Type.NUMBER },
-                    riskLevel: { type: Type.STRING },
-                    reasonAr: { type: Type.STRING },
-                    reasonEn: { type: Type.STRING },
-                  },
-                  required: ['approved', 'confidence', 'riskLevel', 'reasonAr', 'reasonEn'],
+          const geminiPromise = runGeminiInteraction({
+            model: 'gemini-3.5-flash-lite',
+            input: snapshotPrompt,
+            systemInstruction: 'Return strict JSON verdict. Prioritize avoiding losing trades over trade frequency.',
+            responseFormat: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  approved: { type: 'boolean' },
+                  confidence: { type: 'number' },
+                  riskLevel: { type: 'string' },
+                  reasonAr: { type: 'string' },
+                  reasonEn: { type: 'string' },
                 },
+                required: ['approved', 'confidence', 'riskLevel', 'reasonAr', 'reasonEn'],
               },
             },
-            0
-          );
+            retries: 0,
+          });
 
           const timeoutPromise = new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error('Advisor Gemini timeout')), 4000)
@@ -2465,13 +2593,10 @@ STRICT RULES:
         Response Language: ${lang === 'ar' ? 'Arabic' : 'English'}
         Format: Professional technical report with bullet points.`;
 
-        const response = await callGeminiWithRetry({
-            model: 'gemini-3.5-flash',
-            contents: prompt,
-            config: {
-                systemInstruction: "You are a quantitative trading risk manager. Analyze trade logs for systemic failures.",
-                temperature: 0.7,
-            },
+        const response = await runGeminiInteraction({
+            model: 'gemini-4-hydrogen',
+            input: prompt,
+            systemInstruction: "You are a quantitative trading risk manager. Analyze trade logs for systemic failures.",
         });
 
         res.json({ analysis: response.text });
@@ -3011,12 +3136,21 @@ STRICT RULES:
     }
   });
 
-  // API Route: Secure server-side Gemini analysis proxy (strictly bound to requested coin context)
+  // API Route: Live Gemini AI Advisor (full Interactions API + live telemetry + multi-turn history)
   app.post('/api/gemini/analysis', async (req, res) => {
-    const { prompt, lang, selectedSymbol, watchlistSymbols } = req.body;
+    const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary } = req.body || {};
     try {
-      if (!prompt || typeof prompt !== 'string') {
-        res.status(400).json({ error: 'Please submit a valid prompt text.' });
+      if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
+        res.status(400).json({ error: lang === 'en' ? 'Please submit a valid prompt text.' : 'يرجى كتابة سؤال أو طلب تحليل صحيح.' });
+        return;
+      }
+
+      if (!hasValidGeminiApiKey()) {
+        res.status(503).json({
+          error: lang === 'en'
+            ? 'Gemini API key is not configured. Please check Settings > Secrets.'
+            : 'مفتاح Gemini API غير مُعد حالياً. يرجى التحقق من Settings > Secrets.',
+        });
         return;
       }
 
@@ -3057,7 +3191,7 @@ STRICT RULES:
 
         const tryTicker = async (url: string) => {
           try {
-            const resp = await fetch(url, { signal: AbortSignal.timeout(4500) });
+            const resp = await fetch(url, { signal: AbortSignal.timeout(2500) });
             if (!resp.ok) return false;
             const d: any = await resp.json().catch(() => null);
             const lastP = parseFloat(d?.lastPrice);
@@ -3071,13 +3205,6 @@ STRICT RULES:
           return false;
         };
 
-        if (price <= 0) {
-          const okFut = await tryTicker(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`);
-          if (!okFut) {
-            await tryTicker(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`);
-          }
-        }
-
         const fetchKlines = async (interval: string, limit: number): Promise<EngineKlineBar[]> => {
           const urls = [
             `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${interval}&limit=${limit}`,
@@ -3085,7 +3212,7 @@ STRICT RULES:
           ];
           for (const url of urls) {
             try {
-              const r = await fetch(url, { signal: AbortSignal.timeout(4500) });
+              const r = await fetch(url, { signal: AbortSignal.timeout(2500) });
               if (!r.ok) continue;
               const raw: any = await r.json().catch(() => []);
               if (Array.isArray(raw) && raw.length > 0) {
@@ -3104,7 +3231,11 @@ STRICT RULES:
           return [];
         };
 
-        const [hist15m, hist1h] = await Promise.all([
+        const [, hist15m, hist1h] = await Promise.all([
+          price <= 0
+            ? tryTicker(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`)
+                .then((ok) => ok ? true : tryTicker(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`))
+            : Promise.resolve(true),
           fetchKlines('15m', 48),
           fetchKlines('1h', 24),
         ]);
@@ -3163,155 +3294,114 @@ STRICT RULES:
 
       const coinSnap = targetSymbol ? await fetchLiveCoinSnapshot(targetSymbol) : null;
 
-      const buildFallbackReply = (): string => {
-        const lPrompt = prompt.toLowerCase();
-        if (coinSnap) {
-          const pDec = coinSnap.price < 0.1 ? 6 : coinSnap.price < 10 ? 4 : 2;
-          const slPrice = (coinSnap.action === 'SELL'
-            ? coinSnap.price * 1.022
-            : coinSnap.price * 0.978).toFixed(pDec);
-          const tpPrice = (coinSnap.action === 'SELL'
-            ? coinSnap.price * 0.955
-            : coinSnap.price * 1.045).toFixed(pDec);
+      const botsContextBlock = Array.isArray(activeBotsSummary) && activeBotsSummary.length > 0
+        ? `\n[USER ACTIVE TRADING BOTS]\n${activeBotsSummary
+            .slice(0, 8)
+            .map((b: any) => `- ${b.symbol} (${b.type || 'BOT'}, status: ${b.status || 'RUNNING'}, PnL: ${Number(b.accumulatedProfit || 0).toFixed(2)} USDT, hits: ${b.arbitrageCount || 0})`)
+            .join('\n')}\n`
+        : '';
 
-          if (lang === 'en') {
-            return `### 📊 Technical Analysis Report: **${coinSnap.symbol}**
+      const watchlistContextBlock = Array.isArray(watchlistSummary) && watchlistSummary.length > 0
+        ? `\n[TOP VOLATILE WATCHLIST COINS RIGHT NOW]\n${watchlistSummary
+            .slice(0, 8)
+            .map((w: any) => `- ${w.symbol}: $${w.price} | 24h: ${Number(w.change24h || 0).toFixed(2)}% | Vol: ${w.volatility}%`)
+            .join('\n')}\n`
+        : '';
 
-- **Current Price**: \`$${coinSnap.price.toFixed(pDec)}\` (**24h**: ${coinSnap.change24h >= 0 ? '+' : ''}${coinSnap.change24h.toFixed(2)}%)
-- **RSI (15m / 1h)**: \`${coinSnap.rsi15.toFixed(1)}\` / \`${coinSnap.rsi1h.toFixed(1)}\` ${coinSnap.rsi15 > 59 ? '(Overbought Warning — wait for pullback)' : coinSnap.rsi15 < 41 ? '(Oversold Zone — watch reversal candle)' : '(Balanced Zone)'}
-- **EMA9 vs EMA21 (15m)**: ${coinSnap.ema9 && coinSnap.ema21 ? (coinSnap.ema9 >= coinSnap.ema21 ? 'Bullish alignment (`EMA9 >= EMA21`)' : 'Bearish pressure (`EMA9 < EMA21`)') : 'Neutral'}
-- **Key Support / Resistance**: \`$${coinSnap.support.toFixed(pDec)}\` / \`$${coinSnap.resistance.toFixed(pDec)}\`
-- **Risk Guard**: ${coinSnap.srSummaryEn}
+      const coinContextBlock = coinSnap
+        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price}\n- 24h Change: ${coinSnap.change24h.toFixed(2)}%\n- 24h Quote Volume: $${Math.round(coinSnap.volume24h).toLocaleString()}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)}\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Recent Support: $${coinSnap.support} | Recent Resistance: $${coinSnap.resistance} (15m Range/ATR: ${coinSnap.atrPct.toFixed(2)}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n- Quant Engine Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100)\n`
+        : targetSymbol
+          ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked.\n`
+          : '';
 
-#### 🎯 Engine Decision & Risk Management
-- **Signal**: **${coinSnap.action}** (Quant Score: **${coinSnap.score}/100**)
-- **Suggested Protective Stop-Loss**: \`$${slPrice}\` | **Target**: \`$${tpPrice}\``;
-          }
+      const systemInstruction = lang === 'en'
+        ? `You are 'Hamza Al-Moharif' (حمزه المحترف), an elite quantitative cryptocurrency strategist, derivatives risk manager, and automated bot architect.
+Respond comprehensively, clearly, and dynamically to whatever the user asks—whether it is deep multi-timeframe technical analysis of a specific coin, comparing coins, designing Grid/DCA/Trailing Stop/Futures leverage parameters, reviewing their active bots, or general crypto strategy and API security questions.
+CRITICAL RULES:
+- Never dump an unrelated Bitcoin (BTC) report unless the user asked about BTC. If a specific coin is requested (${targetSymbol || 'none explicitly specified'}), stay strictly focused on it and cite the live telemetry numbers accurately.
+- Emphasize capital preservation, avoiding overbought traps (RSI > 60), avoiding falling knives near vulnerable support, and enforcing protective Stop-Loss & Risk:Reward discipline.
+- Use clean Markdown headings and bullet points.${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
+        : `أنت المستشار الذكي والمحلل المالي الكمي وخبير إدارة المخاطر وبوتات التداول الآلي لمنصة "حمزه المحترف".
+أجب بعمق ومرونة واحترافية عالية على أي استفسار يطرحه المستخدم: سواء كان تحليلاً فنياً عميقاً لعملة معينة، مقارنة بين عملات، تصميم إعدادات بوت الشبكة أو DCA أو الارتداد أو الرافعة المالية، مراجعة أداء البوتات النشطة المرفقة، أو أسئلة استراتيجية وتقنية مفتوحة.
+قواعد صارمة:
+- التزم بدقة بسياق سؤال المستخدم والعملة المحددة (${targetSymbol || 'سؤال مفتوح/عام'})، ولا تفرض أبداً تقريراً عن البيتكوين ما لم يطلبه المستخدم صراحة.
+- استند إلى الأرقام الحية المرفقة عند توفرها، وذكّر دائماً بحماية رأس المال، وتجنب الشراء في التشبع الشرائي أو كسر الدعوم، والالتزام بوقف الخسارة ونسبة العائد للمخاطرة.
+- نسّق الرد بعناوين ونقاط واضحة ومفيدة.${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`;
 
-          return `### 📊 التقرير الفني اللحظي لعملة **${coinSnap.symbol}**
-
-- **السعر الحالي**: \`$${coinSnap.price.toFixed(pDec)}\` (**التغير 24س**: ${coinSnap.change24h >= 0 ? '+' : ''}${coinSnap.change24h.toFixed(2)}%)
-- **مؤشر القوة النسبية (RSI 15m / 1h)**: \`${coinSnap.rsi15.toFixed(1)}\` / \`${coinSnap.rsi1h.toFixed(1)}\` ${coinSnap.rsi15 > 59 ? '(تحذير: تشبع شرائي — تجنب مطاردة السعر)' : coinSnap.rsi15 < 41 ? '(منطقة تشبع بيعي — راقب شمعة انعكاس)' : '(نطاق متوازن)'}
-- **المتوسطات (EMA9 / EMA21 - 15m)**: ${coinSnap.ema9 && coinSnap.ema21 ? (coinSnap.ema9 >= coinSnap.ema21 ? 'تقاطع إيجابي صاعد' : 'ضغط هابط تحت المتوسطات') : 'محايد'}
-- **مستوى الدعم الرئيسي**: \`$${coinSnap.support.toFixed(pDec)}\` | **المقاومة**: \`$${coinSnap.resistance.toFixed(pDec)}\`
-- **فحص أمان الدعم**: ${coinSnap.srSummaryAr}
-
-#### 🎯 التوصية وإدارة المخاطر
-- **قرار المحرك الكمي**: **${coinSnap.action === 'BUY' ? 'شراء مشروط (BUY)' : coinSnap.action === 'SELL' ? 'بيع / تحوط (SELL)' : 'انتظار ومراقبة (HOLD)'}** (التقييم: **${coinSnap.score}/100**)
-- **وقف الخسارة الوقائي المقترح**: \`$${slPrice}\` | **الهدف**: \`$${tpPrice}\``;
+      // Build stateless multi-turn conversation steps for Gemini Interactions API
+      const conversationInput: any[] = [];
+      if (Array.isArray(history)) {
+        const recentTurns = history
+          .filter((m: any) => m && typeof m.text === 'string' && m.text.trim() && m.id !== 'welcome')
+          .slice(-8);
+        for (const turn of recentTurns) {
+          const cleanText = turn.text.trim().slice(0, 2500);
+          conversationInput.push({
+            type: turn.sender === 'assistant' ? 'model_output' : 'user_input',
+            content: [{ type: 'text', text: cleanText }],
+          });
         }
+      }
+      conversationInput.push({
+        type: 'user_input',
+        content: [{ type: 'text', text: prompt.trim() }],
+      });
 
-        if (targetSymbol && !coinSnap) {
-          return lang === 'en'
-            ? `### ⚠️ Live Market Data Unavailable for **${targetSymbol}**\n\nI recognized your request specifically for **${targetSymbol}**, but live orderbook/candle feeds for \`${targetSymbol}\` could not be reached right now. Please verify the symbol spelling (e.g., \`SOL/USDT\`) or try again shortly.`
-            : `### ⚠️ تعذر جلب بيانات السوق الحية للعملة **${targetSymbol}**\n\nتم التعرف على طلبك الخاص بعملة **${targetSymbol}** بدقة، ولكن تعذر سحب الشموع الحية من المنصة لهذه العملة في اللحظة الحالية. يرجى التأكد من صحة الرمز (مثل \`SOL/USDT\`) والمحاولة بعد ثوانٍ.`;
-        }
+      const interactionResult = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: conversationInput.length > 1 ? conversationInput : prompt.trim(),
+        systemInstruction,
+        thinkingLevel: 'low',
+        retries: 1,
+      });
 
-        if (lang === 'ar') {
-          if (lPrompt.includes('اشتراك') || lPrompt.includes('باقة') || lPrompt.includes('باقات') || lPrompt.includes('سعر')) {
-            return `### 💳 باقات الاشتراك في المنصة\n\n1. **الباقة التجريبية المجانية**: تداول تجريبي بأسعار السوق الحية.\n2. **باقة الفضي (Silver Pro)**: تشغيل حتى 3 روبوتات متزامنة مع ربط بينانس.\n3. **باقة الحوت الذهبي (Gold Whale)**: روبوتات غير محدودة ورادار حيتان لحظي.\n\n*لتفعيل أو ترقية باقتك تواصل مع الدعم الفني للحصول على كود التفعيل.*`;
-          }
-          if (lPrompt.includes('api') || lPrompt.includes('أمان') || lPrompt.includes('بينانس') || lPrompt.includes('ربط') || lPrompt.includes('مفتاح')) {
-            return `### 🔒 أمان مفاتيح الـ API وحماية رأس المال\n\n- **صلاحية التداول فقط**: فعّل خيار التداول ولا تقم أبداً بتفعيل صلاحية السحب (Withdrawals).\n- **حماية وقف الخسارة**: جميع الصفقات تدعم إغلاق الحماية الآلي لحفظ الرصيد من الانعكاسات الحادة.`;
-          }
-          if (lPrompt.includes('بوت') || lPrompt.includes('رادار') || lPrompt.includes('كيف') || lPrompt.includes('استراتيج')) {
-            return `### 🤖 آلية عمل البوتات وإدارة المخاطر\n\n- **بوت الشبكة (Spot Grid)** و**بوت التراكم (DCA)** يلتزمان بالحدود السعرية ووقف الخسارة الوقائي.\n- **لتحليل أي عملة محددة فوراً**: اكتب اسم العملة أو رمزها (مثل: \`حلل سولانا\` أو \`ETH/USDT\` أو \`ما رأيك في XRP؟\`) وسأعرض لك تقريرها الفني المخصص.`;
-          }
-          return `### 🏢 المستشار الذكي جاهز لتحليل عملتك\n\nاذكر اسم العملة أو رمزها (مثل **SOL** أو **ETH** أو **إيثيريوم** أو **ريبل**) وسأقدم لك تحليلاً كمياً مخصصاً لتلك العملة مع مستويات الدعم والمقاومة ووقف الخسارة المقترح.`;
-        }
-
-        if (lPrompt.includes('subscribe') || lPrompt.includes('price') || lPrompt.includes('plan')) {
-          return `### 💳 Subscription Tiers\n\n1. **Free Trial**: Full paper trading with live market feeds.\n2. **Silver Pro**: Up to 3 concurrent live trading bots.\n3. **Gold Whale**: Unlimited bots + real-time Whale Flow Radar.`;
-        }
-        if (lPrompt.includes('api') || lPrompt.includes('security') || lPrompt.includes('binance')) {
-          return `### 🔒 API Security Guidelines\n\nAlways enable **Trade-only** permissions and keep **Withdrawals strictly disabled**. Your capital stays safely inside your personal exchange wallet.`;
-        }
-        return `### 🏢 Smart Advisor Ready\n\nSpecify any coin symbol or name (e.g., **SOL**, **ETH/USDT**, **XRP**) for a live coin-specific technical report, support/resistance levels, and protective stop-loss setup.`;
-      };
-
-      const isCurrentlyRateLimited = Date.now() < geminiRateLimitActiveUntil;
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey || apiKey === "MY_GEMINI_API_KEY" || isCurrentlyRateLimited) {
-        res.json({
-          reply: buildFallbackReply(),
-          resolvedSymbol: targetSymbol,
-          simulated: true,
+      const replyText = interactionResult.text?.trim() || '';
+      if (!replyText) {
+        res.status(502).json({
+          error: lang === 'en'
+            ? 'Gemini returned an empty response. Please try again.'
+            : 'أعاد محرك Gemini رداً فارغاً. يرجى المحاولة مرة أخرى.',
         });
         return;
       }
 
-      const coinContextBlock = coinSnap
-        ? `\n[LIVE MARKET TELEMETRY FOR ${coinSnap.symbol} — YOU MUST ANALYZE ONLY THIS ASSET]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price}\n- 24h Change: ${coinSnap.change24h.toFixed(2)}%\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)}\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Recent Support: $${coinSnap.support} | Recent Resistance: $${coinSnap.resistance}\n- Support Structure Guard: ${coinSnap.srSummaryEn}\n- Quant Engine Signal: ${coinSnap.action} (Score ${coinSnap.score}/100)\n`
-        : targetSymbol
-          ? `\n[TARGET ASSET REQUESTED: ${targetSymbol}]\nDo NOT switch to Bitcoin/BTC. Discuss only ${targetSymbol}.\n`
-          : `\n[GENERAL QUESTION — NO SPECIFIC COIN REQUESTED]\nDo NOT generate a Bitcoin market report unless the user explicitly asked for BTC. Answer their exact question directly.\n`;
-
-      const systemInstruction = lang === 'en'
-        ? `You are 'Hamza Al-Moharif', an elite quantitative crypto analyst and strict financial risk manager.
-CRITICAL RULE: Analyze ONLY the exact coin specified by the user (${targetSymbol || 'none requested'}). NEVER default to or dump a Bitcoin (BTC) report when the user asks about another coin or asks a general question. Emphasize overbought protection and automatic stop-loss discipline.${coinContextBlock}`
-        : `أنت المحلل المالي الكمي وخبير تداول العملات الرقمية "حمزه المحترف".
-قاعدة إلزامية صارمة: التزم حصرياً بالعملة المطلوبة (${targetSymbol || 'لم يُحدد رمز عملة'}) ولا تكتب أبداً تقريراً عن البيتكوين (BTC) عندما يسأل المستخدم عن عملة أخرى أو عن سؤال عام. التزم بالأرقام الحية المرفقة واحرص على التنبيه لمناطق التشبع الشرائي وتفعيل وقف الخسارة لحماية الرصيد.${coinContextBlock}`;
-
-      let replyText = '';
-      try {
-        const interaction: any = await (ai as any).interactions.create({
-          model: 'gemini-4-hydrogen',
-          system_instruction: systemInstruction,
-          input: prompt,
-          generation_config: { temperature: 0.55 },
-        });
-        const outputs = Array.isArray(interaction?.outputs) ? interaction.outputs : [];
-        const textOut = outputs.find((o: any) => o?.type === 'text' && typeof o?.text === 'string');
-        replyText = textOut?.text || interaction?.text || '';
-      } catch {
-        const response = await callGeminiWithRetry({
-          model: 'gemini-2.5-flash',
-          contents: prompt,
-          config: {
-            systemInstruction,
-            temperature: 0.55,
-          },
-        });
-        replyText = response.text || '';
-      }
-
-      if (!replyText.trim()) {
-        replyText = buildFallbackReply();
-      }
       res.json({
         reply: replyText,
         resolvedSymbol: targetSymbol,
+        model: interactionResult.modelUsed,
       });
-
     } catch (err: any) {
-      const errStr = String(err.message || err).toLowerCase();
-      const isRateLimit = errStr.includes('429') || err.status === 429 || errStr.includes('resource_exhausted') || errStr.includes('quota exceeded') || errStr.includes('503') || errStr.includes('high demand') || errStr.includes('unavailable');
+      const errStr = String(err?.message || err || '').toLowerCase();
+      const isRateLimit =
+        err?.status === 429 ||
+        errStr.includes('429') ||
+        errStr.includes('resource_exhausted') ||
+        errStr.includes('quota exceeded');
+      const isBadKey =
+        err?.status === 403 ||
+        errStr.includes('api_key_invalid') ||
+        errStr.includes('permission_denied') ||
+        errStr.includes('not configured');
+
       if (isRateLimit) {
-        geminiRateLimitActiveUntil = Date.now() + 5 * 60 * 1000;
-      } else {
-        console.log('[Gemini Chat Info] Service fallback:', err.message || err);
+        geminiRateLimitActiveUntil = Date.now() + 60 * 1000;
       }
 
-      const fallbackReply = typeof req.body?.prompt === 'string'
-        ? (() => {
-            const safeWatchlist = Array.isArray(req.body?.watchlistSymbols) ? req.body.watchlistSymbols.map(String) : [];
-            const resolved = resolveCoinIntentFromPrompt(
-              req.body.prompt,
-              typeof req.body?.selectedSymbol === 'string' ? req.body.selectedSymbol : null,
-              safeWatchlist
-            );
-            if (resolved.symbol) {
-              return lang === 'ar'
-                ? `### 📊 تنبيه تحليل **${resolved.symbol}**\n\nتعذر الاتصال المؤقت بمحرك الذكاء الاصطناعي الخارجي أثناء قراءة **${resolved.symbol}**. يمكنك إعادة الضغط لتحديث التحليل الفني الكمي لعملة **${resolved.symbol}** دون الرجوع للبيتكوين.`
-                : `### 📊 **${resolved.symbol}** Analysis Notice\n\nTemporary external AI connection issue while inspecting **${resolved.symbol}**. Retry to fetch quantitative telemetry specifically for **${resolved.symbol}**.`;
-            }
-            return lang === 'ar'
-              ? `يرجى تحديد رمز العملة المطلوب تحليلها (مثل **SOL/USDT** أو **ETH/USDT**) وسأعرض لك تقريرها الفني المخصص.`
-              : `Please specify a coin symbol (e.g., **SOL/USDT** or **ETH/USDT**) to inspect its dedicated technical analysis.`;
-          })()
-        : '';
+      const status = isBadKey ? 503 : isRateLimit ? 429 : 502;
+      const clientError = isBadKey
+        ? (lang === 'ar'
+            ? 'مفتاح Gemini API غير صالح أو غير مُعد. يرجى التحقق من Settings > Secrets.'
+            : 'Invalid or missing Gemini API key. Please check Settings > Secrets.')
+        : isRateLimit
+          ? (lang === 'ar'
+              ? 'تم بلوغ حد الطلبات المؤقت على Gemini API (429). يرجى الانتظار دقيقة ثم المحاولة، أو ترقية المفتاح في Settings > Secrets.'
+              : 'Gemini API rate limit reached (429). Please retry in a minute or check Settings > Secrets.')
+          : (lang === 'ar'
+              ? `تعذر الحصول على رد من محرك Gemini: ${err?.message || 'خطأ مؤقت في الاتصال'}`
+              : `Gemini request failed: ${err?.message || 'Transient connection error'}`);
 
-      res.json({ reply: fallbackReply, simulated: true });
+      console.error('[Gemini /api/gemini/analysis Error]:', err?.message || err);
+      res.status(status).json({ error: clientError });
     }
   });
 
@@ -3404,40 +3494,41 @@ CRITICAL RULE: Analyze ONLY the exact coin specified by the user (${targetSymbol
       const executeSentimentFetch = async (): Promise<any> => {
         const promptText = `Analyze technical sentiment (buyer vs seller power, moving averages, relative strength, volume and risk) to estimate a precise and highly professional 'Fear & Greed' sentiment index score for the cryptocurrency market pair '${symbol}' right now. Return a single strict JSON object following the required schema. Ensure the Arabic rationale is beautifully structured, high-quality, and completely matching the English justification.`;
 
-        const response = await callGeminiWithRetry({
-          model: 'gemini-3.5-flash',
-          contents: promptText,
-          config: {
-            systemInstruction: "You are a professional cryptocurrency risk analyst. Evaluate sentiment from 0 (extreme market anxiety/panic) to 100 (extreme irrational buy exuberance). Be objective and realistic.",
-            temperature: 0.5,
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
+        const response = await runGeminiInteraction({
+          model: 'gemini-4-hydrogen',
+          input: promptText,
+          systemInstruction: "You are a professional cryptocurrency risk analyst. Evaluate sentiment from 0 (extreme market anxiety/panic) to 100 (extreme irrational buy exuberance). Be objective and realistic.",
+          thinkingLevel: 'low',
+          responseFormat: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
               properties: {
                 score: {
-                  type: Type.INTEGER,
+                  type: 'integer',
                   description: "Sentiment score from 0 to 100."
                 },
                 classification: {
-                  type: Type.STRING,
+                  type: 'string',
                   description: "Sentiment label matching the score: Extreme Fear, Fear, Neutral, Greed, Extreme Greed."
                 },
                 classification_ar: {
-                  type: Type.STRING,
+                  type: 'string',
                   description: "Arabic translation: خوف شديد, خوف, حيادي, طمع, طمع شديد."
                 },
                 rationale_en: {
-                  type: Type.STRING,
+                  type: 'string',
                   description: "Concise English risk assessment (max 2 sentences)."
                 },
                 rationale_ar: {
-                  type: Type.STRING,
+                  type: 'string',
                   description: "Translated or equivalent professional Arabic risk assessment (max 2 sentences)."
                 }
               },
               required: ["score", "classification", "classification_ar", "rationale_en", "rationale_ar"]
             }
-          },
+          }
         });
 
         const responseText = response.text?.trim() || "";
@@ -3556,22 +3647,23 @@ CRITICAL RULE: Analyze ONLY the exact coin specified by the user (${targetSymbol
 
       const promptText = `Explain the potential financial mechanics behind a sharp price volatility event of ${changePercent}% in under 1 minute for the cryptocurrency pair '${symbol}' (moved from ${priceStart} to ${priceEnd}). Focus on professional dynamics like leverage liquidation cascades, short/long squeezes, or order book thinness. Respond ONLY as a JSON object with two fields "explanation_en" and "explanation_ar" each containing a highly professional 2-sentence summary. Keep English and Arabic explanations matching perfectly in financial depth.`;
 
-      const response = await callGeminiWithRetry({
-        model: 'gemini-3.5-flash',
-        contents: promptText,
-        config: {
-          systemInstruction: "You are an elite cryptocurrency market analyst and risk expert. Synthesize professional explanations with complete objectivity. Avoid generic phrases.",
-          temperature: 0.52,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: promptText,
+        systemInstruction: "You are an elite cryptocurrency market analyst and risk expert. Synthesize professional explanations with complete objectivity. Avoid generic phrases.",
+        thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
               explanation_en: {
-                type: Type.STRING,
+                type: 'string',
                 description: "Deep, professional, concise English explanation (2 sentences)."
               },
               explanation_ar: {
-                type: Type.STRING,
+                type: 'string',
                 description: "Accurate, equivalent expert-level Arabic explanation (2 sentences)."
               }
             },
@@ -3640,21 +3732,22 @@ CRITICAL RULE: Analyze ONLY the exact coin specified by the user (${targetSymbol
       const sampleTxStr = active_positions ? JSON.stringify(active_positions.slice(0, 5)) : "No transactions";
       const promptText = `Analyze institutional coin flow activity: '${sampleTxStr}' and on-chain holdings index. Provide an objective and professional market outlook advising retail traders on what whales are doing. Respond ONLY as a JSON object with fields: "sentiment_en" (max 3 sentences), "sentiment_ar" (max 3 sentences matching English), "score" (number 0-100 representing whale buy/accumulate strength), "implication_en" (1-2 sentences), "implication_ar" (1-2 sentences matching English). Make explanations match perfectly in financial vocabulary.`;
 
-      const response = await callGeminiWithRetry({
-        model: 'gemini-3.5-flash',
-        contents: promptText,
-        config: {
-          systemInstruction: "You are an elite cryptocurrency wallet forensic analyst and on-chain strategist. Be mathematically precise and objective. Return only JSON.",
-          temperature: 0.45,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: promptText,
+        systemInstruction: "You are an elite cryptocurrency wallet forensic analyst and on-chain strategist. Be mathematically precise and objective. Return only JSON.",
+        thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              sentiment_en: { type: Type.STRING },
-              sentiment_ar: { type: Type.STRING },
-              score: { type: Type.INTEGER },
-              implication_en: { type: Type.STRING },
-              implication_ar: { type: Type.STRING }
+              sentiment_en: { type: 'string' },
+              sentiment_ar: { type: 'string' },
+              score: { type: 'integer' },
+              implication_en: { type: 'string' },
+              implication_ar: { type: 'string' }
             },
             required: ["sentiment_en", "sentiment_ar", "score", "implication_en", "implication_ar"]
           }
@@ -3863,18 +3956,19 @@ Communication Guidelines:
 - Maintain high-interest engagement, giving clear step-by-step guidance.
 - If asked a highly specific questions about custom database balances, account private disputes, or explicit developer bugs, set a confidence score below 75 so that the ticket can be escalated to the Platform Manager (المدير والمالك) for direct personal attention while keeping the user informed politely.`;
 
-      const response = await callGeminiWithRetry({
-        model: 'gemini-3.5-flash',
-        contents: prompt,
-        config: { 
-          systemInstruction, 
-          temperature: 0.4,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: prompt,
+        systemInstruction,
+        thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
             properties: {
-              reply: { type: Type.STRING, description: "Your friendly customer support reply." },
-              confidence: { type: Type.INTEGER, description: "Your confidence score from 0 to 100 on being able to assist exactly." }
+              reply: { type: 'string', description: "Your friendly customer support reply." },
+              confidence: { type: 'integer', description: "Your confidence score from 0 to 100 on being able to assist exactly." }
             },
             required: ["reply", "confidence"]
           }
@@ -5317,13 +5411,11 @@ Communication Guidelines:
       Please provide a technical explanation for this alert, detailing reasons like volume spikes, significant whale movements/activities, or key technical levels (support/resistance, overbought/sold). Provide a brief professional verdict (Buy/Sell/Hold).
       Limit the response to 3 sentences in ${lang}.`;
 
-      const response = await callGeminiWithRetry({
-        model: 'gemini-3.5-flash',
-        contents: prompt,
-        config: {
-          systemInstruction: "You are a professional trader and financial analyst for Hamza Al-Moharif.",
-          temperature: 0.5,
-        },
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: prompt,
+        systemInstruction: "You are a professional trader and financial analyst for Hamza Al-Moharif.",
+        thinkingLevel: 'low',
       });
 
       res.json({ reply: response.text });
@@ -5378,11 +5470,13 @@ Communication Guidelines:
       }
       `;
 
-      const response = await callGeminiWithRetry({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: prompt,
+        thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
         }
       });
       
@@ -5518,11 +5612,13 @@ Communication Guidelines:
         "reasonAr": "short reasoning in Arabic"
       }`;
 
-      const response = await callGeminiWithRetry({
-        model: "gemini-3.5-flash",
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json"
+      const response = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: prompt,
+        thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
         }
       });
 
