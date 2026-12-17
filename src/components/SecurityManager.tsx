@@ -50,7 +50,7 @@ export default function SecurityManager({
   const d = ARABIC_DICT;
 
   // Tabs: profile, security, credentials, telegram
-  const [activeSubTab, setActiveSubTab] = useState<'profile' | 'security' | 'credentials' | 'telegram'>('profile');
+  const [activeSubTab, setActiveSubTab] = useState<'profile' | 'security' | 'credentials' | 'telegram'>('credentials');
 
   // Collapsible guide state
   const [showGuide, setShowGuide] = useState<boolean>(false);

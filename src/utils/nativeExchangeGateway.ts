@@ -4,7 +4,15 @@
  */
 
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
-import { calculateWilderRsi, calculateEma } from '../engine/index';
+import {
+  calculateWilderRsi,
+  calculateEma,
+  evaluateTradeDecision,
+  deriveMarketMetrics,
+  evaluateSupportResistanceGuard,
+  EngineInputs,
+} from '../engine/index';
+import { resolveCoinIntentFromPrompt } from './coinResolver';
 
 const isNative = (): boolean => {
   try {
@@ -1062,32 +1070,107 @@ export async function handleNativeApiRequest(
         : jsonResponse({ success: false, error: r.data?.description || 'Telegram send failed' }, 400);
     }
 
-    // 14. Smart Trade Advisor local quantitative gate
+    // 14. Smart Trade Advisor local quantitative gate (mirrors server Quant Guard + Support/Overbought protection)
     if (pathname === '/api/ai/advise-trade' && method === 'POST') {
       const { symbol = 'BTC/USDT', side = 'BUY', marketType = 'FUTURES', source = 'NATIVE', price = 0 } = body;
       const cleanSymbol = String(symbol).toUpperCase().replace('/', '');
       let rsi15m = 50;
+      let rsi5m = 50;
       let latestPrice = Number(price) || 0;
+      let btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
+      let change24h = 0;
+      let volume24h = 50000000;
+      let bars15m: { price: number; open?: number; high?: number; low?: number; volume?: number }[] = [];
+      let bars5m: { price: number; open?: number; high?: number; low?: number; volume?: number }[] = [];
+      let bars1h: { price: number; open?: number; high?: number; low?: number; volume?: number }[] = [];
+
+      const mapBars = (klines: any[]) =>
+        (Array.isArray(klines) ? klines : [])
+          .map((k: any) => ({
+            open: parseFloat(k[1]) || 0,
+            high: parseFloat(k[2]) || 0,
+            low: parseFloat(k[3]) || 0,
+            price: parseFloat(k[4]) || 0,
+            volume: parseFloat(k[5]) || 0,
+          }))
+          .filter((b) => Number.isFinite(b.price) && b.price > 0);
 
       try {
-        const klines = await fetchPublicKlines(
-          cleanSymbol,
-          '15m',
-          30,
-          marketType === 'FUTURES' ? 'futures' : 'spot'
-        );
-        if (klines.length >= 15) {
-          const closes = klines.map((k: any) => parseFloat(k[4]) || 0).filter((n: number) => n > 0);
-          if (closes.length > 0) latestPrice = closes[closes.length - 1];
-          rsi15m = Math.round(calculateWilderRsi(closes, 14) || 50);
+        const marketKind = marketType === 'FUTURES' ? 'futures' : 'spot';
+        const [k15, k5, k1h, btc15] = await Promise.all([
+          fetchPublicKlines(cleanSymbol, '15m', 40, marketKind),
+          fetchPublicKlines(cleanSymbol, '5m', 25, marketKind),
+          fetchPublicKlines(cleanSymbol, '1h', 30, marketKind),
+          cleanSymbol === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTCUSDT', '15m', 35, 'futures'),
+        ]);
+        bars15m = mapBars(k15);
+        bars5m = mapBars(k5);
+        bars1h = mapBars(k1h);
+
+        if (bars15m.length >= 15) {
+          latestPrice = bars15m[bars15m.length - 1].price;
+          rsi15m = Number((calculateWilderRsi(bars15m.map((b) => b.price), 14) || 50).toFixed(1));
+        }
+        if (bars5m.length >= 10) {
+          rsi5m = Number((calculateWilderRsi(bars5m.map((b) => b.price), 14) || rsi15m).toFixed(1));
+        }
+        const btcBars = cleanSymbol === 'BTCUSDT' ? bars15m : mapBars(btc15);
+        if (btcBars.length >= 21) {
+          const bp = btcBars.map((b) => b.price);
+          const bEma9 = calculateEma(bp.slice(-30), 9);
+          const bEma21 = calculateEma(bp.slice(-40), 21);
+          const bLast = bp[bp.length - 1];
+          if (bEma9 && bEma21) {
+            if (bLast > bEma9 && bEma9 >= bEma21) btcTrend = 'UP';
+            else if (bLast < bEma9 && bEma9 <= bEma21) btcTrend = 'DOWN';
+          }
         }
       } catch {
         // fallback neutral
       }
 
-      const extremeOverboughtBuy = side === 'BUY' && rsi15m > 74;
-      const extremeOversoldSell = side === 'SELL' && rsi15m < 26;
-      const approved = !extremeOverboughtBuy && !extremeOversoldSell;
+      const preInputs: EngineInputs = {
+        symbol: String(symbol),
+        currentPrice: latestPrice || 1,
+        hist5m: bars5m,
+        hist15m: bars15m,
+        hist1h: bars1h,
+        volume24h,
+        change24h,
+        rsi: rsi15m,
+        btcTrend,
+      };
+      const derived = deriveMarketMetrics(preInputs);
+      const decision = evaluateTradeDecision({
+        ...preInputs,
+        rsi: derived.rsi,
+        whaleActivity: derived.whaleActivity,
+      });
+      const srGuard = evaluateSupportResistanceGuard(preInputs, side === 'SELL' ? 'SELL' : 'BUY');
+
+      let approved = true;
+      let reasonAr = `فحص كمي متقدم: مؤشر RSI (${rsi15m}) وهيكل الدعم متوافق مع دخول ${side === 'BUY' ? 'شراء' : 'بيع'}.`;
+      let reasonEn = `Native Quant check passed (RSI15m: ${rsi15m}, 5m: ${rsi5m}, BTC: ${btcTrend}).`;
+
+      if (!srGuard.passed) {
+        approved = false;
+        reasonAr = side === 'BUY'
+          ? `رفض المستشار الذكي: كسر أو ضغط بيعي على مستوى الدعم ($${srGuard.support.toFixed(4)}) دون تأكيد ارتداد.`
+          : `رفض المستشار الذكي: اختراق صاعد أعلى المقاومة ($${srGuard.resistance.toFixed(4)}) يمنع البيع المكشوف.`;
+        reasonEn = `Smart Advisor blocked: ${srGuard.reason}`;
+      } else if (side === 'BUY' && (rsi15m > 60 || rsi5m > 61)) {
+        approved = false;
+        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في منطقة تشبع شرائي (RSI 15m: ${rsi15m}, 5m: ${rsi5m}) لتفادي الشراء من القمة.`;
+        reasonEn = `Blocked defensively: Overbought RSI (15m: ${rsi15m}, 5m: ${rsi5m}) for BUY.`;
+      } else if (side === 'SELL' && (rsi15m < 40 || rsi5m < 39)) {
+        approved = false;
+        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في تشبع بيعي (RSI 15m: ${rsi15m}, 5m: ${rsi5m}) وخطر الارتداد مرتفع.`;
+        reasonEn = `Blocked defensively: Oversold RSI (15m: ${rsi15m}, 5m: ${rsi5m}) for SELL.`;
+      } else if (source !== 'MANUAL' && source !== 'QUICK_BUY' && (decision.action !== side || decision.score < 80)) {
+        approved = false;
+        reasonAr = `رفض محرك القرار الآلي: تقييم ${symbol} (${decision.score}/100 | ${decision.action}) غير كافٍ للدخول الآمن.`;
+        reasonEn = `Automated Quant guard blocked ${side} on ${symbol} (score ${decision.score}/100, action ${decision.action}).`;
+      }
 
       return jsonResponse({
         verdict: {
@@ -1099,20 +1182,16 @@ export async function handleNativeApiRequest(
           marketType,
           source,
           approved,
-          confidence: approved ? 78 : 30,
+          confidence: approved ? Math.max(76, decision.score) : Math.min(35, decision.score),
           riskLevel: approved ? 'MEDIUM' : 'HIGH',
           engineMode: 'QUANT_GUARD',
-          decisionScore: approved ? 75 : 25,
+          decisionScore: decision.score,
           price: latestPrice,
           rsi15m,
-          rsi5m: rsi15m,
-          btcTrend: 'SIDEWAYS',
-          reasonAr: approved
-            ? `فحص كمي محلي: مؤشر RSI (${rsi15m}) في نطاق آمن لتنفيذ ${side}.`
-            : `تم الحظر وقائياً: مؤشر RSI (${rsi15m}) في تشبع حاد غير مناسب لدخول ${side}.`,
-          reasonEn: approved
-            ? `Native quantitative check passed (RSI15m: ${rsi15m}).`
-            : `Blocked defensively due to extreme RSI (${rsi15m}) for ${side}.`,
+          rsi5m,
+          btcTrend,
+          reasonAr,
+          reasonEn,
         },
       });
     }
@@ -1127,12 +1206,13 @@ export async function handleNativeApiRequest(
       if (klines.length >= 5) {
         const ranges = klines.map((k: any) => ((parseFloat(k[2]) - parseFloat(k[3])) / (parseFloat(k[4]) || 1)));
         const avgRange = ranges.reduce((a: number, b: number) => a + b, 0) / ranges.length;
-        atrPct = Math.min(Math.max(avgRange * 1.6, 0.012), 0.05);
+        atrPct = Math.min(Math.max(avgRange * 1.6, 0.012), 0.04);
       }
       const stopLoss = isLong ? ep * (1 - atrPct) : ep * (1 + atrPct);
       const takeProfit = isLong ? ep * (1 + atrPct * 2) : ep * (1 - atrPct * 2);
       return jsonResponse({
         success: true,
+        slPrice: Number(stopLoss.toPrecision(6)),
         stopLoss: Number(stopLoss.toPrecision(6)),
         takeProfit: Number(takeProfit.toPrecision(6)),
         atrPercent: parseFloat((atrPct * 100).toFixed(2)),
@@ -1162,38 +1242,46 @@ export async function handleNativeApiRequest(
     if (pathname === '/api/gemini/analysis' && method === 'POST') {
       const prompt = String(body.prompt || '').trim();
       const lang: 'ar' | 'en' = body.lang === 'en' ? 'en' : 'ar';
+      const selectedSymbol = typeof body.selectedSymbol === 'string' ? body.selectedSymbol : null;
+      const watchlistSymbols = Array.isArray(body.watchlistSymbols) ? body.watchlistSymbols : [];
       if (!prompt) {
         return jsonResponse({ error: lang === 'ar' ? 'يرجى كتابة نص السؤال أولاً.' : 'Please provide a prompt.' }, 400);
       }
 
       const lPrompt = prompt.toLowerCase();
-      const pairMatch = prompt.toUpperCase().match(/\b([A-Z0-9]{2,10})\s*\/\s*USDT\b|\b([A-Z0-9]{2,10})USDT\b/);
-      const detectedBase = pairMatch ? (pairMatch[1] || pairMatch[2]) : null;
+      const resolvedCoin = resolveCoinIntentFromPrompt(prompt, selectedSymbol, watchlistSymbols);
 
-      // Answer platform/subscription/security/bot architecture questions directly when no specific coin report is asked
-      if (!detectedBase && (lPrompt.includes('اشتراك') || lPrompt.includes('باقة') || lPrompt.includes('باقات') || lPrompt.includes('سعر') || lPrompt.includes('subscribe') || lPrompt.includes('pricing') || lPrompt.includes('plan'))) {
+      // Answer platform/subscription/security/bot/general strategy questions directly when NO specific coin report is asked
+      if (!resolvedCoin.symbol) {
+        if (lPrompt.includes('اشتراك') || lPrompt.includes('باقة') || lPrompt.includes('باقات') || lPrompt.includes('سعر') || lPrompt.includes('subscribe') || lPrompt.includes('pricing') || lPrompt.includes('plan')) {
+          const reply = lang === 'ar'
+            ? `### 💳 باقات الاشتراك وتفعيل العمل في منصة حمزه المحترف الذكي\n\n1. **الباقة التجريبية المجانية (Free Trial)**: تداول تجريبي (Paper Trading) بمحاكاة حية لأسعار السوق.\n2. **باقة المحترف الفضي (Silver Pro)**: تشغيل حتى **3 روبوتات متوازية** على حسابك الحقيقي مع رادار الصفقات.\n3. **باقة الحوت الذهبي (Gold Whale)**: عدد غير محدود من الروبوتات، تتبع الحيتان اللحظي، ومستشار الذكاء الاصطناعي الكمي.\n\n*لتفعيل أو ترقية الباقة، تواصل عبر لوحة الدعم الفني للحصول على كود التفعيل.*`
+            : `### 💳 Hamza Al-Moharif Subscription Plans\n\n1. **Free Trial**: Full Paper Trading simulation on live market prices.\n2. **Silver Pro**: Up to **3 parallel live bots** with real-time scanners.\n3. **Gold Whale**: Unlimited bots, live Whale Flow tracker, and quantitative AI advisory.`;
+          return jsonResponse({ reply, nativeQuant: true });
+        }
+
+        if (lPrompt.includes('api') || lPrompt.includes('أمان') || lPrompt.includes('بينانس') || lPrompt.includes('ربط') || lPrompt.includes('مفتاح') || lPrompt.includes('سحب') || lPrompt.includes('withdraw') || lPrompt.includes('security')) {
+          const reply = lang === 'ar'
+            ? `### 🔒 نظام الأمان وحماية مفاتيح الـ API\n\n1. **تعطيل السحب إلزامي (Withdrawal Disabled) 🚫**: يجب إنشاء مفتاح API بصلاحية **القراءة والتداول الفوري/الآجل فقط** مع تعطيل السحب تماماً.\n2. **تشفير محلي وسحابي**: تُحفظ مفاتيحك مشفّرة لحسابك ولا يتم استخدامها إلا لتوقيع أوامر التداول المعتمدة.\n3. **حماية رأس المال**: تبقى أرصدتك 100% داخل محفظتك في المنصة.`
+            : `### 🔒 API Key Security Guidelines\n\n1. **Disable Withdrawals 🚫**: Enable only Reading + Spot/Futures Trading permissions.\n2. **Encrypted Storage**: Keys are stored encrypted and strictly used for authorized trade signing.`;
+          return jsonResponse({ reply, nativeQuant: true });
+        }
+
+        if (lPrompt.includes('شبكي') || lPrompt.includes('grid') || lPrompt.includes('dca') || lPrompt.includes('بوت') || lPrompt.includes('روبوت') || lPrompt.includes('bot')) {
+          const reply = lang === 'ar'
+            ? `### 🤖 توصيات ضبط روبوتات التداول الآلي (Grid & DCA)\n\n1. **بوت الشبكة (Spot Grid)**: مناسب للأسواق العرضية والمتذبذبة؛ اجعل الحد الأدنى أسفل أقرب دعم بـ 6–10% والحد الأعلى أعلى المقاومة، مع تفعيل وقف خسارة للحماية عند الكسر الهابط.\n2. **بوت DCA**: مثالي للاتجاهات المتدرجة أو التصحيحات؛ وزّع أوامر الأمان على فجوات سعرية متباعدة (1.5% – 3%) بمضاعف حجم محافظ (1.2x – 1.5x).\n3. **إدارة المخاطر**: لا تخصص أكثر من 20–30% من رأس المال في صفقة أو زوج واحد.`
+            : `### 🤖 Grid & DCA Bot Optimization Guide\n\n1. **Spot Grid**: Best in ranging markets—set lower grid 6–10% below support with a protective stop-loss.\n2. **DCA Bot**: Ideal for dips—space safety orders 1.5–3% apart with conservative scaling (1.2x–1.5x).\n3. **Risk Control**: Keep single-pair exposure below 20–30% of portfolio equity.`;
+          return jsonResponse({ reply, nativeQuant: true });
+        }
+
         const reply = lang === 'ar'
-          ? `### 💳 باقات الاشتراك وتفعيل العمل في منصة حمزه المحترف الذكي\n\n1. **الباقة التجريبية المجانية (Free Trial)**: تداول تجريبي (Paper Trading) بمحاكاة حية لأسعار السوق.\n2. **باقة المحترف الفضي (Silver Pro)**: تشغيل حتى **3 روبوتات متوازية** على حسابك الحقيقي مع رادار الصفقات.\n3. **باقة الحوت الذهبي (Gold Whale)**: عدد غير محدود من الروبوتات، تتبع الحيتان اللحظي، ومستشار الذكاء الاصطناعي الكمي.\n\n*لتفعيل أو ترقية الباقة، تواصل عبر لوحة الدعم الفني للحصول على كود التفعيل.*`
-          : `### 💳 Hamza Al-Moharif Subscription Plans\n\n1. **Free Trial**: Full Paper Trading simulation on live market prices.\n2. **Silver Pro**: Up to **3 parallel live bots** with real-time scanners.\n3. **Gold Whale**: Unlimited bots, live Whale Flow tracker, and quantitative AI advisory.`;
+          ? `### 💡 استشارة إدارة المخاطر والمنهجية الفنية\n\nللحصول على تحليل فني فوري بأرقام حية، يمكنك كتابة اسم أو رمز أي عملة مباشرة (مثل: **تحليل SOL** أو **ETH/USDT** أو **وضع XRP** أو **البيبي**).\n\nوبخصوص استفسارك العام:\n* **قواعد الدخول الآمن**: تجنّب الشراء عند تشبع **RSI فوق 60** أو أثناء كسر مستويات الدعم دون شمعة تأكيد ارتدادية.\n* **تفعيل وقف الخسارة (SL)**: التزم دائماً بوقف خسارة محكم (1.5%–3% فوري أو ~10% ROE آجل) وبنسبة عائد للمخاطرة لا تقل عن **1:2**.`
+          : `### 💡 Risk & Strategy Advisory\n\nSpecify any coin name or symbol (e.g., **SOL**, **ETH/USDT**, **XRP**) for a live multi-timeframe technical report.\n\n* **Entry Discipline**: Avoid buying overbought swings (RSI > 60) or falling knives breaking support.\n* **Risk Control**: Always attach a protective Stop-Loss aiming for >= 1:2 R:R.`;
         return jsonResponse({ reply, nativeQuant: true });
       }
 
-      if (!detectedBase && (lPrompt.includes('api') || lPrompt.includes('أمان') || lPrompt.includes('بينانس') || lPrompt.includes('ربط') || lPrompt.includes('مفتاح') || lPrompt.includes('سحب') || lPrompt.includes('withdraw') || lPrompt.includes('security'))) {
-        const reply = lang === 'ar'
-          ? `### 🔒 نظام الأمان وحماية مفاتيح الـ API\n\n1. **تعطيل السحب إلزامي (Withdrawal Disabled) 🚫**: يجب إنشاء مفتاح API بصلاحية **القراءة والتداول الفوري/الآجل فقط** مع تعطيل السحب تماماً.\n2. **تشفير محلي وسحابي**: تُحفظ مفاتيحك مشفّرة لحسابك ولا يتم استخدامها إلا لتوقيع أوامر التداول المعتمدة.\n3. **حماية رأس المال**: تبقى أرصدتك 100% داخل محفظتك في المنصة.`
-          : `### 🔒 API Key Security Guidelines\n\n1. **Disable Withdrawals 🚫**: Enable only Reading + Spot/Futures Trading permissions.\n2. **Encrypted Storage**: Keys are stored encrypted and strictly used for authorized trade signing.`;
-        return jsonResponse({ reply, nativeQuant: true });
-      }
-
-      if (!detectedBase && (lPrompt.includes('شبكي') || lPrompt.includes('grid') || lPrompt.includes('dca') || lPrompt.includes('بوت') || lPrompt.includes('روبوت') || lPrompt.includes('bot'))) {
-        const reply = lang === 'ar'
-          ? `### 🤖 توصيات ضبط روبوتات التداول الآلي (Grid & DCA)\n\n1. **بوت الشبكة (Spot Grid)**: مناسب للأسواق العرضية والمتذبذبة؛ اجعل الحد الأدنى أسفل أقرب دعم بـ 6–10% والحد الأعلى أعلى المقاومة، مع تفعيل وقف خسارة للحماية عند الكسر الهابط.\n2. **بوت DCA**: مثالي للاتجاهات المتدرجة أو التصحيحات؛ وزّع أوامر الأمان على فجوات سعرية متباعدة (1.5% – 3%) بمضاعف حجم محافظ (1.2x – 1.5x).\n3. **إدارة المخاطر**: لا تخصص أكثر من 20–30% من رأس المال في صفقة أو زوج واحد.`
-          : `### 🤖 Grid & DCA Bot Optimization Guide\n\n1. **Spot Grid**: Best in ranging markets—set lower grid 6–10% below support with a protective stop-loss.\n2. **DCA Bot**: Ideal for dips—space safety orders 1.5–3% apart with conservative scaling (1.2x–1.5x).\n3. **Risk Control**: Keep single-pair exposure below 20–30% of portfolio equity.`;
-        return jsonResponse({ reply, nativeQuant: true });
-      }
-
-      // Live quantitative technical analysis for the detected coin (or BTC/USDT by default)
-      const targetSymbol = detectedBase ? `${detectedBase}/USDT` : 'BTC/USDT';
+      // Live quantitative technical analysis for the EXACT requested coin
+      const targetSymbol = resolvedCoin.symbol;
       const cleanPair = targetSymbol.replace('/', '');
       let price = 0;
       let high24 = 0;
@@ -1203,6 +1291,8 @@ export async function handleNativeApiRequest(
       let rsi1h = 50;
       let ema9 = 0;
       let ema21 = 0;
+      let ema9_1h = 0;
+      let ema21_1h = 0;
       let atrPct = 2.0;
 
       try {
@@ -1226,6 +1316,8 @@ export async function handleNativeApiRequest(
         }
         if (closes1h.length > 0) {
           rsi1h = Number((calculateWilderRsi(closes1h, 14) ?? 50).toFixed(1));
+          ema9_1h = calculateEma(closes1h, 9) ?? price;
+          ema21_1h = calculateEma(closes1h, 21) ?? price;
         }
         if (tickResp.ok && tickResp.data) {
           price = parseFloat(tickResp.data.lastPrice) || price;
@@ -1240,7 +1332,15 @@ export async function handleNativeApiRequest(
         // safe numeric fallbacks remain
       }
 
+      if (price <= 0) {
+        const reply = lang === 'ar'
+          ? `⚠️ تعذر سحب بيانات السوق الحية لزوج **${targetSymbol}** في هذه اللحظة. تأكد من كتابة رمز الزوج الصحيح على بينانس (مثال: \`SOL/USDT\` أو \`ETH/USDT\`).`
+          : `⚠️ Could not fetch live market metrics for **${targetSymbol}**. Please verify the pair symbol on Binance (e.g., \`SOL/USDT\` or \`ETH/USDT\`).`;
+        return jsonResponse({ reply, nativeQuant: true });
+      }
+
       const trendUp = ema9 >= ema21 && price >= ema21;
+      const trend1hUp = ema9_1h > 0 && ema21_1h > 0 ? (ema9_1h >= ema21_1h && price >= ema21_1h) : trendUp;
       const support = low24 > 0 ? low24 : price * 0.97;
       const resistance = high24 > 0 ? high24 : price * 1.03;
       const fmtP = (n: number) => n >= 100 ? n.toFixed(2) : n >= 1 ? n.toFixed(4) : n.toFixed(6);
@@ -1248,42 +1348,44 @@ export async function handleNativeApiRequest(
       const reply = lang === 'ar'
         ? `### 📊 التقرير الفني الكمي المباشر لزوج ${targetSymbol}
 * **السعر الحالي:** \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24 ساعة)
-* **الاتجاه العام (EMA 9 / 21 - 15m):** ${trendUp ? '🟢 **ميل صعودي نشط** (السعر أعلى المتوسط السريع)' : '🔴 **ضغط هبوطي / تصحيحي** (السعر أسفل المتوسط)'}
+* **الاتجاه على فريم 15 دقيقة (EMA 9 / 21):** ${trendUp ? '🟢 **ميل صعودي نشط** (السعر أعلى المتوسط)' : '🔴 **ضغط هبوطي / تصحيحي** (السعر أسفل المتوسط)'}
+* **الاتجاه على فريم الساعة (1H):** ${trend1hUp ? '🟢 **إيجابي مدعوم**' : '🔴 **سلبي / تصحيحي**'}
 * **مؤشرات الزخم:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}**
 * **معدل التقلب (ATR 15m):** **${atrPct}%** لكل شمعة
 
-#### 🎯 المستويات الفنية وإدارة المخاطر
+#### 🎯 المستويات الفنية وإدارة المخاطر لـ ${targetSymbol}
 * **منطقة الدعم الرئيسية:** \`$${fmtP(support)}\`
 * **منطقة المقاومة الرئيسية:** \`$${fmtP(resistance)}\`
 * **توصية الدخول والحماية:** ${
-  rsi15 > 72
-    ? '⚠️ السعر في منطقة تشبع شرائي؛ يُفضّل انتظار تصحيح نحو الدعم أو EMA21 بدلاً من ملاحقة القمم.'
-    : rsi15 < 30
-      ? '🔎 السعر في منطقة تشبع بيعي؛ راقب تأكيد ارتداد شمعة 15 دقيقة مع وقف خسارة أسفل الدعم بنسبة 1.5%–2%.'
-      : trendUp
-        ? '✅ الزخم متوازن لصالح المشترين؛ التزم بوقف خسارة محكم أسفل آخر قاع وأهداف ربح لا تقل عن 1:2.'
-        : '🛡️ الاتجاه قصير المدى هابط؛ التزم بتقليص الرافعة وانتظار كسر واضح للمقاومة أو ارتداد مؤكد عند الدعم.'
+  rsi15 > 62
+    ? `⚠️ ${targetSymbol} في منطقة تشبع شرائي (RSI 15m: ${rsi15})؛ يُمنع الشراء الآن ويُفضّل انتظار تصحيح نحو الدعم أو EMA21.`
+    : rsi15 < 34
+      ? `🔎 ${targetSymbol} في منطقة تشبع بيعي؛ راقب تأكيد ارتداد صريح مع عدم كسر الدعم \`$${fmtP(support)}\` وتفعيل وقف خسارة أسفل القاع بنسبة 1.5%–2%.`
+      : trendUp && trend1hUp
+        ? `✅ الزخم على ${targetSymbol} متوازن لصالح المشترين؛ يمكن الدخول مع وقف خسارة إلزامي أسفل \`$${fmtP(price * (1 - Math.min(0.035, Math.max(0.015, atrPct / 100))))}\` وعائد لا يقل عن 1:2.`
+        : `🛡️ الهيكل قصير المدى على ${targetSymbol} حذر؛ تجنّب الشراء عند اختبار دعم مهدد بالكسر وانتظر اختراق وإغلاق واضح أعلى EMA21.`
 }`
         : `### 📊 Live Quantitative Technical Report for ${targetSymbol}
 * **Current Price:** \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h)
-* **Short-Term Trend (EMA 9/21 - 15m):** ${trendUp ? '🟢 **Bullish Structure**' : '🔴 **Bearish / Corrective Pressure**'}
+* **15m Structure (EMA 9/21):** ${trendUp ? '🟢 **Bullish Structure**' : '🔴 **Bearish / Corrective Pressure**'}
+* **1H Structure:** ${trend1hUp ? '🟢 **Bullish Alignment**' : '🔴 **Bearish Pressure**'}
 * **Momentum:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}**
 * **Volatility (ATR 15m):** **${atrPct}%**
 
-#### 🎯 Key Levels & Risk Guidelines
+#### 🎯 Key Levels & Risk Guidelines for ${targetSymbol}
 * **Primary Support:** \`$${fmtP(support)}\`
 * **Primary Resistance:** \`$${fmtP(resistance)}\`
 * **Actionable Verdict:** ${
-  rsi15 > 72
-    ? '⚠️ Overbought on 15m—wait for pullback toward EMA21/support rather than chasing.'
-    : rsi15 < 30
-      ? '🔎 Oversold zone—watch for 15m reversal confirmation with strict stop-loss 1.5–2% below support.'
-      : trendUp
-        ? '✅ Balanced bullish momentum—maintain disciplined SL below recent swing low and >= 1:2 R:R.'
-        : '🛡️ Short-term pressure remains weak—reduce leverage and wait for confirmed support bounce.'
+  rsi15 > 62
+    ? `⚠️ ${targetSymbol} is overbought on 15m (RSI ${rsi15})—wait for a pullback toward EMA21/support rather than chasing.`
+    : rsi15 < 34
+      ? `🔎 ${targetSymbol} is oversold—watch for confirmed 15m bounce holding above \`$${fmtP(support)}\` with strict 1.5–2% stop-loss.`
+      : trendUp && trend1hUp
+        ? `✅ Balanced bullish momentum on ${targetSymbol}—use mandatory SL below \`$${fmtP(price * (1 - Math.min(0.035, Math.max(0.015, atrPct / 100))))}\` and >= 1:2 R:R.`
+        : `🛡️ Short-term pressure remains cautious on ${targetSymbol}—avoid buying vulnerable support and wait for confirmed EMA21 reclaim.`
 }`;
 
-      return jsonResponse({ reply, nativeQuant: true });
+      return jsonResponse({ reply, resolvedSymbol: targetSymbol, nativeQuant: true });
     }
 
     if (pathname === '/api/gemini/sentiment' && method === 'POST') {

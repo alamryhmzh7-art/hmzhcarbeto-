@@ -257,31 +257,40 @@ export default function NotificationCenter({
               }
 
               // Dynamic localized descriptions 
-              const safeProfit = Number.isFinite(Number(n.profit)) ? Number(n.profit) : 0;
+              const hasNumericProfit = typeof n.profit === 'number' && Number.isFinite(n.profit);
+              const safeProfit = hasNumericProfit ? Number(n.profit) : 0;
               const profitStr = `${safeProfit >= 0 ? '+' : ''}${safeProfit.toFixed(2)}`;
               let detailedDesc = '';
               if (n.isVolatilityWarning) {
                 const percent = Number.isFinite(Number(n.volatilityChange)) ? Number(n.volatilityChange) : 0;
-                detailedDesc = lang === 'ar' 
-                  ? `وقع تحرك سعري حاد لزوج التداول ${n.symbol} بمعدل تغير بلغت قيمته ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% خلال أقل من 60 ثانية، مما تطلب معالجة فورية لحماية البوتات.`
-                  : `A rapid volatility anomaly occurred on ${n.symbol} with a price movement of ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% in under 60 seconds, triggering real-time watch protocols.`;
+                detailedDesc = hasNumericProfit
+                  ? (lang === 'ar'
+                      ? `تم إغلاق صفقة ${n.symbol} لحماية رأس المال بصافي نتيجة ${profitStr} USDT.`
+                      : `Protective trade exit executed for ${n.symbol} with net PnL ${profitStr} USDT.`)
+                  : (lang === 'ar' 
+                      ? `وقع تحرك سعري حاد لزوج التداول ${n.symbol} بمعدل تغير بلغت قيمته ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% خلال أقل من 60 ثانية، مما تطلب معالجة فورية لحماية البوتات.`
+                      : `A rapid volatility anomaly occurred on ${n.symbol} with a price movement of ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}% in under 60 seconds, triggering real-time watch protocols.`);
               } else if (n.symbol === 'PORTFOLIO_LIQUIDATION') {
                 detailedDesc = lang === 'ar'
                   ? `أمر إغلاق الطوارئ النشط تم تفعليه! تم تجميد كافة العمليات وإلغاء طلبات التبادل المفتوحة تفادياً للمخاطر.`
                   : `Active security recovery protocol initiated! Canceled all open orders and paused bot updates to manage capital drawdown.`;
               } else if (n.isMilestone) {
                 const hasPct = typeof n.milestonePercentage === 'number' && Number.isFinite(n.milestonePercentage);
-                detailedDesc = hasPct
+                detailedDesc = hasPct && hasNumericProfit
                   ? (lang === 'ar'
-                      ? `نجح زوج التداول ${n.symbol} في الوصول إلى أهداف الربح المحددة بنسبة ${n.milestonePercentage}% محققاً صافي عوائد إيجابية بمقدار ${profitStr} USDT.`
-                      : `Trading bot successfully reached profit milestone target of ${n.milestonePercentage}% in trading ${n.symbol} securing net return of ${profitStr} USDT.`)
+                      ? `تم إغلاق صفقة ${n.symbol} بعائد ${n.milestonePercentage >= 0 ? '+' : ''}${n.milestonePercentage}% محققاً صافي ربح ${profitStr} USDT في رصيدك.`
+                      : `Closed ${n.symbol} at ${n.milestonePercentage >= 0 ? '+' : ''}${n.milestonePercentage}% securing net return of ${profitStr} USDT.`)
                   : (lang === 'ar'
-                      ? (n.aiExplanationAr || `تم تسجيل تحديث أو هدف صفقة لزوج ${n.symbol} (${profitStr} USDT).`)
-                      : (n.aiExplanationEn || `Recorded milestone update for ${n.symbol} (${profitStr} USDT).`));
+                      ? (n.aiExplanationAr || (hasNumericProfit ? `تم تسجيل عائد صافي لزوج ${n.symbol} (${profitStr} USDT).` : `تم تسجيل تحديث لزوج ${n.symbol}.`))
+                      : (n.aiExplanationEn || (hasNumericProfit ? `Recorded update for ${n.symbol} (${profitStr} USDT).` : `Recorded update for ${n.symbol}.`)));
               } else {
-                detailedDesc = lang === 'ar'
-                  ? `قام النظام بالتنفيذ التلقائي لمركز مستهدف جديد لزوج ${n.symbol} محققاً عوائد مضافة قيمتها ${profitStr} USDT في رصيدك التراكمي.`
-                  : `Automated trading system triggered order resolution for ${n.symbol} capturing incremental balance surplus of ${profitStr} USDT.`;
+                detailedDesc = hasNumericProfit
+                  ? (lang === 'ar'
+                      ? `قام النظام بالتنفيذ الآلي لصفقة ${n.symbol} محققاً صافي نتيجة ${profitStr} USDT في رصيدك.`
+                      : `Automated system executed order for ${n.symbol} with net PnL of ${profitStr} USDT.`)
+                  : (lang === 'ar'
+                      ? (n.aiExplanationAr || `تم فتح/تحديث صفقة آلية لزوج ${n.symbol}.`)
+                      : (n.aiExplanationEn || `Automated order opened/updated for ${n.symbol}.`));
               }
 
               const hasAI = n.aiExplanationAr || n.aiExplanationEn;
@@ -311,9 +320,13 @@ export default function NotificationCenter({
                       </div>
                     </div>
 
-                    {n.profit !== undefined && n.profit !== null && n.profit !== 0 && (
-                      <div className="self-start sm:self-auto px-3 py-1 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-mono font-black text-xs">
-                        +{n.profit.toFixed(2)} USDT
+                    {hasNumericProfit && n.profit !== 0 && (
+                      <div className={`self-start sm:self-auto px-3 py-1 rounded border font-mono font-black text-xs ${
+                        n.profit! > 0
+                          ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'
+                          : 'bg-rose-500/10 border-rose-500/20 text-rose-400'
+                      }`}>
+                        {n.profit! > 0 ? '+' : ''}{n.profit!.toFixed(2)} USDT
                       </div>
                     )}
                   </div>

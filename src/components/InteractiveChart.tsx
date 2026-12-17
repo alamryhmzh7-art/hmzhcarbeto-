@@ -117,16 +117,106 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
   const customPriceLinesRef = useRef<IPriceLine[]>([]);
   const chartPointsRef = useRef<ChartPoint[]>([]);
 
-  const [interval, setInterval] = useState<string>('1h');
-  const [candles, setCandles] = useState<Candlestick[]>([]);
+  const loadChartPrefs = () => {
+    try {
+      const raw = localStorage.getItem('almoharif_chart_prefs');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const initialChartPrefs = useMemo(loadChartPrefs, []);
+
+  const readCachedCandles = useCallback((sym: string, tf: string, mkt: string): Candlestick[] => {
+    try {
+      const raw = localStorage.getItem('almoharif_chart_cache_v1');
+      if (!raw) return [];
+      const cache = JSON.parse(raw);
+      const list = cache?.[`${sym}|${tf}|${mkt}`];
+      return Array.isArray(list) ? list : [];
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const writeCachedCandles = useCallback((sym: string, tf: string, mkt: string, data: Candlestick[]) => {
+    try {
+      const raw = localStorage.getItem('almoharif_chart_cache_v1');
+      const cache: Record<string, Candlestick[]> = raw ? JSON.parse(raw) : {};
+      const key = `${sym}|${tf}|${mkt}`;
+      cache[key] = data.slice(-100);
+      const keys = Object.keys(cache);
+      if (keys.length > 10) {
+        keys.slice(0, keys.length - 10).forEach((k) => delete cache[k]);
+      }
+      localStorage.setItem('almoharif_chart_cache_v1', JSON.stringify(cache));
+    } catch {
+      // ignore storage quota
+    }
+  }, []);
+
+  const [interval, setInterval] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('almoharif_chart_interval');
+      return saved && (TIMEFRAMES as readonly string[]).includes(saved) ? saved : '1h';
+    } catch {
+      return '1h';
+    }
+  });
+  const [candles, setCandles] = useState<Candlestick[]>(() =>
+    readCachedCandles(activePair.symbol, interval, market),
+  );
   const [hoveredPoint, setHoveredPoint] = useState<ChartPoint | null>(null);
-  const [showMa, setShowMa] = useState<boolean>(true);
-  const [showEma, setShowEma] = useState<boolean>(true);
-  const [showSrLevels, setShowSrLevels] = useState<boolean>(true);
-  const [isHighContrast, setIsHighContrast] = useState<boolean>(false);
+  const [showMa, setShowMa] = useState<boolean>(() =>
+    typeof initialChartPrefs.showMa === 'boolean' ? initialChartPrefs.showMa : true,
+  );
+  const [showEma, setShowEma] = useState<boolean>(() =>
+    typeof initialChartPrefs.showEma === 'boolean' ? initialChartPrefs.showEma : true,
+  );
+  const [showSrLevels, setShowSrLevels] = useState<boolean>(() =>
+    typeof initialChartPrefs.showSrLevels === 'boolean' ? initialChartPrefs.showSrLevels : true,
+  );
+  const [isHighContrast, setIsHighContrast] = useState<boolean>(() =>
+    typeof initialChartPrefs.isHighContrast === 'boolean' ? initialChartPrefs.isHighContrast : false,
+  );
   const [drawLineMode, setDrawLineMode] = useState<boolean>(false);
-  const [customLinePrices, setCustomLinePrices] = useState<number[]>([]);
+  const [customLinePrices, setCustomLinePrices] = useState<number[]>(() => {
+    try {
+      const raw = localStorage.getItem(`almoharif_chart_lines_${activePair.symbol}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((n) => typeof n === 'number' && Number.isFinite(n)) : [];
+    } catch {
+      return [];
+    }
+  });
   const [isLoadingCandles, setIsLoadingCandles] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('almoharif_chart_interval', interval);
+    } catch {
+      // ignore
+    }
+  }, [interval]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'almoharif_chart_prefs',
+        JSON.stringify({ showMa, showEma, showSrLevels, isHighContrast }),
+      );
+    } catch {
+      // ignore
+    }
+  }, [showMa, showEma, showSrLevels, isHighContrast]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(`almoharif_chart_lines_${activePair.symbol}`, JSON.stringify(customLinePrices));
+    } catch {
+      // ignore
+    }
+  }, [customLinePrices, activePair.symbol]);
 
   const drawLineModeRef = useRef(drawLineMode);
   drawLineModeRef.current = drawLineMode;
@@ -166,13 +256,18 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
 
   // Load real candlesticks from Binance gateway on symbol/interval/market change + silent background sync
   useEffect(() => {
+    const cached = readCachedCandles(activePair.symbol, interval, market);
+    if (cached.length > 0) {
+      setCandles(cached);
+    }
+
     const limit = interval === '1m' ? 200 : interval === '5m' ? 180 : 160;
     const refreshMs = interval === '1m' ? 20000 : interval === '5m' ? 35000 : 60000;
     let isCurrent = true;
     const controller = new AbortController();
 
     const fetchLiveKlines = async (silent = false) => {
-      if (!silent) setIsLoadingCandles(true);
+      if (!silent && cached.length === 0) setIsLoadingCandles(true);
       try {
         const res = await fetch(
           `/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=${interval}&limit=${limit}&market=${market}`,
@@ -182,6 +277,7 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
           const data = await res.json();
           if (isCurrent && Array.isArray(data) && data.length > 0) {
             setCandles(data);
+            writeCachedCandles(activePair.symbol, interval, market, data);
             if (!silent) setHoveredPoint(null);
             setIsLoadingCandles(false);
             return;
@@ -192,15 +288,17 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
         // Fallback below on initial load
       }
 
-      if (isCurrent && !silent) {
+      if (isCurrent && !silent && cached.length === 0) {
         const fallback = generateHistoricalData(activePair.symbol, limit, interval, activePair.currentPrice);
         setCandles(fallback);
         setHoveredPoint(null);
         setIsLoadingCandles(false);
+      } else if (isCurrent) {
+        setIsLoadingCandles(false);
       }
     };
 
-    void fetchLiveKlines(false);
+    void fetchLiveKlines(cached.length > 0);
     const timer = window.setInterval(() => {
       void fetchLiveKlines(true);
     }, refreshMs);
@@ -210,11 +308,19 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
       window.clearInterval(timer);
       controller.abort();
     };
-  }, [activePair.symbol, interval, market]);
+  }, [activePair.symbol, interval, market, readCachedCandles, writeCachedCandles]);
 
-  // Reset user-drawn lines when switching trading pair
+  // Load saved user-drawn horizontal lines when switching trading pair
   useEffect(() => {
-    setCustomLinePrices([]);
+    try {
+      const raw = localStorage.getItem(`almoharif_chart_lines_${activePair.symbol}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      setCustomLinePrices(
+        Array.isArray(parsed) ? parsed.filter((n) => typeof n === 'number' && Number.isFinite(n)) : [],
+      );
+    } catch {
+      setCustomLinePrices([]);
+    }
   }, [activePair.symbol]);
 
   // Convert candles into strictly ascending UTCTimestamp ChartPoints

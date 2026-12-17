@@ -103,11 +103,29 @@ export default function BotTrading({
 }: BotTradingProps) {
   const d = ARABIC_DICT;
 
+  const loadBotBuilderPrefs = () => {
+    try {
+      const raw = localStorage.getItem('almoharif_bot_builder_settings_v1');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const savedBuilderPrefs = useMemo(loadBotBuilderPrefs, []);
+
   // Tab for Right Panel (active bots list vs. global opportunities scanner vs. falcon radar)
-  const [rightPanelTab, setRightPanelTab] = useState<'bots' | 'scanner' | 'falcon'>('bots');
+  const [rightPanelTab, setRightPanelTab] = useState<'bots' | 'scanner' | 'falcon'>(() =>
+    savedBuilderPrefs.rightPanelTab === 'scanner' || savedBuilderPrefs.rightPanelTab === 'falcon'
+      ? savedBuilderPrefs.rightPanelTab
+      : 'bots'
+  );
   const [deployedSymbols, setDeployedSymbols] = useState<string[]>([]);
-  const [scannerFilter, setScannerFilter] = useState<'ALL' | 'STRONG'>('ALL');
-  const [autoPilotVolatile, setAutoPilotVolatile] = useState<boolean>(true);
+  const [scannerFilter, setScannerFilter] = useState<'ALL' | 'STRONG'>(() =>
+    savedBuilderPrefs.scannerFilter === 'STRONG' ? 'STRONG' : 'ALL'
+  );
+  const [autoPilotVolatile, setAutoPilotVolatile] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.autoPilotVolatile === 'boolean' ? savedBuilderPrefs.autoPilotVolatile : true
+  );
 
   // Falcon Intelligence Radar states
   const [falconLogs, setFalconLogs] = useState<string[]>(() => [
@@ -424,58 +442,199 @@ export default function BotTrading({
   );
 
   // Tabs for Bot Selection
-  const [selectedBotType, setSelectedBotType] = useState<BotType>('GRID');
-  
+  const [selectedBotType, setSelectedBotType] = useState<BotType>(() =>
+    savedBuilderPrefs.selectedBotType === 'DCA' || savedBuilderPrefs.selectedBotType === 'RSI'
+      ? savedBuilderPrefs.selectedBotType
+      : 'GRID'
+  );
+
   // Toggle Gemini AI Smart Mode
-  const [isSmartMode, setIsSmartMode] = useState<boolean>(true);
-  
+  const [isSmartMode, setIsSmartMode] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.isSmartMode === 'boolean' ? savedBuilderPrefs.isSmartMode : true
+  );
+
   // Target Asset scope (SINGLE active asset vs ALL coins search across all sections)
-  const [targetScope, setTargetScope] = useState<'SINGLE' | 'ALL'>('SINGLE');
-  
+  const [targetScope, setTargetScope] = useState<'SINGLE' | 'ALL'>(() =>
+    savedBuilderPrefs.targetScope === 'ALL' ? 'ALL' : 'SINGLE'
+  );
+
   // Custom stress-test market drop percentages per bot id for Max Drawdown evaluation
   const [stressDrops, setStressDrops] = useState<Record<string, number>>({});
 
   // Rebound Focus States (Multi-Timeframe 15m, 30m, 1h Reversion Tracker)
-  const [reboundFocusEnabled, setReboundFocusEnabled] = useState<boolean>(true);
-  const [reboundTimeframes, setReboundTimeframes] = useState<string[]>(['15m', '30m', '1h']);
-  const [minTradeAmount, setMinTradeAmount] = useState<string>('1.0');
-  const [autoRebalance, setAutoRebalance] = useState<boolean>(false);
+  const [reboundFocusEnabled, setReboundFocusEnabled] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.reboundFocusEnabled === 'boolean' ? savedBuilderPrefs.reboundFocusEnabled : true
+  );
+  const [reboundTimeframes, setReboundTimeframes] = useState<string[]>(() =>
+    Array.isArray(savedBuilderPrefs.reboundTimeframes) && savedBuilderPrefs.reboundTimeframes.length > 0
+      ? savedBuilderPrefs.reboundTimeframes
+      : ['15m', '30m', '1h']
+  );
+  const [minTradeAmount, setMinTradeAmount] = useState<string>(() =>
+    typeof savedBuilderPrefs.minTradeAmount === 'string' && savedBuilderPrefs.minTradeAmount !== ''
+      ? savedBuilderPrefs.minTradeAmount
+      : '1.0'
+  );
+  const [autoRebalance, setAutoRebalance] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.autoRebalance === 'boolean' ? savedBuilderPrefs.autoRebalance : false
+  );
 
   // GRID States
-  const [lowerPrice, setLowerPrice] = useState<string>((activePair.currentPrice * 0.85).toFixed(1));
-  const [upperPrice, setUpperPrice] = useState<string>((activePair.currentPrice * 1.15).toFixed(1));
-  const [gridLines, setGridLines] = useState<number>(10);
-  const [gridInvestment, setGridInvestment] = useState<string>('500');
+  const [lowerPrice, setLowerPrice] = useState<string>(() =>
+    typeof savedBuilderPrefs.lowerPrice === 'string' && savedBuilderPrefs.lowerPrice !== ''
+      ? savedBuilderPrefs.lowerPrice
+      : (activePair.currentPrice * 0.85).toFixed(1)
+  );
+  const [upperPrice, setUpperPrice] = useState<string>(() =>
+    typeof savedBuilderPrefs.upperPrice === 'string' && savedBuilderPrefs.upperPrice !== ''
+      ? savedBuilderPrefs.upperPrice
+      : (activePair.currentPrice * 1.15).toFixed(1)
+  );
+  const [gridLines, setGridLines] = useState<number>(() =>
+    typeof savedBuilderPrefs.gridLines === 'number' && savedBuilderPrefs.gridLines >= 2
+      ? savedBuilderPrefs.gridLines
+      : 10
+  );
+  const [gridInvestment, setGridInvestment] = useState<string>(() =>
+    typeof savedBuilderPrefs.gridInvestment === 'string' && savedBuilderPrefs.gridInvestment !== ''
+      ? savedBuilderPrefs.gridInvestment
+      : '500'
+  );
 
   // DCA States
-  const [baseOrderSize, setBaseOrderSize] = useState<string>('50');
-  const [safetyOrderSize, setSafetyOrderSize] = useState<string>('100');
-  const [priceDeviation, setPriceDeviation] = useState<string>('1.5');
-  const [maxSafetyOrders, setMaxSafetyOrders] = useState<number>(4);
-  const [dcaInterval, setDcaInterval] = useState<'1H' | '4H' | '12H' | '1D' | '1W'>('1D');
-  const [dcaInvestment, setDcaInvestment] = useState<string>('600');
+  const [baseOrderSize, setBaseOrderSize] = useState<string>(() =>
+    typeof savedBuilderPrefs.baseOrderSize === 'string' && savedBuilderPrefs.baseOrderSize !== ''
+      ? savedBuilderPrefs.baseOrderSize
+      : '50'
+  );
+  const [safetyOrderSize, setSafetyOrderSize] = useState<string>(() =>
+    typeof savedBuilderPrefs.safetyOrderSize === 'string' && savedBuilderPrefs.safetyOrderSize !== ''
+      ? savedBuilderPrefs.safetyOrderSize
+      : '100'
+  );
+  const [priceDeviation, setPriceDeviation] = useState<string>(() =>
+    typeof savedBuilderPrefs.priceDeviation === 'string' && savedBuilderPrefs.priceDeviation !== ''
+      ? savedBuilderPrefs.priceDeviation
+      : '1.5'
+  );
+  const [maxSafetyOrders, setMaxSafetyOrders] = useState<number>(() =>
+    typeof savedBuilderPrefs.maxSafetyOrders === 'number' && savedBuilderPrefs.maxSafetyOrders >= 1
+      ? savedBuilderPrefs.maxSafetyOrders
+      : 4
+  );
+  const [dcaInterval, setDcaInterval] = useState<'1H' | '4H' | '12H' | '1D' | '1W'>(() =>
+    ['1H', '4H', '12H', '1D', '1W'].includes(savedBuilderPrefs.dcaInterval)
+      ? savedBuilderPrefs.dcaInterval
+      : '1D'
+  );
+  const [dcaInvestment, setDcaInvestment] = useState<string>(() =>
+    typeof savedBuilderPrefs.dcaInvestment === 'string' && savedBuilderPrefs.dcaInvestment !== ''
+      ? savedBuilderPrefs.dcaInvestment
+      : '600'
+  );
 
   // RSI States
-  const [rsiOversold, setRsiOversold] = useState<string>('30');
-  const [rsiOverbought, setRsiOverbought] = useState<string>('70');
-  const [rsiPeriod, setRsiPeriod] = useState<number>(14);
-  const [rsiTradeAmount, setRsiTradeAmount] = useState<string>('150');
+  const [rsiOversold, setRsiOversold] = useState<string>(() =>
+    typeof savedBuilderPrefs.rsiOversold === 'string' && savedBuilderPrefs.rsiOversold !== ''
+      ? savedBuilderPrefs.rsiOversold
+      : '30'
+  );
+  const [rsiOverbought, setRsiOverbought] = useState<string>(() =>
+    typeof savedBuilderPrefs.rsiOverbought === 'string' && savedBuilderPrefs.rsiOverbought !== ''
+      ? savedBuilderPrefs.rsiOverbought
+      : '70'
+  );
+  const [rsiPeriod, setRsiPeriod] = useState<number>(() =>
+    typeof savedBuilderPrefs.rsiPeriod === 'number' && savedBuilderPrefs.rsiPeriod >= 2
+      ? savedBuilderPrefs.rsiPeriod
+      : 14
+  );
+  const [rsiTradeAmount, setRsiTradeAmount] = useState<string>(() =>
+    typeof savedBuilderPrefs.rsiTradeAmount === 'string' && savedBuilderPrefs.rsiTradeAmount !== ''
+      ? savedBuilderPrefs.rsiTradeAmount
+      : '150'
+  );
 
   // Advanced User Configurations
-  const [sensitivity, setSensitivity] = useState<'HIGH' | 'MEDIUM' | 'LOW'>('MEDIUM');
-  const [trailingStopLoss, setTrailingStopLoss] = useState<boolean>(false);
-  const [trailingTakeProfit, setTrailingTakeProfit] = useState<boolean>(false);
-  const [stopLossPercent, setStopLossPercent] = useState<string>('');
-  const [takeProfitPercent, setTakeProfitPercent] = useState<string>('');
+  const [sensitivity, setSensitivity] = useState<'HIGH' | 'MEDIUM' | 'LOW'>(() =>
+    savedBuilderPrefs.sensitivity === 'HIGH' || savedBuilderPrefs.sensitivity === 'LOW'
+      ? savedBuilderPrefs.sensitivity
+      : 'MEDIUM'
+  );
+  const [trailingStopLoss, setTrailingStopLoss] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.trailingStopLoss === 'boolean' ? savedBuilderPrefs.trailingStopLoss : false
+  );
+  const [trailingTakeProfit, setTrailingTakeProfit] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.trailingTakeProfit === 'boolean' ? savedBuilderPrefs.trailingTakeProfit : false
+  );
+  const [stopLossPercent, setStopLossPercent] = useState<string>(() =>
+    typeof savedBuilderPrefs.stopLossPercent === 'string' && savedBuilderPrefs.stopLossPercent !== ''
+      ? savedBuilderPrefs.stopLossPercent
+      : '3.5'
+  );
+  const [takeProfitPercent, setTakeProfitPercent] = useState<string>(() =>
+    typeof savedBuilderPrefs.takeProfitPercent === 'string'
+      ? savedBuilderPrefs.takeProfitPercent
+      : '7.5'
+  );
 
-  // Sync inputs with pair price on swap
+  // Persist all Bot Builder & Radar preferences continuously
   useEffect(() => {
-    setLowerPrice((activePair.currentPrice * 0.85).toFixed(1));
-    setUpperPrice((activePair.currentPrice * 1.15).toFixed(1));
-  }, [activePair.symbol]);
+    try {
+      localStorage.setItem('almoharif_bot_builder_settings_v1', JSON.stringify({
+        rightPanelTab,
+        scannerFilter,
+        autoPilotVolatile,
+        selectedBotType,
+        isSmartMode,
+        targetScope,
+        reboundFocusEnabled,
+        reboundTimeframes,
+        minTradeAmount,
+        autoRebalance,
+        lowerPrice,
+        upperPrice,
+        gridLines,
+        gridInvestment,
+        baseOrderSize,
+        safetyOrderSize,
+        priceDeviation,
+        maxSafetyOrders,
+        dcaInterval,
+        dcaInvestment,
+        rsiOversold,
+        rsiOverbought,
+        rsiPeriod,
+        rsiTradeAmount,
+        sensitivity,
+        trailingStopLoss,
+        trailingTakeProfit,
+        stopLossPercent,
+        takeProfitPercent,
+      }));
+      window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+    } catch { /* ignore storage quota errors */ }
+  }, [
+    rightPanelTab, scannerFilter, autoPilotVolatile, selectedBotType, isSmartMode,
+    targetScope, reboundFocusEnabled, reboundTimeframes, minTradeAmount, autoRebalance,
+    lowerPrice, upperPrice, gridLines, gridInvestment, baseOrderSize, safetyOrderSize,
+    priceDeviation, maxSafetyOrders, dcaInterval, dcaInvestment, rsiOversold, rsiOverbought,
+    rsiPeriod, rsiTradeAmount, sensitivity, trailingStopLoss, trailingTakeProfit,
+    stopLossPercent, takeProfitPercent
+  ]);
 
-  // Adjust defaults depending on available Futures USDT (useful for micro-funds / small balance down to $1)
-  const hasInitializedDefaultsRef = useRef(false);
+  // Sync grid bounds ONLY when user actively swaps to a different pair after mount
+  const prevPairSymbolRef = useRef<string>(activePair.symbol);
+  useEffect(() => {
+    if (prevPairSymbolRef.current !== activePair.symbol) {
+      prevPairSymbolRef.current = activePair.symbol;
+      setLowerPrice((activePair.currentPrice * 0.85).toFixed(1));
+      setUpperPrice((activePair.currentPrice * 1.15).toFixed(1));
+    }
+  }, [activePair.symbol, activePair.currentPrice]);
+
+  // Adjust defaults depending on available Futures USDT ONLY if user hasn't saved custom values
+  const hasInitializedDefaultsRef = useRef(Boolean(savedBuilderPrefs.gridInvestment || savedBuilderPrefs.dcaInvestment));
   useEffect(() => {
     if (!hasInitializedDefaultsRef.current && portfolio?.futuresUsdt !== undefined && portfolio.futuresUsdt > 0) {
       hasInitializedDefaultsRef.current = true;
@@ -685,8 +844,8 @@ export default function BotTrading({
           upperPrice: parsedUp,
           gridLines,
           investmentAmount: parsedInvest,
-          stopLoss: parseFloat(stopLossPercent) || undefined,
-          takeProfit: parseFloat(takeProfitPercent) || undefined,
+          stopLoss: parseFloat(stopLossPercent) || 3.5,
+          takeProfit: parseFloat(takeProfitPercent) || 7.5,
           trailingStopLoss,
           trailingTakeProfit,
           sensitivity
@@ -719,6 +878,8 @@ export default function BotTrading({
           maxSafetyOrders,
           investmentInterval: dcaInterval,
           totalInvestment: parsedInvest,
+          stopLoss: parseFloat(stopLossPercent) || 4.0,
+          takeProfit: parseFloat(takeProfitPercent) || 8.0,
           trailingStopLoss,
           trailingTakeProfit,
           sensitivity
@@ -748,8 +909,8 @@ export default function BotTrading({
           overboughtThreshold: parsedOverbought,
           rsiPeriod,
           tradeAmount: parsedTradeAmount,
-          stopLoss: parseFloat(stopLossPercent) || undefined,
-          takeProfit: parseFloat(takeProfitPercent) || undefined,
+          stopLoss: parseFloat(stopLossPercent) || 3.5,
+          takeProfit: parseFloat(takeProfitPercent) || 7.5,
           trailingStopLoss,
           trailingTakeProfit,
           sensitivity

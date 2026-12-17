@@ -4,8 +4,8 @@ export function evaluateRisk(
   volatility: number = 2 // standard 2%
 ): { passed: boolean, tp: number, sl: number, rr: number } {
   
-  // Widen stop loss significantly to prevent early exit due to normal market fluctuations
-  const slRisk = Math.max(volatility * 2.5, 3.0); // Minimum 3.0% SL
+  // Protective volatility-adjusted SL (1.2% to 4.0% price move) so leveraged ROE loss stays controlled
+  const slRisk = Math.min(4.0, Math.max(volatility * 0.9, 1.2));
   const tpTarget = slRisk * 2; // Target 2x SL risk for Take Profit
   
   let stopLossRef = price;

@@ -314,3 +314,101 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
     dropFromHighPct,
   };
 }
+
+export function evaluateSupportResistanceGuard(
+  inputs: EngineInputs,
+  direction: 'BUY' | 'SELL'
+): { passed: boolean; reason: string | null; support: number; resistance: number } {
+  const pCurrent = inputs.currentPrice;
+  const rawBars =
+    inputs.hist15m && inputs.hist15m.length >= 8
+      ? inputs.hist15m
+      : inputs.hist5m && inputs.hist5m.length >= 8
+      ? inputs.hist5m
+      : [];
+
+  if (!Number.isFinite(pCurrent) || pCurrent <= 0 || rawBars.length < 8) {
+    return { passed: true, reason: null, support: pCurrent * 0.97, resistance: pCurrent * 1.03 };
+  }
+
+  const normalized = rawBars
+    .map((b, idx) => {
+      const close = Number(b.price);
+      const prevClose = idx > 0 ? Number(rawBars[idx - 1].price) || close : close;
+      const open = b.open && b.open > 0 ? b.open : prevClose;
+      const high = b.high && b.high > 0 ? Math.max(b.high, open, close) : Math.max(open, close);
+      const low = b.low && b.low > 0 ? Math.min(b.low, open, close) : Math.min(open, close);
+      return { open, high, low, close };
+    })
+    .filter((b) => Number.isFinite(b.close) && b.close > 0);
+
+  if (normalized.length < 8) {
+    return { passed: true, reason: null, support: pCurrent * 0.97, resistance: pCurrent * 1.03 };
+  }
+
+  // Reference structural window excluding the last 2 active/recent bars so breakdowns are visible
+  const refWindow = normalized.slice(Math.max(0, normalized.length - 26), Math.max(4, normalized.length - 2));
+  const priorSupport = Math.min(...refWindow.map((b) => b.low));
+  const priorResistance = Math.max(...refWindow.map((b) => b.high));
+  const prevClosed = normalized[normalized.length - 2];
+  const lastClosed = normalized[normalized.length - 1];
+
+  let consecRed = 0;
+  for (let i = normalized.length - 1; i >= Math.max(0, normalized.length - 5); i--) {
+    if (normalized[i].close <= normalized[i].open) consecRed++;
+    else break;
+  }
+  let consecGreen = 0;
+  for (let i = normalized.length - 1; i >= Math.max(0, normalized.length - 5); i--) {
+    if (normalized[i].close >= normalized[i].open) consecGreen++;
+    else break;
+  }
+
+  if (direction === 'BUY') {
+    // 1. Price actively breaking below structural support without confirmed reclaim
+    if (priorSupport > 0 && pCurrent < priorSupport * 0.9985) {
+      return {
+        passed: false,
+        reason: `Support Breakdown Guard: Price ($${pCurrent.toFixed(4)}) broke below support ($${priorSupport.toFixed(4)})`,
+        support: priorSupport,
+        resistance: priorResistance,
+      };
+    }
+
+    // 2. Price sitting right on vulnerable support under sustained selling pressure (falling knife)
+    const nearSupport = priorSupport > 0 && pCurrent <= priorSupport * 1.003;
+    const stillFalling = pCurrent <= prevClosed.close && lastClosed.close <= prevClosed.close;
+    if (nearSupport && consecRed >= 2 && stillFalling) {
+      return {
+        passed: false,
+        reason: `Weak Support Guard: Testing vulnerable support ($${priorSupport.toFixed(4)}) under ${consecRed} bearish candles without bounce confirmation`,
+        support: priorSupport,
+        resistance: priorResistance,
+      };
+    }
+  } else if (direction === 'SELL') {
+    // 1. Price breaking above structural resistance
+    if (priorResistance > 0 && pCurrent > priorResistance * 1.0015) {
+      return {
+        passed: false,
+        reason: `Resistance Breakout Guard: Price ($${pCurrent.toFixed(4)}) broke above resistance ($${priorResistance.toFixed(4)})`,
+        support: priorSupport,
+        resistance: priorResistance,
+      };
+    }
+
+    // 2. Price pressing against resistance under consecutive bullish candles without rejection
+    const nearResistance = priorResistance > 0 && pCurrent >= priorResistance * 0.997;
+    const stillPushing = pCurrent >= prevClosed.close && lastClosed.close >= prevClosed.close;
+    if (nearResistance && consecGreen >= 2 && stillPushing) {
+      return {
+        passed: false,
+        reason: `Resistance Pressure Guard: Testing resistance ($${priorResistance.toFixed(4)}) under ${consecGreen} bullish candles without rejection`,
+        support: priorSupport,
+        resistance: priorResistance,
+      };
+    }
+  }
+
+  return { passed: true, reason: null, support: priorSupport, resistance: priorResistance };
+}

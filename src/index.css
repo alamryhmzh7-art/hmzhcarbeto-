@@ -54,134 +54,215 @@ body {
   overflow-x: hidden;
 }
 
-/* --- LIGHT THEME INJECTION (Warm Paper / Cream / Eye Comfort Mode) --- */
+/* --- LIGHT THEME INJECTION (Binance Eye-Comfort Matte Neutral Palette) --- */
 .theme-light {
-  background-color: #f7f8fa !important;
-  color: #2e3846 !important;
+  background-color: #F5F6F8 !important;
+  color: #1E2329 !important;
 }
 
 .theme-light ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.2);
+  background: rgba(112, 122, 138, 0.28);
 }
 
-/* Light Mode Background Overrides for dark containers */
-.theme-light #app-header,
+/* Top Navigation Header */
+.theme-light header,
+.theme-light #app-header {
+  background-color: #FAFAFA !important;
+  color: #1E2329 !important;
+  border-bottom: 1px solid #E6E8EA !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+/* Layered Surface Hierarchy (Soft Off-White Canvas + Clean Matte Cards + Recessed Wells) */
+.theme-light main {
+  background-color: #F5F6F8 !important;
+}
+
 .theme-light .bg-slate-900,
-.theme-light .bg-slate-950,
-.theme-light .bg-slate-800 {
-  background-color: #ffffff !important;
-  color: #2e3846 !important;
+.theme-light .bg-slate-900\/95,
+.theme-light .bg-slate-900\/98,
+.theme-light .bg-slate-900\/90,
+.theme-light .bg-slate-900\/80 {
+  background-color: #FFFFFF !important;
+  color: #1E2329 !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
 }
 
-.theme-light main,
-.theme-light [class*="bg-slate-950"],
-.theme-light [class*="bg-slate-900"] {
-  background-color: #f1f3f6;
+.theme-light .bg-slate-950,
+.theme-light .bg-slate-950\/95,
+.theme-light .bg-slate-950\/90,
+.theme-light .bg-slate-950\/80 {
+  background-color: #F0F2F5 !important;
+  color: #1E2329 !important;
+}
+
+.theme-light .bg-slate-800,
+.theme-light .bg-slate-800\/80,
+.theme-light .bg-slate-800\/60,
+.theme-light .bg-slate-800\/50 {
+  background-color: #EBEEF2 !important;
+  color: #1E2329 !important;
 }
 
 .theme-light .bg-slate-900\/50,
-.theme-light .bg-slate-950\/50,
-.theme-light .bg-slate-800\/50,
-.theme-light .bg-slate-900\/40,
-.theme-light .bg-slate-950\/40,
-.theme-light .bg-slate-950\/80,
 .theme-light .bg-slate-900\/60,
+.theme-light .bg-slate-900\/40,
+.theme-light .bg-slate-950\/60,
+.theme-light .bg-slate-950\/50,
+.theme-light .bg-slate-950\/40,
+.theme-light .bg-slate-950\/30,
 .theme-light .bg-slate-950\/20 {
-  background-color: rgba(241, 245, 249, 0.85);
+  background-color: #F7F8FA !important;
 }
 
-/* Border Overrides */
+/* Soft Tinted Semantic Cards (Prevent dark emerald/rose/amber/indigo blocks in Day Mode) */
+.theme-light [class*="bg-emerald-950"],
+.theme-light [class*="bg-emerald-900"] {
+  background-color: #ECFDF5 !important;
+}
+.theme-light [class*="bg-rose-950"],
+.theme-light [class*="bg-rose-900"] {
+  background-color: #FFF1F2 !important;
+}
+.theme-light [class*="bg-amber-950"],
+.theme-light [class*="bg-amber-900"] {
+  background-color: #FFFBEB !important;
+}
+.theme-light [class*="bg-indigo-950"],
+.theme-light [class*="bg-indigo-900"] {
+  background-color: #EEF2FF !important;
+}
+.theme-light [class*="bg-cyan-950"],
+.theme-light [class*="bg-cyan-900"] {
+  background-color: #ECFEFF !important;
+}
+
+/* Crisp Hairline Borders (Binance Light Mode #EAECEF) */
+.theme-light [class*="border-slate-900"],
 .theme-light [class*="border-slate-800"],
-.theme-light [class*="border-slate-700"],
-.theme-light [class*="border-slate-900"] {
-  border-color: #e2e8f0;
+.theme-light [class*="border-slate-700"] {
+  border-color: #EAECEF !important;
 }
-
-/* Do NOT override border-transparent */
+.theme-light [class*="border-emerald-900"] {
+  border-color: #A7F3D0 !important;
+}
+.theme-light [class*="border-rose-900"] {
+  border-color: #FECDD3 !important;
+}
+.theme-light [class*="border-amber-900"] {
+  border-color: #FDE68A !important;
+}
+.theme-light [class*="border-indigo-900"],
+.theme-light [class*="border-indigo-950"] {
+  border-color: #C7D2FE !important;
+}
 .theme-light .border-transparent {
   border-color: transparent !important;
 }
 
-/* Text Color Overrides for dark theme text classes */
+/* Typographic Ink Hierarchy (Binance Light Mode #1E2329 / #474D57 / #707A8A) */
+.theme-light .text-white,
 .theme-light .text-slate-100,
 .theme-light .text-slate-200,
-.theme-light .text-slate-300,
-.theme-light .text-slate-400,
 .theme-light h1,
 .theme-light h2,
 .theme-light h3,
 .theme-light h4,
 .theme-light h5,
-.theme-light h6,
+.theme-light h6 {
+  color: #1E2329 !important;
+}
+
+.theme-light .text-slate-300,
 .theme-light label {
-  color: #1e293b !important;
+  color: #474D57 !important;
 }
 
+.theme-light .text-slate-400,
 .theme-light .text-slate-500 {
-  color: #64748b !important;
+  color: #707A8A !important;
 }
 
-/* Ensure text-white inside buttons or badge highlights stays white */
-.theme-light .bg-emerald-500 .text-white,
-.theme-light .bg-emerald-600 .text-white,
-.theme-light .bg-rose-500 .text-white,
-.theme-light .bg-rose-600 .text-white,
-.theme-light .bg-indigo-600 .text-white,
-.theme-light .bg-blue-600 .text-white,
-.theme-light button.bg-emerald-500,
-.theme-light button.bg-emerald-600,
-.theme-light button.bg-rose-500,
-.theme-light button.bg-rose-600,
-.theme-light button.bg-indigo-600,
-.theme-light button.bg-blue-600 {
-  color: #ffffff !important;
+/* Keep white ink strictly inside vibrant filled CTA buttons & active pills */
+.theme-light .bg-emerald-500,
+.theme-light .bg-emerald-600,
+.theme-light .bg-rose-500,
+.theme-light .bg-rose-600,
+.theme-light .bg-indigo-600,
+.theme-light .bg-blue-600,
+.theme-light .bg-amber-600,
+.theme-light .bg-emerald-500 *,
+.theme-light .bg-emerald-600 *,
+.theme-light .bg-rose-500 *,
+.theme-light .bg-rose-600 *,
+.theme-light .bg-indigo-600 *,
+.theme-light .bg-blue-600 * {
+  color: #FFFFFF !important;
 }
 
-/* Status Accents in Light Mode */
+/* Balanced Binance Trading Accents */
+.theme-light .text-emerald-300,
 .theme-light .text-emerald-400,
 .theme-light .text-emerald-500 {
-  color: #059669;
+  color: #03A66D !important;
 }
+.theme-light .text-rose-300,
 .theme-light .text-rose-400,
+.theme-light .text-rose-450,
 .theme-light .text-rose-500 {
-  color: #dc2626;
+  color: #CF304A !important;
 }
+.theme-light .text-amber-300,
 .theme-light .text-amber-400,
 .theme-light .text-amber-500 {
-  color: #d97706;
+  color: #B7791F !important;
 }
+.theme-light .text-indigo-300,
 .theme-light .text-indigo-400,
 .theme-light .text-indigo-500 {
-  color: #4f46e5;
+  color: #4338CA !important;
+}
+.theme-light .text-cyan-300,
+.theme-light .text-cyan-400 {
+  color: #0E7490 !important;
 }
 
-/* Inputs, Select, Textareas */
+/* Inputs, Selects & Textareas */
 .theme-light input,
 .theme-light select,
 .theme-light textarea {
-  background-color: #ffffff !important;
-  color: #0f172a !important;
-  border-color: #cbd5e1 !important;
+  background-color: #F8F9FA !important;
+  color: #1E2329 !important;
+  border-color: #D9DDE3 !important;
 }
 
 .theme-light input:focus,
 .theme-light select:focus,
 .theme-light textarea:focus {
-  border-color: #10b981 !important;
+  background-color: #FFFFFF !important;
+  border-color: #C99400 !important;
+  outline: none;
 }
 
-/* Headers & Navigation */
-.theme-light header,
-.theme-light #app-header {
-  background-color: #ffffff !important;
-  border-bottom: 1px solid #e2e8f0 !important;
+/* Markdown Analyst Content in Light Mode */
+.theme-light .markdown-body,
+.theme-light .markdown-body p,
+.theme-light .markdown-body li {
+  color: #2B3139 !important;
+}
+.theme-light .markdown-body code {
+  background-color: #EAECEF !important;
+  color: #1E2329 !important;
+  padding: 0.1rem 0.3rem;
+  border-radius: 0.25rem;
 }
 
-/* Charts adjustments */
+/* Charts Adjustments */
 .theme-light .recharts-cartesian-grid-horizontal line,
 .theme-light .recharts-cartesian-grid-vertical line {
-  stroke: #e2e8f0 !important;
+  stroke: #EAECEF !important;
 }
 .theme-light .recharts-text {
-  fill: #475569 !important;
+  fill: #707A8A !important;
 }
+

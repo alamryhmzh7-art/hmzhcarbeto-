@@ -1,6 +1,6 @@
 import { EngineInputs } from './types';
 import { checkTradeEntry } from './TradeExecution';
-import { deriveMarketMetrics, calculateWilderRsi, detectFirstCandleRebound } from './indicators';
+import { deriveMarketMetrics, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard } from './indicators';
 
 export function validateSignal(inputs: EngineInputs, score: number, direction: string): { passed: boolean, reason: string | null } {
   const pCurrent = inputs.currentPrice;
@@ -17,6 +17,12 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     const trendCheck = checkTradeEntry(inputs, direction as 'BUY' | 'SELL');
     if (!trendCheck.passed) {
       return { passed: false, reason: trendCheck.reason };
+    }
+
+    // 1.25 Structural Support-Breakdown & Weak-Support Guard
+    const srGuard = evaluateSupportResistanceGuard(inputs, direction as 'BUY' | 'SELL');
+    if (!srGuard.passed) {
+      return { passed: false, reason: srGuard.reason };
     }
   }
 
@@ -41,35 +47,36 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     return { passed: false, reason: `Score too low (${score}/100). Requires high-conviction alignment (>= 80)` };
   }
 
-  // 3. Momentum & Anti-Exhaustion RSI Filter (allow oversold/overbought bounces on Candle #1, block chased extremes)
+  // 3. Strict Momentum & Anti-Overbought / Anti-Oversold RSI Filter
   if (direction === 'BUY') {
+    // Never buy in overbought conditions even if a 5m micro-bounce fires
+    if (rsi > 59) {
+      return {
+        passed: false,
+        reason: `Overbought Guard: 15m RSI (${rsi.toFixed(1)}) is overextended (> 59) — BUY blocked`
+      };
+    }
     const isOversold = rsi <= 45;
-    const isSweetSpot = rsi >= 48 && rsi <= 59;
+    const isSweetSpot = rsi >= 47 && rsi <= 58;
     if (!isOversold && !isSweetSpot && !isFirstCandleMatch) {
       return {
         passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe BUY rebound zone (<= 45 or 48–59)`
-      };
-    }
-    if (rsi > 62) {
-      return {
-        passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) already overextended (> 62)`
+        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe BUY rebound zone (<= 45 or 47–58)`
       };
     }
   } else if (direction === 'SELL') {
+    if (rsi < 41) {
+      return {
+        passed: false,
+        reason: `Oversold Guard: 15m RSI (${rsi.toFixed(1)}) is oversold (< 41) — SELL blocked`
+      };
+    }
     const isOverbought = rsi >= 55;
-    const isSweetSpot = rsi >= 41 && rsi <= 52;
+    const isSweetSpot = rsi >= 42 && rsi <= 53;
     if (!isOverbought && !isSweetSpot && !isFirstCandleMatch) {
       return {
         passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe SELL rejection zone (>= 55 or 41–52)`
-      };
-    }
-    if (rsi < 38) {
-      return {
-        passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) already oversold (< 38)`
+        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe SELL rejection zone (>= 55 or 42–53)`
       };
     }
   }
@@ -100,7 +107,7 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
           reason: `Late Entry Blocked: Already bounced +${(((pCurrent - low5m) / low5m) * 100).toFixed(2)}% off 5m low`
         };
       }
-      if (rsi5m !== undefined && rsi5m > 60) {
+      if (rsi5m !== undefined && rsi5m > 58) {
         return {
           passed: false,
           reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already overbought after bounce`
@@ -120,10 +127,10 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
           reason: `Late Entry Blocked: Already dropped -${(((high5m - pCurrent) / high5m) * 100).toFixed(2)}% off 5m high`
         };
       }
-      if (rsi5m !== undefined && rsi5m < 40) {
+      if (rsi5m !== undefined && rsi5m < 42) {
         return {
           passed: false,
-          reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already oversold`
+          reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already oversold (< 42)`
         };
       }
       if (!isFirstCandleMatch && pCurrent >= prev5m) {

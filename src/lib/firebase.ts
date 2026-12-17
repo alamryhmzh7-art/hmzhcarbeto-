@@ -217,6 +217,12 @@ const initUserProfile = async (user: User) => {
 };
 
 export const logout = async () => {
+  try {
+    localStorage.removeItem('almoharif_cached_session');
+    localStorage.removeItem('almoharif_user_uid');
+  } catch {
+    // ignore storage errors
+  }
   await signOut(auth);
   window.location.reload();
 };

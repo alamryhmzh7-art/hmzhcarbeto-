@@ -25,7 +25,7 @@ import {
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot } from "../types";
-import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma } from "../engine";
+import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 
@@ -340,14 +340,23 @@ export default function FuturesTrading({
         const result = await response.json();
         if (result.success) {
           lastCloseTimeRef.current[target.symbol.toUpperCase()] = Date.now();
+          const estFee = target.amount * (target.entryPrice + (target.currentPrice || target.entryPrice)) * 0.0005;
+          const netProfit = parseFloat(((target.unrealizedPnl || 0) - estFee).toFixed(2));
+          const roePct = target.margin && target.margin > 0
+            ? parseFloat(((netProfit / target.margin) * 100).toFixed(1))
+            : parseFloat((target.unrealizedPnlPercent || 0).toFixed(1));
+          const signedNet = `${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}`;
           if (onTriggerToastRef.current) {
             onTriggerToastRef.current({
               id: Date.now().toString(),
               symbol: target.symbol,
               timestamp: Date.now(),
-              isMilestone: true,
-              aiExplanationAr: `✅ [بينانس عقود آجلة حقيقية] تم إغلاق مركز ${target.symbol} بنجاح عبر السوق!`,
-              aiExplanationEn: `✅ [Binance Live Futures] Successfully executed market close for ${target.symbol} position!`,
+              profit: netProfit,
+              milestonePercentage: roePct,
+              isMilestone: netProfit > 0,
+              isVolatilityWarning: netProfit < 0,
+              aiExplanationAr: `✅ [بينانس عقود آجلة حقيقية] تم إغلاق مركز ${target.symbol} عبر السوق (صافي النتيجة: ${signedNet} USDT | ${roePct >= 0 ? '+' : ''}${roePct}%).`,
+              aiExplanationEn: `✅ [Binance Live Futures] Closed ${target.symbol} position (Net PnL: ${signedNet} USDT | ${roePct >= 0 ? '+' : ''}${roePct}%).`,
             });
           }
           await fetchRealFuturesData();
@@ -375,16 +384,29 @@ export default function FuturesTrading({
         }, 3000);
       }
     } else {
-      // Local/Simulated position close
+      // Local/Simulated position close: compute net PnL after fees & refund margin + netProfit to wallet
       lastCloseTimeRef.current[target.symbol.toUpperCase()] = Date.now();
+      const estFee = target.amount * (target.entryPrice + (target.currentPrice || target.entryPrice)) * 0.0005;
+      const netProfit = parseFloat(((target.unrealizedPnl || 0) - estFee).toFixed(2));
+      const roePct = target.margin && target.margin > 0
+        ? parseFloat(((netProfit / target.margin) * 100).toFixed(1))
+        : parseFloat((target.unrealizedPnlPercent || 0).toFixed(1));
+      const signedNet = `${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}`;
+      if (onUpdatePortfolioRef.current) {
+        onUpdatePortfolioRef.current(Math.max(0, (target.margin || 0) + netProfit), 0);
+      }
       setPositions((prev) => prev.filter((p) => p.id !== id));
       if (onTriggerToastRef.current) {
         onTriggerToastRef.current({
           id: Date.now().toString(),
           symbol: target.symbol,
           timestamp: Date.now(),
-          aiExplanationAr: `📉 تم إغلاق مركز ${target.symbol} بنجاح!`,
-          aiExplanationEn: `📉 Successfully closed ${target.symbol} position.`,
+          profit: netProfit,
+          milestonePercentage: roePct,
+          isMilestone: netProfit > 0,
+          isVolatilityWarning: netProfit < 0,
+          aiExplanationAr: `📉 تم إغلاق مركز ${target.symbol} — الصافي المضاف للمحفظة: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
+          aiExplanationEn: `📉 Closed ${target.symbol} — Net returned to balance: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
         });
       }
       closingLockRef.current[id] = false;
@@ -495,17 +517,39 @@ export default function FuturesTrading({
     const saved = localStorage.getItem("almoharif_futures_manual_ordertype");
     return saved ? JSON.parse(saved) : "MARKET";
   });
-  const [stopLoss, setStopLoss] = useState<string>("");
+  const [stopLoss, setStopLoss] = useState<string>(() => {
+    try { return localStorage.getItem("almoharif_futures_manual_sl") || ""; } catch { return ""; }
+  });
   const [autoStopLoss5Percent, setAutoStopLoss5Percent] = useState<boolean>(() => {
-    const saved = localStorage.getItem("almoharif_futures_auto_sl_5");
-    return saved ? JSON.parse(saved) : false;
+    try {
+      const saved = localStorage.getItem("almoharif_futures_auto_sl_5");
+      return saved === null ? true : JSON.parse(saved);
+    } catch {
+      return true;
+    }
   });
 
-  const [takeProfit, setTakeProfit] = useState<string>("");
-  const [trailingStopEnabled, setTrailingStopEnabled] = useState<boolean>(false);
-  const [trailingStopOffset, setTrailingStopOffset] = useState<string>("");
-  const [trailingTakeProfitEnabled, setTrailingTakeProfitEnabled] = useState<boolean>(false);
-  const [trailingTakeProfitOffset, setTrailingTakeProfitOffset] = useState<string>("");
+  const [takeProfit, setTakeProfit] = useState<string>(() => {
+    try { return localStorage.getItem("almoharif_futures_manual_tp") || ""; } catch { return ""; }
+  });
+  const [trailingStopEnabled, setTrailingStopEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("almoharif_futures_manual_trail_sl_en");
+      return saved ? JSON.parse(saved) : false;
+    } catch { return false; }
+  });
+  const [trailingStopOffset, setTrailingStopOffset] = useState<string>(() => {
+    try { return localStorage.getItem("almoharif_futures_manual_trail_sl_off") || ""; } catch { return ""; }
+  });
+  const [trailingTakeProfitEnabled, setTrailingTakeProfitEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("almoharif_futures_manual_trail_tp_en");
+      return saved ? JSON.parse(saved) : false;
+    } catch { return false; }
+  });
+  const [trailingTakeProfitOffset, setTrailingTakeProfitOffset] = useState<string>(() => {
+    try { return localStorage.getItem("almoharif_futures_manual_trail_tp_off") || ""; } catch { return ""; }
+  });
   const [aiTrailingStopEnabled, setAiTrailingStopEnabled] = useState<boolean>(() => {
     const saved = localStorage.getItem("almoharif_futures_ai_trailing");
     return saved ? JSON.parse(saved) : false;
@@ -594,7 +638,14 @@ export default function FuturesTrading({
       "almoharif_futures_ai_trailing",
       JSON.stringify(aiTrailingStopEnabled),
     );
-  }, [positionSide, marginType, leverage, orderAmountUsdt, orderType, autoStopLoss5Percent, aiTrailingStopEnabled]);
+    localStorage.setItem("almoharif_futures_manual_sl", stopLoss);
+    localStorage.setItem("almoharif_futures_manual_tp", takeProfit);
+    localStorage.setItem("almoharif_futures_manual_trail_sl_en", JSON.stringify(trailingStopEnabled));
+    localStorage.setItem("almoharif_futures_manual_trail_sl_off", trailingStopOffset);
+    localStorage.setItem("almoharif_futures_manual_trail_tp_en", JSON.stringify(trailingTakeProfitEnabled));
+    localStorage.setItem("almoharif_futures_manual_trail_tp_off", trailingTakeProfitOffset);
+    window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+  }, [positionSide, marginType, leverage, orderAmountUsdt, orderType, autoStopLoss5Percent, aiTrailingStopEnabled, stopLoss, takeProfit, trailingStopEnabled, trailingStopOffset, trailingTakeProfitEnabled, trailingTakeProfitOffset]);
 
   // Algorithmic Automatic Bot Configuration
   const [algoExecutionMode, setAlgoExecutionMode] = useState<"SMART_AUTO" | "MANUAL_CONFIG">(() => {
@@ -758,70 +809,84 @@ export default function FuturesTrading({
   ]);
 
 
-  // Handle Auto 5% Stop Loss (Smart Protection Shield) & Manual Stop Loss Price
+  // Handle Auto Stop Loss (Smart Protection Shield) & Manual Stop Loss Price (Live + Sandbox)
   useEffect(() => {
-    if (!isLiveTrading) return;
     const interval = setInterval(() => {
       const currentPositions = positionsRef.current;
       if (!currentPositions || currentPositions.length === 0) return;
-      
+
       currentPositions.forEach((p) => {
-        // Only process live positions for automatic exits
-        if (p.id.startsWith("pos-live-")) {
-          const peak = p.maxPnlPercent ?? p.unrealizedPnlPercent;
-          const current = p.unrealizedPnlPercent;
-          const retrace = peak - current;
+        const isLivePos = p.id.startsWith("pos-live-");
+        if (isLiveTrading ? !isLivePos : isLivePos) return;
 
-          // A) Smart Rebound Exhaustion Exit (Only if Algo Bot is ACTIVE and managing this)
-          // AND add a grace period for any new position to prevent immediate friction
-          const isGracePeriodOver = Date.now() - (p.timestamp || Date.now()) > 180000; // Robust 3 minutes grace period to let trades breathe
-          
-          // Relaxed logic: Only protect if profit is actually significant
-          const isReboundComplete = isAlgoActive && isGracePeriodOver && ((peak > 15 && retrace > 5) || (peak > 30 && retrace > 10));
-
-          if (isReboundComplete) {
+        // 0) Explicit Stop Loss price trigger (executes immediately without delay)
+        if (typeof p.stopLoss === "number" && Number.isFinite(p.stopLoss) && p.stopLoss > 0 && p.currentPrice > 0) {
+          const hitExplicitSl =
+            (p.side === "LONG" && p.currentPrice <= p.stopLoss) ||
+            (p.side === "SHORT" && p.currentPrice >= p.stopLoss);
+          if (hitExplicitSl) {
             if (closingLockRef.current[p.id]) return;
             closingLockRef.current[p.id] = true;
-            console.log(`[Smart Exit] Rebound Completed. Closing ${p.symbol} to secure profits. Peak: ${peak.toFixed(2)}%, Current: ${current.toFixed(2)}%`);
+            console.log(`[Explicit SL Trigger] ${p.symbol} hit SL $${p.stopLoss} (Current: $${p.currentPrice})`);
             handleClosePositionRef.current(p.id);
             return;
           }
+        }
 
-          // B) Standard Auto Shield (Trailing Stop Loss in Profit)
-          if (autoStopLoss5Percent && isGracePeriodOver) {
-            const retraceTrigger = peak > 15.0 ? 8.0 : 5.0; // Allowed retrace 8% in high profit trades
-            
-            if ((peak > 15.0 && current <= peak - retraceTrigger) || current <= -25.0) { 
+        const peak = p.maxPnlPercent ?? p.unrealizedPnlPercent;
+        const current = p.unrealizedPnlPercent;
+        const retrace = peak - current;
+
+        // Catastrophic immediate protection when Auto SL Shield is active (even before grace window)
+        if (autoStopLoss5Percent && current <= -15.0) {
+          if (closingLockRef.current[p.id]) return;
+          closingLockRef.current[p.id] = true;
+          console.log(`[Auto Shield Emergency SL] ${p.symbol} ROE hit ${current.toFixed(2)}%`);
+          handleClosePositionRef.current(p.id);
+          return;
+        }
+
+        const isGracePeriodOver = Date.now() - (p.timestamp || Date.now()) > 120000;
+
+        // A) Smart Rebound Exhaustion Exit (Only if Algo Bot is ACTIVE and managing this)
+        const isReboundComplete = isAlgoActive && isGracePeriodOver && ((peak > 15 && retrace > 5) || (peak > 30 && retrace > 10));
+        if (isReboundComplete) {
+          if (closingLockRef.current[p.id]) return;
+          closingLockRef.current[p.id] = true;
+          handleClosePositionRef.current(p.id);
+          return;
+        }
+
+        // B) Standard Auto Shield (Trailing Stop Loss in Profit + Protected Drawdown Cap)
+        if (autoStopLoss5Percent && isGracePeriodOver) {
+          const retraceTrigger = peak > 15.0 ? 8.0 : 5.0;
+          if ((peak > 15.0 && current <= peak - retraceTrigger) || current <= -12.0) {
+            if (closingLockRef.current[p.id]) return;
+            closingLockRef.current[p.id] = true;
+            console.log(`[Auto Shield SL Trigger] Symbol: ${p.symbol}, PnL: ${current}%, Peak: ${peak}%`);
+            handleClosePositionRef.current(p.id);
+            return;
+          }
+        }
+
+        // C) AI Smart Trailing Stop Logic
+        if (p.isSmartTrailing && p.activationPrice && p.trailingStopOffset) {
+          const isActivated = p.side === 'LONG'
+            ? p.currentPrice >= p.activationPrice
+            : p.currentPrice <= p.activationPrice;
+
+          if (isActivated) {
+            const currentPrice = p.currentPrice;
+            const peakPrice = p.peakPrice || (p.side === 'LONG' ? 0 : 9999999);
+            const retracePercent = p.side === 'LONG'
+              ? ((peakPrice - currentPrice) / peakPrice) * 100
+              : ((currentPrice - peakPrice) / peakPrice) * 100;
+
+            if (retracePercent >= p.trailingStopOffset) {
               if (closingLockRef.current[p.id]) return;
               closingLockRef.current[p.id] = true;
-              console.log(`[Auto Shield SL Trigger] Symbol: ${p.symbol}, PnL: ${current}%, Peak: ${peak}%`);
               handleClosePositionRef.current(p.id);
               return;
-            }
-          }
-
-          // C) AI Smart Trailing Stop Logic
-          if (p.isSmartTrailing && p.activationPrice && p.trailingStopOffset) {
-            const isActivated = p.side === 'LONG' 
-              ? p.currentPrice >= p.activationPrice 
-              : p.currentPrice <= p.activationPrice;
-
-            if (isActivated) {
-              const currentPrice = p.currentPrice;
-              const peakPrice = p.peakPrice || (p.side === 'LONG' ? 0 : 9999999);
-              
-              // Calculate retrace percentage from peak
-              const retracePercent = p.side === 'LONG'
-                ? ((peakPrice - currentPrice) / peakPrice) * 100
-                : ((currentPrice - peakPrice) / peakPrice) * 100;
-
-              if (retracePercent >= p.trailingStopOffset) {
-                 if (closingLockRef.current[p.id]) return;
-                 closingLockRef.current[p.id] = true;
-                 console.log(`[AI Smart Trailing Trigger] Symbol: ${p.symbol}, Retrace: ${retracePercent.toFixed(2)}%, Offset: ${p.trailingStopOffset}%`);
-                 handleClosePositionRef.current(p.id);
-                 return;
-              }
             }
           }
         }
@@ -1053,6 +1118,15 @@ export default function FuturesTrading({
           );
         }
 
+        const parsedManualSl = parseFloat(stopLoss);
+        const entryRefPrice = orderType === "LIMIT" && parseFloat(limitPrice) > 0 ? parseFloat(limitPrice) : activePair.currentPrice;
+        const autoSlOffset = Math.min(0.04, 0.12 / Math.max(1, leverage));
+        const effectiveSlPrice = !isNaN(parsedManualSl) && parsedManualSl > 0
+          ? parsedManualSl
+          : autoStopLoss5Percent && entryRefPrice > 0
+            ? parseFloat((positionSide === "LONG" ? entryRefPrice * (1 - autoSlOffset) : entryRefPrice * (1 + autoSlOffset)).toFixed(entryRefPrice < 1 ? 4 : 2))
+            : undefined;
+
         const response = await fetch("/api/gateway/futures/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1070,6 +1144,8 @@ export default function FuturesTrading({
             marginType: marginType,
             positionSide: positionSide, // Support Hedge Mode
             source: "MANUAL",
+            stopLoss: effectiveSlPrice,
+            autoStopLoss: autoStopLoss5Percent,
           }),
         });
 
@@ -1086,13 +1162,13 @@ export default function FuturesTrading({
         const result = await response.json();
         if (result.success) {
           if (onTriggerToast) {
+            const slInfo = result.stopLossAppliedPrice || effectiveSlPrice;
             onTriggerToast({
               id: Date.now().toString(),
               symbol: activePair.symbol,
               timestamp: Date.now(),
-              isMilestone: true,
-              aiExplanationAr: `🚀 [بينانس عقود آجلة حقيقية] تم إرسال أمر ${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"} بنجاح! الكمية: ${targetQty} ، الرافعة: ${leverage}x.`,
-              aiExplanationEn: `🚀 [Binance Live Futures] Successfully executed ${positionSide} order! Qty: ${targetQty}, Leverage: ${leverage}x.`,
+              aiExplanationAr: `🚀 [بينانس عقود آجلة حقيقية] تم فتح أمر ${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"}! الكمية: ${targetQty} | الرافعة: ${leverage}x${slInfo ? ` | وقف الخسارة الآلي: $${slInfo}` : ''}.`,
+              aiExplanationEn: `🚀 [Binance Live Futures] Opened ${positionSide} order! Qty: ${targetQty}, Leverage: ${leverage}x${slInfo ? `, Protective SL: $${slInfo}` : ''}.`,
             });
           }
         } else {
@@ -1164,25 +1240,29 @@ export default function FuturesTrading({
       onUpdatePortfolio(-requiredMargin, 0);
     }
 
+    const parsedEntry = orderType === "LIMIT" && parseFloat(limitPrice) > 0 ? parseFloat(limitPrice) : currentSpotPrice;
+    const parsedSl = parseFloat(stopLoss);
+    const autoSlOffset = Math.min(0.04, 0.12 / Math.max(1, leverage));
+    const resolvedStopLoss = !isNaN(parsedSl) && parsedSl > 0
+      ? parsedSl
+      : autoStopLoss5Percent
+        ? parseFloat((positionSide === "LONG" ? parsedEntry * (1 - autoSlOffset) : parsedEntry * (1 + autoSlOffset)).toFixed(parsedEntry < 1 ? 4 : 2))
+        : undefined;
+
     const newPosition: FuturesPosition = {
       id: `pos-${Date.now()}`,
       symbol: activePair.symbol,
       side: positionSide,
       leverage: leverage,
       marginType: marginType,
-      entryPrice: parseFloat(
-        (orderType === "LIMIT"
-          ? parseFloat(limitPrice)
-          : currentSpotPrice
-        ).toFixed(2),
-      ),
+      entryPrice: parseFloat(parsedEntry.toFixed(parsedEntry < 1 ? 4 : 2)),
       currentPrice: currentSpotPrice,
       amount: parseFloat(contractsSize.toFixed(4)),
       margin: parseFloat(requiredMargin.toFixed(2)),
       liquidationPrice: parseFloat(currentEstLiqPrice.toFixed(4)),
       unrealizedPnl: 0,
       unrealizedPnlPercent: 0,
-      stopLoss: stopLoss ? parseFloat(stopLoss) : undefined,
+      stopLoss: resolvedStopLoss,
       trailingStopEnabled: trailingStopEnabled,
       trailingStopOffset: trailingStopOffset
         ? parseFloat(trailingStopOffset)
@@ -1191,12 +1271,9 @@ export default function FuturesTrading({
       trailingTakeProfitOffset: trailingTakeProfitOffset
         ? parseFloat(trailingTakeProfitOffset)
         : undefined,
-      peakPrice: parseFloat(
-        (orderType === "LIMIT" ? parseFloat(limitPrice) : currentSpotPrice).toFixed(
-          2,
-        ),
-      ),
+      peakPrice: parseFloat(parsedEntry.toFixed(parsedEntry < 1 ? 4 : 2)),
       isSmartTrailing: aiTrailingStopEnabled,
+      timestamp: Date.now(),
     };
 
     setPositions((prev) => [newPosition, ...prev]);
@@ -1262,9 +1339,8 @@ export default function FuturesTrading({
         id: Date.now().toString(),
         symbol: activePair.symbol,
         timestamp: Date.now(),
-        isMilestone: true,
-        aiExplanationAr: `🚀 ${isSmartMode ? "تحليل الذكاء تأكد من النطاق الذهبي، " : ""}تم بنجاح فتح مركز عقود آجلة (${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"}) برافعة مالية قدرها ${leverage}x وهامش مطلوب ${requiredMargin.toFixed(1)} USDT.`,
-        aiExplanationEn: `🚀 ${isSmartMode ? "Gemini AI validated setup, " : ""}Successfully opened a ${positionSide} futures position at ${leverage}x leverage. Margin isolated is ${requiredMargin.toFixed(1)} USDT.`,
+        aiExplanationAr: `🚀 تم فتح مركز عقود آجلة (${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"}) برافعة ${leverage}x وهامش ${requiredMargin.toFixed(1)} USDT${resolvedStopLoss ? ` (وقف خسارة آلي: $${resolvedStopLoss})` : ''}.`,
+        aiExplanationEn: `🚀 Opened ${positionSide} futures position at ${leverage}x leverage (Margin: ${requiredMargin.toFixed(1)} USDT${resolvedStopLoss ? `, Auto SL: $${resolvedStopLoss}` : ''}).`,
       });
     }
   };
@@ -1317,6 +1393,10 @@ export default function FuturesTrading({
         }
       }
 
+      const netLiveTotalPnl = parseFloat(positions.reduce((acc, p) => {
+        const fee = p.amount * (p.entryPrice + (p.currentPrice || p.entryPrice)) * 0.0005;
+        return acc + ((p.unrealizedPnl || 0) - fee);
+      }, 0).toFixed(2));
       if (errors.length > 0) {
         if (onTriggerToast) {
           onTriggerToast({
@@ -1334,9 +1414,11 @@ export default function FuturesTrading({
             id: Date.now().toString(),
             symbol: activePair.symbol,
             timestamp: Date.now(),
-            isMilestone: true,
-            aiExplanationAr: `✅ [بينانس عقود آجلة حقيقية] تم تصفية وإغلاق كافة المراكز بنجاح عبر السوق!`,
-            aiExplanationEn: `✅ [Binance Live Futures] Successfully synchronized market close for all positions!`,
+            profit: netLiveTotalPnl,
+            isMilestone: netLiveTotalPnl > 0,
+            isVolatilityWarning: netLiveTotalPnl < 0,
+            aiExplanationAr: `✅ [بينانس عقود آجلة حقيقية] تم تصفية وإغلاق كافة المراكز بنجاح (صافي النتيجة: ${netLiveTotalPnl >= 0 ? '+' : ''}${netLiveTotalPnl.toFixed(2)} USDT).`,
+            aiExplanationEn: `✅ [Binance Live Futures] Closed all positions cleanly (Net PnL: ${netLiveTotalPnl >= 0 ? '+' : ''}${netLiveTotalPnl.toFixed(2)} USDT).`,
           });
         }
       }
@@ -1347,9 +1429,14 @@ export default function FuturesTrading({
 
     // Sandbox Mock close-all Path
     let totalRefund = 0;
+    let totalNetPnl = 0;
     positions.forEach((p) => {
-      totalRefund += p.margin + p.unrealizedPnl;
+      const fee = p.amount * (p.entryPrice + (p.currentPrice || p.entryPrice)) * 0.0005;
+      const net = (p.unrealizedPnl || 0) - fee;
+      totalNetPnl += net;
+      totalRefund += Math.max(0, p.margin + net);
     });
+    const roundedNetTotal = parseFloat(totalNetPnl.toFixed(2));
 
     if (onUpdatePortfolio) {
       onUpdatePortfolio(totalRefund, 0);
@@ -1362,9 +1449,11 @@ export default function FuturesTrading({
         id: Date.now().toString(),
         symbol: "FUTURES",
         timestamp: Date.now(),
-        isMilestone: true,
-        aiExplanationAr: `⚠️ تم إغلاق جميع عقود ومراكز العقود الآجلة المفتوحة وتصفيتها يدوياً بسعر السوق الفوري لحماية الأقساط.`,
-        aiExplanationEn: `⚠️ Automatically liquidated and closed all active futures positions at spot rate values.`,
+        profit: roundedNetTotal,
+        isMilestone: roundedNetTotal > 0,
+        isVolatilityWarning: roundedNetTotal < 0,
+        aiExplanationAr: `📉 تم إغلاق جميع المراكز المفتوحة وإضافة الصافي (${roundedNetTotal >= 0 ? '+' : ''}${roundedNetTotal.toFixed(2)} USDT) للمحفظة.`,
+        aiExplanationEn: `📉 Closed all futures positions and settled Net PnL (${roundedNetTotal >= 0 ? '+' : ''}${roundedNetTotal.toFixed(2)} USDT) to balance.`,
       });
     }
   };
@@ -1633,13 +1722,22 @@ export default function FuturesTrading({
                       
                       if (onTriggerToast) {
                         const isTP = pos.unrealizedPnlPercent >= targetTP;
+                        const estFee = pos.amount * (pos.entryPrice + (pos.currentPrice || pos.entryPrice)) * 0.0005;
+                        const netProfit = parseFloat(((pos.unrealizedPnl || 0) - estFee).toFixed(2));
+                        const roePct = pos.margin > 0
+                          ? parseFloat(((netProfit / pos.margin) * 100).toFixed(1))
+                          : parseFloat((pos.unrealizedPnlPercent || 0).toFixed(1));
+                        const signedNet = `${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}`;
                         onTriggerToast({
                           id: `live-close-${Date.now()}-${pos.symbol}`,
                           symbol: pos.symbol,
                           timestamp: Date.now(),
-                          isMilestone: true,
-                          aiExplanationAr: `🤖 [صفقة حقيقية آليه - إغلاق تلقائي بينانس] تم الخروج التلقائي من صفقة ${pos.symbol} بنجاح بسعر السوق عند ${isTrailingStopTriggered ? `الوقف المتحرك الذكي لتأمين الأرباح (🎯 Trailing SL: +${pos.unrealizedPnlPercent.toFixed(1)}%)` : isTP ? `أخذ الربح (✅ TP: +${pos.unrealizedPnlPercent.toFixed(1)}%)` : `وقف الخسارة (❌ SL: ${pos.unrealizedPnlPercent.toFixed(1)}%)`}.`,
-                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Auto exited live position on ${pos.symbol} at ${isTrailingStopTriggered ? `Trailing SL to lock profit (🎯 Trailing SL: +${pos.unrealizedPnlPercent.toFixed(1)}%)` : isTP ? `Take Profit (✅ TP: +${pos.unrealizedPnlPercent.toFixed(1)}%)` : `Stop Loss (❌ SL: ${pos.unrealizedPnlPercent.toFixed(1)}%)`}.`
+                          profit: netProfit,
+                          milestonePercentage: roePct,
+                          isMilestone: netProfit > 0,
+                          isVolatilityWarning: netProfit < 0,
+                          aiExplanationAr: `🤖 [صفقة حقيقية آلية - إغلاق بينانس] تم الخروج من ${pos.symbol} (${isTrailingStopTriggered ? `الوقف المتحرك` : isTP ? `جني الربح ✅` : `وقف الخسارة 🛡️`} | العائد: ${roePct >= 0 ? '+' : ''}${roePct}% | الصافي: ${signedNet} USDT).`,
+                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Exited ${pos.symbol} (${isTrailingStopTriggered ? `Trailing SL` : isTP ? `Take Profit ✅` : `Stop Loss 🛡️`} | ${roePct >= 0 ? '+' : ''}${roePct}% ROE | Net: ${signedNet} USDT).`
                         });
                       }
                     }
@@ -1732,7 +1830,9 @@ export default function FuturesTrading({
                 rsi: derived.rsi,
                 whaleActivity: derived.whaleActivity,
               };
-              return { dec: evaluateTradeDecision(fullInputs), derivedRsi: derived.rsi };
+              const dec = evaluateTradeDecision(fullInputs);
+              const srOk = dec.action === 'HOLD' ? true : evaluateSupportResistanceGuard(fullInputs, dec.action).passed;
+              return { dec, derivedRsi: derived.rsi, srOk };
             };
 
             if (algoAutoSearchPair && allPairs.length > 0) {
@@ -1749,12 +1849,13 @@ export default function FuturesTrading({
                 const lastClose = lastCloseTimeRef.current[pair.symbol.toUpperCase()] || 0;
                 if (Date.now() - lastClose < 300000) continue;
 
-                const { dec, derivedRsi } = evaluatePairWithDerived(pair);
+                const { dec, derivedRsi, srOk } = evaluatePairWithDerived(pair);
+                if (!srOk) continue;
 
                 if (algoExecutionMode === "SMART_AUTO") {
                   if (dec.score < 80) continue;
-                  if (dec.action === "BUY" && derivedRsi > 61) continue;
-                  if (dec.action === "SELL" && derivedRsi < 40) continue;
+                  if (dec.action === "BUY" && derivedRsi > 59) continue;
+                  if (dec.action === "SELL" && derivedRsi < 41) continue;
                 }
                 if (dec.action === "BUY" && openLongCount >= 2) continue;
                 if (dec.action === "SELL" && openShortCount >= 2) continue;
@@ -1780,13 +1881,16 @@ export default function FuturesTrading({
                 }
 
                 targetPair = activePair;
-                const { dec, derivedRsi } = evaluatePairWithDerived(activePair);
+                const { dec, derivedRsi, srOk } = evaluatePairWithDerived(activePair);
 
+                if (!srOk) {
+                  return;
+                }
                 if (algoExecutionMode === "SMART_AUTO") {
                   if (dec.score >= 80 && dec.action !== 'HOLD') {
-                    if (dec.action === "BUY" && derivedRsi <= 61) {
+                    if (dec.action === "BUY" && derivedRsi <= 59) {
                       decision = dec;
-                    } else if (dec.action === "SELL" && derivedRsi >= 40) {
+                    } else if (dec.action === "SELL" && derivedRsi >= 41) {
                       decision = dec;
                     }
                   }
@@ -1801,12 +1905,15 @@ export default function FuturesTrading({
               }
 
               targetPair = activePair;
-              const { dec, derivedRsi } = evaluatePairWithDerived(activePair);
+              const { dec, derivedRsi, srOk } = evaluatePairWithDerived(activePair);
+              if (!srOk) {
+                return;
+              }
               if (algoExecutionMode === "SMART_AUTO") {
                 if (dec.score >= 80 && dec.action !== 'HOLD') {
-                  if (dec.action === "BUY" && derivedRsi <= 61) {
+                  if (dec.action === "BUY" && derivedRsi <= 59) {
                     decision = dec;
-                  } else if (dec.action === "SELL" && derivedRsi >= 40) {
+                  } else if (dec.action === "SELL" && derivedRsi >= 41) {
                     decision = dec;
                   }
                 }
@@ -1976,6 +2083,8 @@ export default function FuturesTrading({
                   marginType: "ISOLATED", // Include marginType
                   positionSide: tradeSide, // Support Hedge Mode
                   source: "ALGO_BOT",
+                  stopLoss: decision.stopLossRef,
+                  autoStopLoss: true,
                 }),
               });
 
@@ -2013,7 +2122,6 @@ export default function FuturesTrading({
                       id: Date.now().toString(),
                       symbol: targetPair.symbol,
                       timestamp: Date.now(),
-                      isMilestone: true,
                       aiExplanationAr: explanationAr,
                       aiExplanationEn: explanationEn,
                     });
@@ -2162,7 +2270,6 @@ The bot is active and scanning markets every 2.5s for instant reaction.
           id: Date.now().toString(),
           symbol: activePair.symbol,
           timestamp: Date.now(),
-          isMilestone: true,
           aiExplanationAr: `🤖 تم بدء تشغيل "بوت الهامش والرافعة الآلي للآجل" على رمز ${activePair.symbol} ${isSmartMode ? "بقيادة التوجيه الذكي Gemini" : "بالإعدادات الأساسية"}.`,
           aiExplanationEn: `🤖 Automatic Futures Lev Bot launched on ${activePair.symbol} ${isSmartMode ? "with Gemini Smart Guidance" : ""}.`,
         });

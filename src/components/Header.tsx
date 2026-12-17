@@ -438,31 +438,40 @@ export default function Header({
                       }
 
                       // Localized description block
-                      const safeItemProfit = Number.isFinite(Number(item.profit)) ? Number(item.profit) : 0;
+                      const hasNumericProfit = typeof item.profit === 'number' && Number.isFinite(item.profit);
+                      const safeItemProfit = hasNumericProfit ? Number(item.profit) : 0;
                       const profitFormatted = `${safeItemProfit >= 0 ? '+' : ''}${safeItemProfit.toFixed(2)}`;
                       let desc = '';
                       if (item.isVolatilityWarning) {
                         const percent = Number.isFinite(Number(item.volatilityChange)) ? Number(item.volatilityChange) : 0;
-                        desc = lang === 'ar' 
-                          ? `هزة سعرية لزوج ${item.symbol} بنسبة ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`
-                          : `Volatility shock in ${item.symbol} by ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`;
+                        desc = hasNumericProfit
+                          ? (lang === 'ar'
+                              ? `إغلاق حماية لزوج ${item.symbol} (الصافي: ${profitFormatted} USDT)`
+                              : `Protective exit for ${item.symbol} (Net: ${profitFormatted} USDT)`)
+                          : (lang === 'ar' 
+                              ? `هزة سعرية لزوج ${item.symbol} بنسبة ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`
+                              : `Volatility shock in ${item.symbol} by ${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`);
                       } else if (item.symbol === 'PORTFOLIO_LIQUIDATION') {
                         desc = lang === 'ar'
                           ? `تم تشغيل الإغلاق والإنقاذ التلقائي وتجميد الصفقات.`
                           : `Emergency system shutdown performed and orders canceled.`;
                       } else if (item.isMilestone) {
                         const hasPct = typeof item.milestonePercentage === 'number' && Number.isFinite(item.milestonePercentage);
-                        desc = hasPct
+                        desc = hasPct && hasNumericProfit
                           ? (lang === 'ar'
-                              ? `إنجاز زوج ${item.symbol} لأهداف ربح بنسبة ${item.milestonePercentage}% (${profitFormatted} USDT)`
-                              : `${item.symbol} profit target hit ${item.milestonePercentage}% (${profitFormatted} USDT)`)
+                              ? `إغلاق صفقة ${item.symbol} بنسبة ${item.milestonePercentage >= 0 ? '+' : ''}${item.milestonePercentage}% (الصافي: ${profitFormatted} USDT)`
+                              : `${item.symbol} closed at ${item.milestonePercentage >= 0 ? '+' : ''}${item.milestonePercentage}% (Net: ${profitFormatted} USDT)`)
                           : (lang === 'ar'
-                              ? (item.aiExplanationAr || `إشعار إنجاز لزوج ${item.symbol} (${profitFormatted} USDT)`)
-                              : (item.aiExplanationEn || `${item.symbol} milestone (${profitFormatted} USDT)`));
+                              ? (item.aiExplanationAr || (hasNumericProfit ? `إشعار صفقة لزوج ${item.symbol} (${profitFormatted} USDT)` : `تحديث صفقة لزوج ${item.symbol}`))
+                              : (item.aiExplanationEn || (hasNumericProfit ? `${item.symbol} update (${profitFormatted} USDT)` : `${item.symbol} update`)));
                       } else {
-                        desc = lang === 'ar'
-                          ? `صفقة آلية لزوج ${item.symbol}: ربح محقق ${profitFormatted} USDT`
-                          : `Auto trade for ${item.symbol}: captured ${profitFormatted} USDT`;
+                        desc = hasNumericProfit
+                          ? (lang === 'ar'
+                              ? `صفقة آلية لزوج ${item.symbol}: الصافي المحقق ${profitFormatted} USDT`
+                              : `Auto trade for ${item.symbol}: net realized ${profitFormatted} USDT`)
+                          : (lang === 'ar'
+                              ? (item.aiExplanationAr || `تم فتح/تحديث صفقة آلية لزوج ${item.symbol}`)
+                              : (item.aiExplanationEn || `Auto trade opened/updated for ${item.symbol}`));
                       }
 
                       const hasAI = item.aiExplanationAr || item.aiExplanationEn;

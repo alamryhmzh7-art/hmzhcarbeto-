@@ -80,19 +80,50 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
     onWhaleSignalRef.current = onWhaleSignal;
   }, [onWhaleSignal]);
 
+  const loadWhalePrefs = () => {
+    try {
+      const raw = localStorage.getItem('almoharif_whale_tracker_prefs');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const savedWhalePrefs = useMemo(loadWhalePrefs, []);
+
   // Audio state
-  const [soundEnabled, setSoundEnabled] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(savedWhalePrefs.soundEnabled === true);
   // Transaction size filter
-  const [minUSDValue, setMinUSDValue] = useState<number>(250000); // Default $250k
-  const [tempMinUSDValue, setTempMinUSDValue] = useState<number>(250000); // Temporary slider value
+  const [minUSDValue, setMinUSDValue] = useState<number>(
+    Number.isFinite(Number(savedWhalePrefs.minUSDValue)) && Number(savedWhalePrefs.minUSDValue) > 0
+      ? Number(savedWhalePrefs.minUSDValue)
+      : 250000,
+  );
+  const [tempMinUSDValue, setTempMinUSDValue] = useState<number>(minUSDValue);
 
   useEffect(() => {
     setTempMinUSDValue(minUSDValue);
   }, [minUSDValue]);
   // Active asset filter
-  const [selectedAsset, setSelectedAsset] = useState<string>('ALL');
+  const [selectedAsset, setSelectedAsset] = useState<string>(savedWhalePrefs.selectedAsset || 'ALL');
   // Selected sub-tab
-  const [activeSubTab, setActiveSubTab] = useState<'feed' | 'charts' | 'walls' | 'ai'>('feed');
+  const [activeSubTab, setActiveSubTab] = useState<'feed' | 'charts' | 'walls' | 'ai'>(
+    savedWhalePrefs.activeSubTab === 'charts' ||
+      savedWhalePrefs.activeSubTab === 'walls' ||
+      savedWhalePrefs.activeSubTab === 'ai'
+      ? savedWhalePrefs.activeSubTab
+      : 'feed',
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'almoharif_whale_tracker_prefs',
+        JSON.stringify({ soundEnabled, minUSDValue, selectedAsset, activeSubTab }),
+      );
+    } catch {
+      // ignore
+    }
+  }, [soundEnabled, minUSDValue, selectedAsset, activeSubTab]);
 
   // AI analysis states
   const [aiLoading, setAiLoading] = useState<boolean>(false);

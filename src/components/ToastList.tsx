@@ -232,38 +232,50 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
                   <span className="text-xs font-mono font-bold text-slate-200">{toast.symbol}</span>
                 </div>
               </div>
-              <div className="pt-1.5 border-t border-indigo-900/20 flex justify-between items-center text-xs">
-                <span className="text-[10px] text-indigo-300">{lang === 'ar' ? 'العائد الفوري المكتسب' : 'Triggering Yield profit'}</span>
-                <span className="font-mono font-bold text-emerald-400">
-                  {(() => {
-                    const pVal = Number(toast.profit);
-                    const safeP = Number.isFinite(pVal) ? pVal : 0;
-                    return `${safeP >= 0 ? '+' : ''}${safeP.toFixed(2)} USDT`;
-                  })()}
-                </span>
-              </div>
+              {typeof toast.profit === 'number' && Number.isFinite(toast.profit) ? (
+                <div className="pt-1.5 border-t border-indigo-900/20 flex justify-between items-center text-xs">
+                  <span className="text-[10px] text-indigo-300">{lang === 'ar' ? 'العائد الصافي المحقق' : 'Net Realized PnL'}</span>
+                  <span className={`font-mono font-bold ${toast.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    {`${toast.profit >= 0 ? '+' : ''}${toast.profit.toFixed(2)} USDT`}
+                  </span>
+                </div>
+              ) : (toast.aiExplanationAr || toast.aiExplanationEn) ? (
+                <p className="pt-1.5 border-t border-indigo-900/20 text-[10px] leading-relaxed text-slate-200">
+                  {lang === 'ar' ? (toast.aiExplanationAr || toast.aiExplanationEn) : (toast.aiExplanationEn || toast.aiExplanationAr)}
+                </p>
+              ) : null}
             </div>
           ) : (
-            <div className="flex items-center gap-2 mt-1.5 bg-slate-950/60 p-2 rounded-lg border border-slate-800/80">
-              <div className="flex-1">
-                <span className="text-[10px] text-slate-400 block">{lang === 'ar' ? 'زوج العملات' : 'Trading Pair'}</span>
-                <span className="text-xs font-semibold text-slate-200 flex items-center gap-1">
-                  {isGrid ? <Grid className="w-3.5 h-3.5 text-cyan-400" /> : <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />}
-                  <span className="font-mono">{toast.symbol}</span>
-                </span>
+            <div className="flex flex-col gap-1.5 mt-1.5 bg-slate-950/60 p-2 rounded-lg border border-slate-800/80">
+              <div className="flex items-center gap-2">
+                <div className="flex-1">
+                  <span className="text-[10px] text-slate-400 block">{lang === 'ar' ? 'زوج العملات' : 'Trading Pair'}</span>
+                  <span className="text-xs font-semibold text-slate-200 flex items-center gap-1">
+                    {isGrid ? <Grid className="w-3.5 h-3.5 text-cyan-400" /> : <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />}
+                    <span className="font-mono">{toast.symbol}</span>
+                  </span>
+                </div>
+                {typeof toast.profit === 'number' && Number.isFinite(toast.profit) ? (
+                  <div className="text-left select-text">
+                    <span className="text-[10px] text-slate-400 block text-right">{lang === 'ar' ? 'العائد الصافي' : 'Net PnL'}</span>
+                    <span className={`text-xs font-mono font-extrabold flex items-center gap-1 justify-end ${toast.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      <TrendingUp className={`w-3.5 h-3.5 inline ${toast.profit >= 0 ? 'text-emerald-400' : 'text-rose-400 rotate-180'}`} />
+                      {`${toast.profit >= 0 ? '+' : ''}${toast.profit.toFixed(2)} USDT`}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="text-left">
+                    <span className="text-[10px] text-emerald-400 font-bold">
+                      {lang === 'ar' ? 'تنفيذ آلي آمن' : 'Active'}
+                    </span>
+                  </div>
+                )}
               </div>
-              
-              <div className="text-left select-text">
-                <span className="text-[10px] text-slate-400 block text-right">{lang === 'ar' ? 'العائد الفوري' : 'USDT Earned'}</span>
-                <span className="text-xs font-mono font-extrabold text-emerald-400 flex items-center gap-1 justify-end">
-                  <TrendingUp className="w-3.5 h-3.5 inline text-emerald-400" />
-                  {(() => {
-                    const pVal = Number(toast.profit);
-                    const safeP = Number.isFinite(pVal) ? pVal : 0;
-                    return `${safeP >= 0 ? '+' : ''}${safeP.toFixed(2)} USDT`;
-                  })()}
-                </span>
-              </div>
+              {(toast.aiExplanationAr || toast.aiExplanationEn) && (
+                <p className="text-[10px] leading-relaxed text-slate-300 border-t border-slate-800/60 pt-1">
+                  {lang === 'ar' ? (toast.aiExplanationAr || toast.aiExplanationEn) : (toast.aiExplanationEn || toast.aiExplanationAr)}
+                </p>
+              )}
             </div>
           )}
         </div>

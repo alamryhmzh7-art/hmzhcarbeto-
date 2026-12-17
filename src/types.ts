@@ -54,6 +54,8 @@ export interface TradeOrder {
   isFutures?: boolean;
   reduceOnly?: boolean;
   isClosing?: boolean;
+  realizedReturnUsdt?: number;
+  botId?: string;
 }
 
 export type BotType = 'GRID' | 'DCA' | 'RSI';

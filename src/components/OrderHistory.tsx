@@ -56,25 +56,58 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   
+  const loadOrderHistoryPrefs = () => {
+    try {
+      const raw = localStorage.getItem('almoharif_order_history_prefs');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const savedHistoryPrefs = React.useMemo(loadOrderHistoryPrefs, []);
+
   // Advanced Filtering States
-  const [symbolFilter, setSymbolFilter] = useState<string>('ALL');
-  const [sideFilter, setSideFilter] = useState<string>('ALL');
-  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [symbolFilter, setSymbolFilter] = useState<string>(savedHistoryPrefs.symbolFilter || 'ALL');
+  const [sideFilter, setSideFilter] = useState<string>(savedHistoryPrefs.sideFilter || 'ALL');
+  const [searchQuery, setSearchQuery] = useState<string>(savedHistoryPrefs.searchQuery || '');
   
   // New user filter criteria
-  const [pnlFilter, setPnlFilter] = useState<string>('ALL'); // ALL, PROFIT, LOSS
-  const [typeFilter, setTypeFilter] = useState<string>('ALL'); // ALL, BOT, MANUAL
-  const [timeFilter, setTimeFilter] = useState<string>('ALL'); // ALL, 24H, 7D, 30D
-  const [dateSort, setDateSort] = useState<string>('DESC'); // DESC, ASC
+  const [pnlFilter, setPnlFilter] = useState<string>(savedHistoryPrefs.pnlFilter || 'ALL'); // ALL, PROFIT, LOSS
+  const [typeFilter, setTypeFilter] = useState<string>(savedHistoryPrefs.typeFilter || 'ALL'); // ALL, BOT, MANUAL
+  const [timeFilter, setTimeFilter] = useState<string>(savedHistoryPrefs.timeFilter || 'ALL'); // ALL, 24H, 7D, 30D
+  const [dateSort, setDateSort] = useState<string>(savedHistoryPrefs.dateSort || 'DESC'); // DESC, ASC
 
   // Pagination States
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const [pageSize, setPageSize] = useState<number>(10);
+  const [pageSize, setPageSize] = useState<number>(Number(savedHistoryPrefs.pageSize) || 10);
 
   // Live spot open orders states
-  const [activeSubTab, setActiveSubTab] = useState<'history' | 'open_orders'>('history');
+  const [activeSubTab, setActiveSubTab] = useState<'history' | 'open_orders'>(
+    savedHistoryPrefs.activeSubTab === 'open_orders' ? 'open_orders' : 'history',
+  );
   const [liveOpenOrders, setLiveOpenOrders] = useState<any[]>([]);
   const [cancellingOrderId, setCancellingOrderId] = useState<any | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'almoharif_order_history_prefs',
+        JSON.stringify({
+          symbolFilter,
+          sideFilter,
+          searchQuery,
+          pnlFilter,
+          typeFilter,
+          timeFilter,
+          dateSort,
+          pageSize,
+          activeSubTab,
+        }),
+      );
+    } catch {
+      // ignore
+    }
+  }, [symbolFilter, sideFilter, searchQuery, pnlFilter, typeFilter, timeFilter, dateSort, pageSize, activeSubTab]);
 
   // Dynamic deterministic trade enrichment
   const enrichOrder = (o: any, idx: number): ConsolidatedOrder => {

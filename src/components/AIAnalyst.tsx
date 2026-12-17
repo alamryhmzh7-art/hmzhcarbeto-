@@ -31,23 +31,75 @@ interface AIAnalystProps {
 export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAnalystProps) {
   const d = ARABIC_DICT;
 
-  // Local chat items
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      sender: 'assistant',
-      text: lang === 'ar' 
-        ? 'مرحباً بك! أنا مستشارك المالي للذكاء الاصطناعي من Google Gemini. يمكنني مساعدتك في صياغة ومراجعة إعدادات بوت الشبكة أو DCA الخاص بك، وتحليل مخاطر مفاتيح الـ API للتداول الآمن وسرعة استجابة السوق. ما الذي تود تحليله اليوم؟'
-        : 'Welcome! I am your advanced Gemini AI Trading Analyst. I can help analyze your Grid allocations, DCA configurations, assess trade-key vulnerabilities, and map risk thresholds safely. How may I assist you today?',
-      timestamp: Date.now(),
-    },
-  ]);
-  
-  const [promptInput, setPromptInput] = useState<string>('');
+  // Local chat items (persisted across app close/reopen)
+  const defaultWelcomeMsg: ChatMessage = {
+    id: 'welcome',
+    sender: 'assistant',
+    text: lang === 'ar'
+      ? 'مرحباً بك! أنا مستشارك المالي للذكاء الاصطناعي من Google Gemini. يمكنني مساعدتك في صياغة ومراجعة إعدادات بوت الشبكة أو DCA الخاص بك، وتحليل مخاطر مفاتيح الـ API للتداول الآمن وسرعة استجابة السوق. ما الذي تود تحليله اليوم؟'
+      : 'Welcome! I am your advanced Gemini AI Trading Analyst. I can help analyze your Grid allocations, DCA configurations, assess trade-key vulnerabilities, and map risk thresholds safely. How may I assist you today?',
+    timestamp: Date.now(),
+  };
+
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    try {
+      const saved = localStorage.getItem('almoharif_ai_messages');
+      const parsed = saved ? JSON.parse(saved) : null;
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed.slice(-40);
+      }
+    } catch {
+      // ignore storage error
+    }
+    return [defaultWelcomeMsg];
+  });
+
+  const [promptInput, setPromptInput] = useState<string>(() => {
+    try {
+      return localStorage.getItem('almoharif_ai_draft') || '';
+    } catch {
+      return '';
+    }
+  });
   const [loading, setLoading] = useState<boolean>(false);
-  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(() => {
+    try {
+      const saved = localStorage.getItem('almoharif_ai_selected_symbol');
+      return saved || null;
+    } catch {
+      return null;
+    }
+  });
   const [tradeReviews, setTradeReviews] = useState<SmartAdvisorVerdict[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('almoharif_ai_messages', JSON.stringify(messages.slice(-40)));
+    } catch {
+      // ignore storage quota
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('almoharif_ai_draft', promptInput);
+    } catch {
+      // ignore
+    }
+  }, [promptInput]);
+
+  useEffect(() => {
+    try {
+      if (selectedSymbol) {
+        localStorage.setItem('almoharif_ai_selected_symbol', selectedSymbol);
+      } else {
+        localStorage.removeItem('almoharif_ai_selected_symbol');
+      }
+    } catch {
+      // ignore
+    }
+  }, [selectedSymbol]);
 
   const fetchTradeReviews = useCallback(async () => {
     setReviewsLoading(true);
@@ -148,7 +200,12 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ prompt: textToSend, lang }),
+        body: JSON.stringify({
+          prompt: textToSend,
+          lang,
+          selectedSymbol: inspectedPair?.symbol || selectedSymbol || null,
+          watchlistSymbols: parsedPairs.map((p) => p.symbol),
+        }),
       });
 
       const rawText = await response.text().catch(() => '');

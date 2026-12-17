@@ -24,7 +24,7 @@ import { INITIAL_PAIRS, ARABIC_DICT } from "./utils/marketData";
 import { encryptForUser, decryptForUser } from "./utils/crypto";
 import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
-import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics } from "./engine";
+import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
 import SpotTrading from "./components/SpotTrading";
 import Backtester from "./components/Backtester";
@@ -204,6 +204,22 @@ export default function App() {
   const [resetError, setResetError] = useState<string | null>(null);
   const [resetSuccess, setResetSuccess] = useState<string | null>(null);
 
+  const [cachedSessionInfo] = useState<{ uid: string; isOwner: boolean } | null>(() => {
+    try {
+      const storedUid = localStorage.getItem("almoharif_user_uid");
+      const raw = localStorage.getItem("almoharif_cached_session");
+      if (!storedUid || !raw) return null;
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.uid === storedUid) {
+        return { uid: String(parsed.uid), isOwner: parsed.isOwner === true };
+      }
+    } catch {
+      // ignore invalid session hint
+    }
+    return null;
+  });
+  const hasWarmCachedSession = Boolean(cachedSessionInfo);
+
   useEffect(() => {
     if (loading) return;
     if (user) {
@@ -223,8 +239,25 @@ export default function App() {
         }
         keysToRemove.forEach((k) => localStorage.removeItem(k));
         localStorage.setItem("almoharif_user_uid", user.uid);
+        try {
+          localStorage.setItem(
+            "almoharif_cached_session",
+            JSON.stringify({ uid: user.uid, isOwner: isPrimaryOwnerUser(user) }),
+          );
+        } catch {
+          // ignore storage quota
+        }
         window.location.reload();
         return;
+      }
+
+      try {
+        localStorage.setItem(
+          "almoharif_cached_session",
+          JSON.stringify({ uid: user.uid, isOwner: isPrimaryOwnerUser(user) }),
+        );
+      } catch {
+        // ignore storage quota
       }
 
       const unsub = onSnapshot(
@@ -243,6 +276,11 @@ export default function App() {
       );
       return () => unsub();
     } else {
+      try {
+        localStorage.removeItem("almoharif_cached_session");
+      } catch {
+        // ignore
+      }
       setUserData(null);
     }
   }, [loading, user]);
@@ -577,8 +615,39 @@ export default function App() {
     isLiveTradingRef.current = isLiveTradingSetting;
   }, [isLiveTradingSetting]);
 
-  // Navigation
-  const [activeTab, setActiveTab] = useState<string>("dashboard");
+  // Navigation (restores exact active tab on reopen)
+  const [activeTab, setActiveTab] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem("almoharif_active_tab");
+      const allowed = new Set([
+        "dashboard",
+        "futures",
+        "spot",
+        "bots",
+        "backtest",
+        "history",
+        "notifications",
+        "security",
+        "ai",
+        "whales",
+        "owner",
+      ]);
+      if (saved && allowed.has(saved)) return saved;
+    } catch {
+      // ignore storage error
+    }
+    return "dashboard";
+  });
+
+  useEffect(() => {
+    if (!supportTargetUserIdRef.current) {
+      try {
+        localStorage.setItem("almoharif_active_tab", activeTab);
+      } catch {
+        // ignore storage error
+      }
+    }
+  }, [activeTab]);
 
   // Market Pairs feed with local storage persistence
   
@@ -696,10 +765,22 @@ export default function App() {
   }, [pairs, setPairs, normalizePairSymbol]);
 
   const [selectedPairIndex, setSelectedPairIndex] = useState<number>(() => {
-    const savedIdx = localStorage.getItem("almoharif_selected_pair_index");
-    if (savedIdx) {
-      const idx = parseInt(savedIdx, 10);
-      return isNaN(idx) ? 0 : idx;
+    try {
+      const savedSym = localStorage.getItem("almoharif_selected_pair_symbol");
+      if (savedSym) {
+        const cleanSaved = savedSym.toUpperCase().replace(/[^A-Z0-9]/g, "");
+        const idxBySym = pairs.findIndex(
+          (p) => p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, "") === cleanSaved,
+        );
+        if (idxBySym >= 0) return idxBySym;
+      }
+      const savedIdx = localStorage.getItem("almoharif_selected_pair_index");
+      if (savedIdx) {
+        const idx = parseInt(savedIdx, 10);
+        return isNaN(idx) ? 0 : Math.min(Math.max(0, idx), Math.max(0, pairs.length - 1));
+      }
+    } catch {
+      // ignore storage error
     }
     return 0;
   });
@@ -728,8 +809,11 @@ export default function App() {
         "almoharif_selected_pair_index",
         String(selectedPairIndex),
       );
+      if (activePair?.symbol) {
+        localStorage.setItem("almoharif_selected_pair_symbol", activePair.symbol);
+      }
     }
-  }, [selectedPairIndex]);
+  }, [selectedPairIndex, activePair?.symbol]);
 
   // Safely guard selected pair index from getting out-of-bounds
   useEffect(() => {
@@ -740,7 +824,15 @@ export default function App() {
 
   const effectiveUserData = supportTargetUserId ? supportTargetUserData : userData;
   const canTrade = effectiveUserData?.permissions?.canTrade !== false;
-  const isOwner = isPrimaryOwnerUser(user);
+  const isOwner = user
+    ? isPrimaryOwnerUser(user)
+    : Boolean(loading && cachedSessionInfo?.isOwner);
+
+  useEffect(() => {
+    if (!loading && user && !isPrimaryOwnerUser(user) && activeTab === "owner") {
+      setActiveTab("dashboard");
+    }
+  }, [loading, user, activeTab]);
 
   // Manual Orders Storage with local storage persistence
   const [orders, setOrders] = useState<TradeOrder[]>(() => {
@@ -1484,30 +1576,40 @@ export default function App() {
         : `📋 <b>Portfolio Safety Standing Visual Chart:</b>\n<code>[████████████████████] 100% SECURED</code>\n<code>Liquidated Balance: $${recoveredSum} USDT</code>\n<code>Vulnerability Risk: 0% (Fully Shielded)</code>`;
     } else if (toast.isMilestone) {
       title =
-        "🏆 <b>إنجاز خط تداول واقتناص أرباح (Profit Milestone Reached)</b>";
-      const profitVal = toast.profit ? toast.profit.toFixed(2) : "0.00";
-      const mPercent = toast.milestonePercentage || 15;
+        "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
+      const hasProfitNum = typeof toast.profit === "number" && Number.isFinite(toast.profit);
+      const profitVal = hasProfitNum ? toast.profit!.toFixed(2) : null;
+      const hasPct = typeof toast.milestonePercentage === "number" && Number.isFinite(toast.milestonePercentage);
 
       body = isAr
-        ? `🎉 مبارك! تخطت أرباح صفقات التداول الهجين لزوج <b>${toast.symbol}</b> مستويات مذهلة بنسبة <b>${mPercent}%</b>!\n💸 الأرباح الصافية المحققة والمضافة: <b>+$${profitVal} USDT</b>`
-        : `🎉 Congratulations! Your grid bot systems for <b>${toast.symbol}</b> surpassed custom targets of over <b>${mPercent}%</b>!\n💸 Pure Profit Transferred: <b>+$${profitVal} USDT</b>`;
+        ? `🎉 ${toast.symbol}: ${hasPct ? `نسبة العائد <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "تم إغلاق صفقة بنجاح"}${profitVal ? `\n💸 الصافي المضاف للرصيد: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationAr ? `\n\n📌 ${toast.aiExplanationAr}` : ""}`
+        : `🎉 ${toast.symbol}: ${hasPct ? `Net ROI <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "Trade closed profitably"}${profitVal ? `\n💸 Net Profit Credited: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationEn ? `\n\n📌 ${toast.aiExplanationEn}` : ""}`;
 
-      const filled = Math.min(10, Math.max(1, Math.round(mPercent / 5)));
-      const empty = 10 - filled;
-      const progress = "█".repeat(filled) + "░".repeat(empty);
-      asciiChart = isAr
-        ? `📊 <b>رادار مستويات الأرباح الفوري (Profit Progress Chart):</b>\n<code>[${progress}] ${mPercent}%</code>`
-        : `📊 <b>Milestone Profit Progress Chart:</b>\n<code>[${progress}] ${mPercent}%</code>`;
+      if (hasPct) {
+        const mPercent = Math.abs(toast.milestonePercentage!);
+        const filled = Math.min(10, Math.max(1, Math.round(mPercent / 5)));
+        const empty = 10 - filled;
+        const progress = "█".repeat(filled) + "░".repeat(empty);
+        asciiChart = isAr
+          ? `📊 <b>مؤشر العائد:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`
+          : `📊 <b>Net Return Chart:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`;
+      } else {
+        asciiChart = "";
+      }
     } else {
-      title = "📊 <b>تنفيذ صفقة تداول آلية (Almoharif Trading Order)</b>";
-      const profitVal = toast.profit ? toast.profit.toFixed(2) : "0.00";
+      title = "📊 <b>تحديث التداول الآلي (Almoharif Trading Order)</b>";
+      const hasProfitNum = typeof toast.profit === "number" && Number.isFinite(toast.profit);
+      const profitLineAr = hasProfitNum
+        ? `\n💵 الصافي المحقق: <b>${toast.profit! >= 0 ? "+" : ""}${toast.profit!.toFixed(2)} USDT</b>`
+        : "";
+      const profitLineEn = hasProfitNum
+        ? `\n💵 Net Realized PnL: <b>${toast.profit! >= 0 ? "+" : ""}${toast.profit!.toFixed(2)} USDT</b>`
+        : "";
       body = isAr
-        ? `🤖 تم معالجة صفقة تداول ومطابقتها خوارزمياً!\n📊 زوج الأصول: <b>${toast.symbol}</b>\n🦾 الأداة المشغلة: <b>${toast.botType || "GRID"} Automatic</b>\n💵 أرباح الصفقة الفورية: <b>+${profitVal} USDT</b>` + (toast.aiExplanationAr ? `\n\n📌 <b>تأكيد وتوضيح الذكاء الاصطناعي:</b>\n${toast.aiExplanationAr}` : '')
-        : `🤖 Algorithmic order successfully matched on target gateways!\n📊 Market Pair: <b>${toast.symbol}</b>\n🦾 Execution Module: <b>${toast.botType || "GRID"} Automatic</b>\n💵 Instant captured return: <b>+${profitVal} USDT</b>` + (toast.aiExplanationEn ? `\n\n📌 <b>AI Verdict & Analytics:</b>\n${toast.aiExplanationEn}` : '');
+        ? `🤖 تم معالجة وتحديث الصفقة!\n📊 زوج الأصول: <b>${toast.symbol}</b>\n🦾 الأداة المشغلة: <b>${toast.botType || "AUTO"} System</b>${profitLineAr}` + (toast.aiExplanationAr ? `\n\n📌 <b>التفاصيل الفنية:</b>\n${toast.aiExplanationAr}` : '')
+        : `🤖 Automated trade update!\n📊 Market Pair: <b>${toast.symbol}</b>\n🦾 Module: <b>${toast.botType || "AUTO"} System</b>${profitLineEn}` + (toast.aiExplanationEn ? `\n\n📌 <b>Technical Details:</b>\n${toast.aiExplanationEn}` : '');
 
-      asciiChart = isAr
-        ? `📊 <b>درجة نجاح الصفقة (Capture Ratio Chart):</b>\n<code>[████████░░ 80%] SUCCESSFUL MATCH</code>`
-        : `📊 <b>Order Execution Capture ratio:</b>\n<code>[████████░░ 80%] SUCCESSFUL MATCH</code>`;
+      asciiChart = "";
     }
 
     const finalMessage = `${title}\n\n${body}\n\n${asciiChart}\n\n🤖 <i>إشعار آلي آمن ومباشر من خدمة الأمان لـ حمزه المحترف</i>`;
@@ -1551,6 +1653,41 @@ export default function App() {
   }, [sendTelegramNotification]);
 
   const buildSubscriberConfigPayload = useCallback(() => {
+    let botBuilderSettings: Record<string, any> | null = null;
+    try {
+      const rawBuilder = localStorage.getItem("almoharif_bot_builder_settings_v1");
+      if (rawBuilder) botBuilderSettings = JSON.parse(rawBuilder);
+    } catch { /* ignore */ }
+
+    const futuresManualSettings: Record<string, any> = {};
+    try {
+      const keys = [
+        "almoharif_futures_manual_sl",
+        "almoharif_futures_manual_tp",
+        "almoharif_futures_auto_sl_5",
+        "almoharif_futures_ai_trailing",
+        "almoharif_futures_manual_trail_sl_en",
+        "almoharif_futures_manual_trail_sl_off",
+        "almoharif_futures_manual_trail_tp_en",
+        "almoharif_futures_manual_trail_tp_off",
+        "almoharif_futures_algo_active",
+        "almoharif_futures_algo_side",
+        "almoharif_futures_algo_lev",
+        "almoharif_futures_algo_tp",
+        "almoharif_futures_algo_sl",
+        "almoharif_futures_algo_type",
+        "almoharif_futures_algo_inv",
+        "almoharif_futures_algo_max_trades",
+        "almoharif_futures_algo_auto_search",
+        "almoharif_futures_algo_smart_mode",
+        "almoharif_futures_algo_execution_mode",
+      ];
+      keys.forEach((k) => {
+        const val = localStorage.getItem(k);
+        if (val !== null) futuresManualSettings[k] = val;
+      });
+    } catch { /* ignore */ }
+
     return {
       pairs: pairs.map((p) => ({
         symbol: p.symbol,
@@ -1567,6 +1704,8 @@ export default function App() {
       quickScalpScannerEnabled,
       whaleTradingEnabled,
       manualWatchlistScannerEnabled,
+      botBuilderSettings,
+      futuresManualSettings,
       telegramBotToken: apiConnection.telegramBotToken || "",
       telegramChatId: apiConnection.telegramChatId || "",
       exchange: apiConnection.exchange || "Binance",
@@ -1606,6 +1745,8 @@ export default function App() {
       notificationsHistory: notificationsHistory.slice(0, 25),
       quickScalpScannerLog: quickScalpScannerLog.slice(0, 25),
       selectedPairIndex,
+      selectedPairSymbol: activePair?.symbol || "BTC/USDT",
+      activeTab,
     };
   }, [
     portfolio,
@@ -1616,6 +1757,8 @@ export default function App() {
     notificationsHistory,
     quickScalpScannerLog,
     selectedPairIndex,
+    activePair?.symbol,
+    activeTab,
   ]);
 
   const buildEncryptedApiPayload = useCallback((conn: ApiConnection, targetUid: string) => {
@@ -1739,6 +1882,19 @@ export default function App() {
         setManualWatchlistScannerEnabled(true);
       }
 
+      if (cfg && cfg.botBuilderSettings && typeof cfg.botBuilderSettings === "object") {
+        try {
+          localStorage.setItem("almoharif_bot_builder_settings_v1", JSON.stringify(cfg.botBuilderSettings));
+        } catch { /* ignore */ }
+      }
+      if (cfg && cfg.futuresManualSettings && typeof cfg.futuresManualSettings === "object") {
+        try {
+          Object.entries(cfg.futuresManualSettings).forEach(([k, v]) => {
+            if (typeof v === "string") localStorage.setItem(k, v);
+          });
+        } catch { /* ignore */ }
+      }
+
       if (options?.clearSecretKeys || (cfg && typeof cfg === "object")) {
         setApiConnection((prev) => ({
           ...prev,
@@ -1834,10 +1990,20 @@ export default function App() {
         setQuickScalpScannerLog([]);
       }
 
+      if (hasWs && typeof ws.selectedPairSymbol === "string" && ws.selectedPairSymbol) {
+        try {
+          localStorage.setItem("almoharif_selected_pair_symbol", ws.selectedPairSymbol);
+        } catch {
+          // ignore
+        }
+      }
       if (hasWs && typeof ws.selectedPairIndex === "number") {
         setSelectedPairIndex(ws.selectedPairIndex);
       } else if (useDefaultsForMissing) {
         setSelectedPairIndex(0);
+      }
+      if (hasWs && typeof ws.activeTab === "string" && ws.activeTab && !supportTargetUserIdRef.current) {
+        setActiveTab(ws.activeTab);
       }
     },
     [],
@@ -2199,14 +2365,20 @@ export default function App() {
     setPairs,
   ]);
 
-  // Debounced cloud snapshot sync for own account (skips no-op writes)
+  const [settingsDirtyBump, setSettingsDirtyBump] = useState(0);
   useEffect(() => {
-    if (loading || !user || supportTargetUserId) return;
+    const onDirty = () => setSettingsDirtyBump((n) => n + 1);
+    window.addEventListener("almoharif:settings-dirty", onDirty);
+    return () => window.removeEventListener("almoharif:settings-dirty", onDirty);
+  }, []);
+
+  const flushCloudSyncNow = useCallback(() => {
+    if (loading || !user || supportTargetUserIdRef.current || !auth.currentUser) return;
     const cfg = buildSubscriberConfigPayload();
     const ws = buildSubscriberWorkspacePayload();
-    const secApi = buildEncryptedApiPayload(apiConnection, user.uid);
+    const secApi = buildEncryptedApiPayload(apiConnectionRef.current, user.uid);
     const diag = {
-      isConnected: apiConnection.isConnected === true,
+      isConnected: apiConnectionRef.current.isConnected === true,
       futuresApiError: futuresApiError || null,
       balanceSyncError: balanceSyncError || null,
       activeBotsCount: activeBots.length,
@@ -2216,47 +2388,126 @@ export default function App() {
     const nextHash = JSON.stringify({ cfg, ws, secApi, diag });
     if (nextHash === lastCloudSyncHashRef.current) return;
 
-    const timer = setTimeout(() => {
-      if (supportTargetUserIdRef.current || !auth.currentUser) return;
-      const existingOwnerTs = userDataRef.current?.config?.updatedByOwnerAt;
-      const existingWsOwnerTs = userDataRef.current?.workspace?.updatedByOwnerAt;
-      const payloadToSave = existingOwnerTs
-        ? { ...cfg, updatedByOwnerAt: existingOwnerTs }
-        : cfg;
-      const wsToSave = existingWsOwnerTs
-        ? { ...ws, updatedByOwnerAt: existingWsOwnerTs }
-        : ws;
-      updateDoc(doc(db, "users", user.uid), {
-        config: payloadToSave,
-        workspace: wsToSave,
-        secureApiConnection: secApi,
-        clientDiagnostics: { ...diag, lastSeenAt: Date.now() },
-        updatedAt: Date.now(),
+    const existingOwnerTs = userDataRef.current?.config?.updatedByOwnerAt;
+    const existingWsOwnerTs = userDataRef.current?.workspace?.updatedByOwnerAt;
+    const payloadToSave = existingOwnerTs ? { ...cfg, updatedByOwnerAt: existingOwnerTs } : cfg;
+    const wsToSave = existingWsOwnerTs ? { ...ws, updatedByOwnerAt: existingWsOwnerTs } : ws;
+    updateDoc(doc(db, "users", user.uid), {
+      config: payloadToSave,
+      workspace: wsToSave,
+      secureApiConnection: secApi,
+      clientDiagnostics: { ...diag, lastSeenAt: Date.now() },
+      updatedAt: Date.now(),
+    })
+      .then(() => {
+        lastCloudSyncHashRef.current = nextHash;
       })
-        .then(() => {
-          lastCloudSyncHashRef.current = nextHash;
-        })
-        .catch((err) => {
-          if (isFirestorePermissionError(err)) {
-            handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
-          }
+      .catch((err) => {
+        if (isFirestorePermissionError(err)) {
+          handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+        }
+      });
+  }, [
+    loading,
+    user,
+    buildSubscriberConfigPayload,
+    buildSubscriberWorkspacePayload,
+    buildEncryptedApiPayload,
+    futuresApiError,
+    balanceSyncError,
+    activeBots.length,
+    futuresPositions.length,
+    pairs.length,
+  ]);
+
+  useEffect(() => {
+    let scrollDebounce: number | null = null;
+    const saveScrollNow = () => {
+      if (supportTargetUserIdRef.current) return;
+      try {
+        localStorage.setItem("almoharif_scroll_y", String(Math.round(window.scrollY || 0)));
+        localStorage.setItem("almoharif_scroll_tab", activeTab);
+      } catch {
+        // ignore storage quota
+      }
+    };
+    const flushLocalResumeState = () => {
+      if (supportTargetUserIdRef.current) return;
+      try {
+        localStorage.setItem("almoharif_active_tab", activeTab);
+        localStorage.setItem("almoharif_market_pairs", JSON.stringify(pairsRef.current));
+        if (pairsRef.current[selectedPairIndex]?.symbol) {
+          localStorage.setItem("almoharif_selected_pair_symbol", pairsRef.current[selectedPairIndex].symbol);
+        }
+        saveScrollNow();
+      } catch {
+        // ignore storage quota
+      }
+    };
+    const onScroll = () => {
+      if (scrollDebounce) window.clearTimeout(scrollDebounce);
+      scrollDebounce = window.setTimeout(saveScrollNow, 250);
+    };
+    const onVisibilityOrHide = () => {
+      if (document.visibilityState === "hidden") {
+        flushLocalResumeState();
+        flushCloudSyncNow();
+      }
+    };
+    const onPageHideOrFreeze = () => {
+      flushLocalResumeState();
+      flushCloudSyncNow();
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("pagehide", onPageHideOrFreeze);
+    document.addEventListener("freeze", onPageHideOrFreeze);
+    document.addEventListener("visibilitychange", onVisibilityOrHide);
+    return () => {
+      if (scrollDebounce) window.clearTimeout(scrollDebounce);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("pagehide", onPageHideOrFreeze);
+      document.removeEventListener("freeze", onPageHideOrFreeze);
+      document.removeEventListener("visibilitychange", onVisibilityOrHide);
+    };
+  }, [flushCloudSyncNow, activeTab, selectedPairIndex]);
+
+  // Restore last exact scroll position on reopen if returning to the same tab
+  const hasRestoredScrollRef = useRef(false);
+  useEffect(() => {
+    if (hasRestoredScrollRef.current) return;
+    if (loading && !hasWarmCachedSession) return;
+    hasRestoredScrollRef.current = true;
+    try {
+      const savedTab = localStorage.getItem("almoharif_scroll_tab");
+      const savedY = Number(localStorage.getItem("almoharif_scroll_y") || "0");
+      if (savedTab === activeTab && Number.isFinite(savedY) && savedY > 20) {
+        requestAnimationFrame(() => {
+          window.scrollTo({ top: savedY, behavior: "auto" });
+          window.setTimeout(() => {
+            window.scrollTo({ top: savedY, behavior: "auto" });
+          }, 150);
         });
-    }, 2500);
+      }
+    } catch {
+      // ignore
+    }
+  }, [loading, hasWarmCachedSession, activeTab]);
+
+  // Fast debounced cloud snapshot sync for own account (skips no-op writes)
+  useEffect(() => {
+    if (loading || !user || supportTargetUserId) return;
+    const timer = setTimeout(() => {
+      flushCloudSyncNow();
+    }, 600);
 
     return () => clearTimeout(timer);
   }, [
     loading,
     user,
     supportTargetUserId,
-    buildSubscriberConfigPayload,
-    buildSubscriberWorkspacePayload,
-    buildEncryptedApiPayload,
+    settingsDirtyBump,
+    flushCloudSyncNow,
     apiConnection,
-    futuresApiError,
-    balanceSyncError,
-    activeBots.length,
-    futuresPositions.length,
-    pairs.length,
   ]);
 
   // Support Mode: subscribe to target subscriber doc and persist Owner's live edits to Firestore
@@ -3507,9 +3758,7 @@ export default function App() {
             botId: bot.id,
             botType: bot.type,
             symbol: resolvedSymbol,
-            profit: 0,
             timestamp: Date.now(),
-            isMilestone: true,
             aiExplanationEn,
             aiExplanationAr,
           });
@@ -3729,6 +3978,22 @@ export default function App() {
       msgEn: `👤 [Manual Trade] ${newOrder.side === 'BUY' ? 'BUY' : 'SELL'} order detected for ${newOrder.symbol} at ${finalPrice}`,
     }, ...prev]);
 
+    // Ensure every opening order carries a protective Stop-Loss & Take-Profit automatically
+    const isOpeningTrade = !newOrder.isClosing && !newOrder.reduceOnly;
+    let effectiveStopLoss = newOrder.stopLoss;
+    let effectiveTakeProfit = newOrder.takeProfit;
+    if (isOpeningTrade && newOrder.price > 0) {
+      const lev = Math.max(1, newOrder.leverage || 1);
+      const slDist = newOrder.isFutures ? Math.min(0.04, 0.12 / lev) : 0.03;
+      const tpDist = slDist * 2.0;
+      if (!effectiveStopLoss || effectiveStopLoss <= 0) {
+        effectiveStopLoss = parseFloat((isBuy ? newOrder.price * (1 - slDist) : newOrder.price * (1 + slDist)).toFixed(newOrder.price < 1 ? 4 : 2));
+      }
+      if (!effectiveTakeProfit || effectiveTakeProfit <= 0) {
+        effectiveTakeProfit = parseFloat((isBuy ? newOrder.price * (1 + tpDist) : newOrder.price * (1 - tpDist)).toFixed(newOrder.price < 1 ? 4 : 2));
+      }
+    }
+
     if (isLiveTrading) {
       if (
         apiConnection.isConnected &&
@@ -3767,6 +4032,8 @@ export default function App() {
                     isClosing: !!newOrder.isClosing,
                     positionSide: newOrder.side === "BUY" ? "LONG" : "SHORT",
                     source: sourceLabel,
+                    stopLoss: effectiveStopLoss,
+                    autoStopLoss: isOpeningTrade,
                   }
                 : {
                     apiKey: apiConnection.apiKey,
@@ -3884,17 +4151,22 @@ export default function App() {
 
       const marginAmount = cost / (newOrder.leverage || 1);
       if (newOrder.isFutures) {
-        const futuresDiff = newOrder.reduceOnly ? marginAmount : -marginAmount;
+        const futuresDiff = newOrder.reduceOnly
+          ? (typeof newOrder.realizedReturnUsdt === "number" && Number.isFinite(newOrder.realizedReturnUsdt)
+              ? newOrder.realizedReturnUsdt
+              : marginAmount)
+          : -marginAmount;
         return {
           ...prev,
           futuresUsdt: parseFloat(Math.max(0, prev.futuresUsdt + futuresDiff).toFixed(4)),
         };
       }
 
-      const usdtDiff = isBuy ? -marginAmount : marginAmount;
+      const spotFeeRate = 0.001;
+      const usdtDiff = isBuy ? -(marginAmount * (1 + spotFeeRate)) : (marginAmount * (1 - spotFeeRate));
       return {
         ...prev,
-        usdt: parseFloat((prev.usdt + usdtDiff).toFixed(2)),
+        usdt: parseFloat(Math.max(0, prev.usdt + usdtDiff).toFixed(2)),
         ...newAssets,
       };
     });
@@ -3906,6 +4178,8 @@ export default function App() {
       status: status,
       price: finalPrice,
       amount: finalAmount,
+      stopLoss: effectiveStopLoss,
+      takeProfit: effectiveTakeProfit,
       isLive: orderStoredLive,
     };
 
@@ -3913,13 +4187,12 @@ export default function App() {
     return true;
   };
 
-  // Trigger manual Take Profit or Stop Loss
+  // Trigger manual Take Profit or Stop Loss with accurate signed net PnL & wallet crediting
   const triggerManualTpSl = (
     order: TradeOrder,
     triggered: "TP" | "SL",
     currentPrice: number,
   ) => {
-    // 1. Mark this specific order's TP/SL as cleared and mark as closed to prevent re-entrancy
     setOrders((prevOrders) =>
       prevOrders.map((o) =>
         o.id === order.id
@@ -3929,8 +4202,16 @@ export default function App() {
     );
 
     const counterSide = order.side === "BUY" ? "SELL" : "BUY";
+    const direction = order.side === "BUY" ? 1 : -1;
+    const grossPnl = (currentPrice - order.price) * order.amount * direction;
+    const feeRate = order.isFutures ? 0.0005 : 0.001;
+    const estFees = (order.price * order.amount + currentPrice * order.amount) * feeRate;
+    const netProfit = parseFloat((grossPnl - estFees).toFixed(2));
+    const lev = Math.max(1, order.leverage || 1);
+    const marginUsed = order.isFutures ? (order.price * order.amount) / lev : (order.price * order.amount);
+    const roePct = marginUsed > 0 ? parseFloat(((netProfit / marginUsed) * 100).toFixed(1)) : 0;
+    const realizedReturnUsdt = Math.max(0, marginUsed + netProfit);
 
-    // 2. Formulate counter order parameters
     const counterOrder: Omit<TradeOrder, "id" | "timestamp" | "status"> = {
       symbol: order.symbol,
       type: "MARKET",
@@ -3942,35 +4223,47 @@ export default function App() {
       isFutures: order.isFutures,
       reduceOnly: !!order.isFutures,
       isClosing: true,
+      realizedReturnUsdt,
+      botId: order.botId,
     };
 
-    // 3. Place counter order immediately which will re-adjust portfolio assets and log the closing order
     handleAddNewOrder(counterOrder);
 
-    // 4. Highlight the trigger via a toast notification
+    if (order.botId) {
+      setActiveBots((prevBots) =>
+        prevBots.map((b) => {
+          if (b.id !== order.botId) return b;
+          const nextAccum = parseFloat(((b.accumulatedProfit || 0) + netProfit).toFixed(2));
+          const inv = Number((b.config as any)?.investmentAmount || (b.config as any)?.totalInvestment || (b.config as any)?.tradeAmount || 100);
+          return {
+            ...b,
+            accumulatedProfit: nextAccum,
+            profitPercentage: inv > 0 ? parseFloat(((nextAccum / inv) * 100).toFixed(2)) : b.profitPercentage,
+            arbitrageCount: (b.arbitrageCount || 0) + 1,
+          };
+        })
+      );
+    }
+
     const isArabic = lang === "ar";
     const targetLabel =
       triggered === "TP"
-        ? isArabic
-          ? "جني الأرباح (Take Profit)"
-          : "Take Profit"
-        : isArabic
-          ? "وقف الخسارة (Stop Loss)"
-          : "Stop Loss";
+        ? (isArabic ? "جني الأرباح (Take Profit)" : "Take Profit")
+        : (isArabic ? "وقف الخسارة (Stop Loss)" : "Stop Loss");
+    const signedNetStr = `${netProfit >= 0 ? "+" : ""}${netProfit.toFixed(2)}`;
 
-    const phraseAr = `🤖 [تنفيذ تلقائي] تم تفعيل أمر ${targetLabel} لـ ${order.symbol} بنجاح عند سعر السوق $${(currentPrice ?? 0).toLocaleString()}.`;
-    const phraseEn = `🤖 [Auto Executed] ${targetLabel} triggered for ${order.symbol} successfully at trigger rate $${(currentPrice ?? 0).toLocaleString()}!`;
+    const phraseAr = `🤖 [تنفيذ تلقائي] تم تفعيل ${targetLabel} لـ ${order.symbol} عند $${(currentPrice ?? 0).toLocaleString()} (صافي النتيجة: ${signedNetStr} USDT | ${roePct >= 0 ? "+" : ""}${roePct}%).`;
+    const phraseEn = `🤖 [Auto Executed] ${targetLabel} triggered for ${order.symbol} at $${(currentPrice ?? 0).toLocaleString()} (Net PnL: ${signedNetStr} USDT | ${roePct >= 0 ? "+" : ""}${roePct}%).`;
 
     handleTriggerToast({
       id: `tpsl-toast-${Date.now()}-${Math.random()}`,
       symbol: order.symbol,
+      botId: order.botId,
       timestamp: Date.now(),
-      isMilestone: triggered === "TP",
-      isVolatilityWarning: triggered === "SL",
-      profit:
-        triggered === "TP"
-          ? Math.abs((currentPrice - order.price) * order.amount)
-          : undefined,
+      isMilestone: netProfit > 0,
+      isVolatilityWarning: netProfit < 0,
+      profit: netProfit,
+      milestonePercentage: roePct,
       aiExplanationAr: phraseAr,
       aiExplanationEn: phraseEn,
     });
@@ -3984,7 +4277,6 @@ export default function App() {
   ) => {
     const savedPeak = peakPricesRef.current[order.id] || order.peakPrice || order.price;
 
-    // 1. Mark this specific order as closed to avoid re-entrancy
     setOrders((prevOrders) =>
       prevOrders.map((o) =>
         o.id === order.id
@@ -4000,8 +4292,16 @@ export default function App() {
     );
 
     const counterSide = order.side === "BUY" ? "SELL" : "BUY";
+    const direction = order.side === "BUY" ? 1 : -1;
+    const grossPnl = (currentPrice - order.price) * order.amount * direction;
+    const feeRate = order.isFutures ? 0.0005 : 0.001;
+    const estFees = (order.price * order.amount + currentPrice * order.amount) * feeRate;
+    const netProfit = parseFloat((grossPnl - estFees).toFixed(2));
+    const lev = Math.max(1, order.leverage || 1);
+    const marginUsed = order.isFutures ? (order.price * order.amount) / lev : (order.price * order.amount);
+    const roePct = marginUsed > 0 ? parseFloat(((netProfit / marginUsed) * 100).toFixed(1)) : 0;
+    const realizedReturnUsdt = Math.max(0, marginUsed + netProfit);
 
-    // 2. Formulate counter sell order parameters
     const counterOrder: Omit<TradeOrder, "id" | "timestamp" | "status"> = {
       symbol: order.symbol,
       type: "MARKET",
@@ -4013,67 +4313,83 @@ export default function App() {
       isFutures: order.isFutures,
       reduceOnly: !!order.isFutures,
       isClosing: true,
+      realizedReturnUsdt,
+      botId: order.botId,
     };
 
-    // 3. Place counter order immediately which will re-adjust portfolio assets and log the closing order
     handleAddNewOrder(counterOrder);
 
-    // 4. Highlight the trigger via a toast notification
-    const isArabic = lang === "ar";
-    const netProfit = (currentPrice - order.price) * order.amount;
+    if (order.botId) {
+      setActiveBots((prevBots) =>
+        prevBots.map((b) => {
+          if (b.id !== order.botId) return b;
+          const nextAccum = parseFloat(((b.accumulatedProfit || 0) + netProfit).toFixed(2));
+          const inv = Number((b.config as any)?.investmentAmount || (b.config as any)?.totalInvestment || (b.config as any)?.tradeAmount || 100);
+          return {
+            ...b,
+            accumulatedProfit: nextAccum,
+            profitPercentage: inv > 0 ? parseFloat(((nextAccum / inv) * 100).toFixed(2)) : b.profitPercentage,
+            arbitrageCount: (b.arbitrageCount || 0) + 1,
+          };
+        })
+      );
+    }
+
     const isProfit = netProfit >= 0;
+    const signedNetStr = `${isProfit ? "+" : ""}${netProfit.toFixed(2)}`;
 
     let phraseAr = "";
     let phraseEn = "";
 
     if (exitReason === "REBOUND_COMPLETED") {
-      phraseAr = `📈 **[البوت السريع - اكتمال الارتداد]** تم إغلاق الصفقة بنجاح وسحب البوت تلقائياً لعملة ${order.symbol} بعد اكتمال موجة الارتداد على فريم الدقيقة وفريم خمس دقائق ونقص العزم!\n💵 **سعر الشراء:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **سعر الإغلاق:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **العائد:** $${(netProfit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 3 })} USDT`;
-      phraseEn = `📈 **[Quick Bot - Rebound Wave Completed]** Successfully closed trade and pulled out bot for ${order.symbol} after the 1m & 5m rebound trend reached its peak!\n💵 **Entry Price:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **Closing Price:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **Net Return:** $${(netProfit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 3 })} USDT`;
+      phraseAr = `📈 **[البوت السريع - اكتمال الارتداد]** تم إغلاق الصفقة بنجاح لعملة ${order.symbol} عند اكتمال الموجة!\n💵 **سعر الدخول:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **سعر الإغلاق:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **صافي العائد المضاف:** ${signedNetStr} USDT (${roePct >= 0 ? "+" : ""}${roePct}%)`;
+      phraseEn = `📈 **[Quick Bot - Rebound Wave Completed]** Closed trade for ${order.symbol}!\n💵 **Entry Price:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **Closing Price:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **Net Return:** ${signedNetStr} USDT (${roePct >= 0 ? "+" : ""}${roePct}%)`;
 
       const exitLog = {
         id: `log-${Date.now()}-${Math.random()}`,
         timestamp: Date.now(),
         symbol: order.symbol,
         type: "INFO",
-        msgAr: `📈 [اكتمال الارتداد والانسحاب] تم الخروج تلقائياً من صفقة ${order.symbol} بنجاح بعد اكتمال الموجة الارتدادية وعجز السعر عن الصعود بربح $${netProfit.toFixed(3)} USDT.`,
-        msgEn: `📈 [Rebound Completed & Pulled] Auto-withdrew from ${order.symbol} trade successfully after rebound completed. Profit: $${netProfit.toFixed(3)} USDT.`,
+        msgAr: `📈 [اكتمال الارتداد والانسحاب] تم الخروج من ${order.symbol} بصافي عائد ${signedNetStr} USDT.`,
+        msgEn: `📈 [Rebound Completed] Auto-exited ${order.symbol} with Net PnL ${signedNetStr} USDT.`,
         price: currentPrice,
         profit: netProfit,
       };
       setQuickScalpScannerLog((prev) => [exitLog, ...prev]);
     } else {
-      phraseAr = `🛡️ **[درع الحماية الديناميكي للمضاربة السريعة]** تم إغلاق الصفقة السريعة تلقائياً لعملة ${order.symbol} بعد التراجع من الذروة لتجنب الخسارة السريعة!\n💵 **سعر الشراء:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n📈 **أعلى سعر (الذروة):** $${(savedPeak ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **سعر الإغلاق:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **العائد:** $${(netProfit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 3 })} USDT`;
-      phraseEn = `🛡️ **[Dynamic Scalp Shield]** Instantly auto-closed quick trade for ${order.symbol} due to a retrace from peak!\n💵 **Entry Price:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n📈 **Peak Price Reached:** $${(savedPeak ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **Closing Price:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **Net Return:** $${(netProfit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 3 })} USDT`;
+      phraseAr = `🛡️ **[درع الحماية الديناميكي للمضاربة السريعة]** تم إغلاق صفقة ${order.symbol} تلقائياً بعد التراجع من الذروة!\n💵 **سعر الدخول:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n📈 **أعلى ذروة:** $${(savedPeak ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **سعر الإغلاق:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **صافي العائد:** ${signedNetStr} USDT (${roePct >= 0 ? "+" : ""}${roePct}%)`;
+      phraseEn = `🛡️ **[Dynamic Scalp Shield]** Auto-closed ${order.symbol} on retrace from peak!\n💵 **Entry Price:** $${(order.price ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n📈 **Peak Price:** $${(savedPeak ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n🏹 **Closing Price:** $${(currentPrice ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}\n⚖️ **Net Return:** ${signedNetStr} USDT (${roePct >= 0 ? "+" : ""}${roePct}%)`;
 
       const shieldLog = {
         id: `log-${Date.now()}-${Math.random()}`,
         timestamp: Date.now(),
         symbol: order.symbol,
         type: "SHIELD",
-        msgAr: `🛡️ [تفعيل درع الحماية] تم الإغلاق التلقائي لعملة ${order.symbol} بعد تراجع طفيف لتأمين الأرباح/الرأس المال. النتيجة: $${netProfit.toFixed(3)} USDT.`,
-        msgEn: `🛡️ [Shield Active] Instantly closed ${order.symbol} on a slight retrace. Net: $${netProfit.toFixed(3)} USDT.`,
+        msgAr: `🛡️ [تفعيل درع الحماية] تم الإغلاق التلقائي لـ ${order.symbol}. الصافي: ${signedNetStr} USDT.`,
+        msgEn: `🛡️ [Shield Active] Auto-closed ${order.symbol}. Net PnL: ${signedNetStr} USDT.`,
         price: currentPrice,
         profit: netProfit,
       };
       setQuickScalpScannerLog((prev) => [shieldLog, ...prev]);
     }
 
-    // Record trade in Self Learning system
     recordTrade({
       symbol: order.symbol,
       reasons: ["Triggered by Quick Scalp/Shield", exitReason || "UNKNOWN"],
       factors: { "pricePeak": savedPeak, "exitPrice": currentPrice, "entryPrice": order.price },
       result: isProfit ? "PROFIT" : "LOSS",
-      pnlPercentage: ((currentPrice - order.price) / order.price) * 100 * (order.side === "BUY" ? 1 : -1)
+      pnlPercentage: roePct,
     });
 
     handleTriggerToast({
       id: `quick-scalp-shield-toast-${Date.now()}-${Math.random()}`,
       symbol: order.symbol,
+      botId: order.botId,
       timestamp: Date.now(),
-      isMilestone: isProfit,
-      isVolatilityWarning: !isProfit,
-      profit: parseFloat(netProfit.toFixed(2)),
+      isMilestone: netProfit > 0,
+      isVolatilityWarning: netProfit < 0,
+      profit: netProfit,
+      milestonePercentage: roePct,
       aiExplanationAr: phraseAr,
       aiExplanationEn: phraseEn,
     });
@@ -4647,31 +4963,39 @@ export default function App() {
       // Check active orders count to avoid spamming or over-trading
       const activeOrdersCount = ordersRef.current.filter(o => o.status === 'FILLED').length;
 
-      // Map each coin to its real computed RSI & volatility indicators
+      // Evaluate each pair using unified DecisionEngine + Support/Resistance Guard + Overbought protection
       const candidates = availablePairs.map((coin) => {
         const hist15m = priceHistory15mRef.current[coin.symbol] || [];
-        const derivedRsi = coin.rsi ?? calculateWilderRsi(hist15m.map((h) => h.price), 14);
-        const fallbackRsi = Math.min(Math.max(Math.round(50 + coin.change24h * 3.8), 14), 86);
-        const rsi = derivedRsi ?? fallbackRsi;
-
+        const preInputs: EngineInputs = {
+          symbol: coin.symbol,
+          currentPrice: coin.currentPrice,
+          hist5m: hist15m,
+          hist15m,
+          volume24h: coin.volume24h || 0,
+          change24h: coin.change24h || 0,
+          rsi: coin.rsi,
+          sentimentScore: coin.sentimentScore,
+          btcTrend: 'SIDEWAYS',
+        };
+        const derived = deriveMarketMetrics(preInputs);
+        const fullInputs: EngineInputs = {
+          ...preInputs,
+          rsi: derived.rsi,
+          whaleActivity: derived.whaleActivity,
+        };
+        const decision = evaluateTradeDecision(fullInputs);
+        const rsi = derived.rsi;
         const baseVol = Math.abs(coin.change24h) * 1.25 + 1.1;
         const vol = parseFloat(Math.min(Math.max(baseVol, 0.6), 18.2).toFixed(2));
 
-        const isVolumeSpike = (Math.abs(coin.change24h) * 1.5 + (coin.volume24h % 100) / 10) > 5.0;
-
-        const rsiDistance = Math.abs(50 - rsi);
-        const volBonus = vol * 3.5;
-        const spBonus = isVolumeSpike ? 15 : 0;
-        const confidenceScore = Math.min(Math.max(Math.round(45 + rsiDistance * 1.5 + volBonus + spBonus), 35), 99);
-
         let suggestedSide: "BUY" | "SELL" | null = null;
-        const requiredConfidence = 75;
-
-        if (confidenceScore >= requiredConfidence) {
-          if (rsi <= 36) {
-            suggestedSide = "BUY";
-          } else if (rsi >= 64) {
-            suggestedSide = "SELL";
+        if (decision.action !== "HOLD" && decision.score >= 78) {
+          if (decision.action === "BUY" && rsi <= 58) {
+            const srOk = evaluateSupportResistanceGuard(fullInputs, "BUY").passed;
+            if (srOk) suggestedSide = "BUY";
+          } else if (decision.action === "SELL" && rsi >= 42) {
+            const srOk = evaluateSupportResistanceGuard(fullInputs, "SELL").passed;
+            if (srOk) suggestedSide = "SELL";
           }
         }
 
@@ -4679,67 +5003,55 @@ export default function App() {
           pair: coin,
           rsi,
           volatility: vol,
-          isVolumeSpike,
-          confidenceScore,
+          confidenceScore: decision.score,
           suggestedSide,
+          decision,
         };
       }).filter(c => c.suggestedSide !== null);
 
-      // Sort candidates by highest confidence score
       candidates.sort((a, b) => b.confidenceScore - a.confidenceScore);
 
       if (candidates.length > 0) {
         const bestCandidate = candidates[0];
-        
-        // Strict global limit: Never exceed 3 active concurrent Futures trades
         if (getActiveTradesCount() >= 3) {
           return;
         }
 
         const coin = bestCandidate.pair;
         const tradeSide = bestCandidate.suggestedSide!;
-        
-        // Prevent duplicate active trades on the same coin across manual positions and bot trades
-        if (hasActiveTradeOnSymbol(coin.symbol)) return;
 
-        // Ensure we don't spam duplicate orders on the same coin too close to each other
+        if (hasActiveTradeOnSymbol(coin.symbol)) return;
         const isDuplicate = ordersRef.current.slice(0, 5).some(o => o.symbol === coin.symbol && o.side === tradeSide);
         if (isDuplicate) return;
 
         const nowCooldownMs = Date.now();
         const lastFail = failedCoinsCooldownRef.current[coin.symbol] || 0;
-        // Increased cooldown to 10 minutes (600,000ms) after a trade or failure on a specific coin
-        if (nowCooldownMs - lastFail < 600000) return; 
+        if (nowCooldownMs - lastFail < 600000) return;
 
-        // Futures sizing strictly equal to 1/3 of Futures wallet balance (capped by free margin)
         const currentPortfolio = portfolioRef.current;
         const futuresAvail = currentPortfolio.futuresUsdt ?? 0;
         const futuresWalletTotal = Math.max(futuresWalletUsdtRef.current || 0, futuresAvail);
         if (futuresAvail <= 0 || futuresWalletTotal <= 0) return;
 
-        let dynamicLeverage = 10;
-        if (bestCandidate.confidenceScore >= 75) {
-          dynamicLeverage = Math.round(10 + ((bestCandidate.confidenceScore - 75) / 25) * 10); // 10x to 20x
+        let dynamicLeverage = 8;
+        if (bestCandidate.confidenceScore >= 78) {
+          dynamicLeverage = Math.round(8 + ((bestCandidate.confidenceScore - 78) / 22) * 7); // Conservative 8x to 15x
         }
 
         const sizeInUsdt = parseFloat(Math.min((futuresWalletTotal / 3) * 0.985, futuresAvail * 0.985).toFixed(4));
         if (sizeInUsdt <= 0) return;
 
         if (sizeInUsdt * dynamicLeverage < 5.5) {
-          dynamicLeverage = Math.min(20, Math.max(dynamicLeverage, Math.ceil(5.6 / sizeInUsdt)));
+          dynamicLeverage = Math.min(15, Math.max(dynamicLeverage, Math.ceil(5.6 / sizeInUsdt)));
         }
         if (isLiveTrading && sizeInUsdt * dynamicLeverage < 5.1) {
           return;
         }
 
-        const tradeDirectionAr = tradeSide === "BUY" ? "شراء (Long - ارتداد للارتفاع 📈)" : "بيع (Short - ارتداد للهبوط 📉)";
-        const tradeDirectionEn = tradeSide === "BUY" ? "BUY (Long - Upward Rebound 📈)" : "SELL (Short - Downward Rebound 📉)";
-        const reasonAr = tradeSide === "BUY" 
-          ? (bestCandidate.rsi < 42 ? "مؤشر القوة النسبية (RSI) يشير إلى تشبع بيعي مفرط" : "زخم شرائي مفاجئ قوي مع ارتفاع حجم التداول")
-          : (bestCandidate.rsi > 58 ? "مؤشر القوة النسبية (RSI) يشير إلى تشبع شرائي مفرط" : "زخم بيعي قوي مع هبوط سريع");
-        const reasonEn = tradeSide === "BUY"
-          ? (bestCandidate.rsi < 42 ? "RSI indicates extreme oversold conditions" : "Strong sudden bullish momentum with volume spike")
-          : (bestCandidate.rsi > 58 ? "RSI indicates extreme overbought conditions" : "Strong bearish momentum with rapid drop");
+        const tradeDirectionAr = tradeSide === "BUY" ? "شراء (Long - ارتداد مدعوم 📈)" : "بيع (Short - كسر مقاومة 📉)";
+        const tradeDirectionEn = tradeSide === "BUY" ? "BUY (Long - Supported Rebound 📈)" : "SELL (Short - Breakdown 📉)";
+        const reasonAr = bestCandidate.decision.aiCommentaryAr;
+        const reasonEn = bestCandidate.decision.aiCommentaryEn;
 
         const coinPrice = coin.currentPrice;
         const finalAmount = formatPrecision(((sizeInUsdt * dynamicLeverage) / coinPrice), coin.symbol, coinPrice);
@@ -4759,31 +5071,20 @@ export default function App() {
             leverage: dynamicLeverage,
             originType: "BOT",
             isFutures: true,
-            aiReasonAr: `${reasonAr} (RSI: ${bestCandidate.rsi} / Volatility: ${bestCandidate.volatility}%)`,
-            aiReasonEn: `${reasonEn} (RSI: ${bestCandidate.rsi} / Volatility: ${bestCandidate.volatility}%)`,
+            stopLoss: bestCandidate.decision.stopLossRef,
+            takeProfit: bestCandidate.decision.takeProfitRef,
+            aiReasonAr: `${reasonAr} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
+            aiReasonEn: `${reasonEn} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
           });
 
-          // Dispatch premium notification
           handleTriggerToast({
             id: `scan-autotrade-${Date.now()}`,
             botId: "sweep-scanner-bot",
             botType: "GRID",
             symbol: coin.symbol,
-            profit: 0,
             timestamp: Date.now(),
-            isMilestone: true,
-            aiExplanationAr: `🔍 [مستكشف صفقات التداول اليدوي - بداية الارتداد] صفقة تلقائية بأقصى استجابة! رصد البوت إشارة دخول قوية لعملة ${coin.symbol}.
-اتجاه الصفقة: ${tradeDirectionAr}
-السبب الفني: ${reasonAr} (RSI: ${bestCandidate.rsi} / Volatility: ${bestCandidate.volatility}%)
-📊 **الفرصة:** ثقة فائقة بمستوى ${bestCandidate.confidenceScore}%
-⚡ **الرافعة الديناميكية:** ${dynamicLeverage}x (مضاعفة ديناميكياً)
-💵 **رصيد الدخول والمامش المخصص:** $${sizeInUsdt.toFixed(2)} USDT`,
-            aiExplanationEn: `🔍 [Manual Watchlist Scanner - Rebound] Premium auto-recovery trigger! Located gold entry signal on ${coin.symbol}.
-Direction: ${tradeDirectionEn}
-Technical Reason: ${reasonEn} (RSI: ${bestCandidate.rsi} / Volatility: ${bestCandidate.volatility}%)
-📊 **Confidence Level:** Ultra high ${bestCandidate.confidenceScore}%
-⚡ **Dynamic Leverage:** ${dynamicLeverage}x (automatically elevated)
-💵 **Allotted Entry Margin:** $${sizeInUsdt.toFixed(2)} USDT`,
+            aiExplanationAr: `🔍 [مستكشف الصفقات] تم فتح صفقة ${tradeDirectionAr} لـ ${coin.symbol} | التقييم: ${bestCandidate.confidenceScore}/100 | الرافعة: ${dynamicLeverage}x | وقف الخسارة الآلي: $${bestCandidate.decision.stopLossRef} | الهامش: $${sizeInUsdt.toFixed(2)} USDT`,
+            aiExplanationEn: `🔍 [Watchlist Scanner] Opened ${tradeDirectionEn} on ${coin.symbol} | Score: ${bestCandidate.confidenceScore}/100 | Leverage: ${dynamicLeverage}x | Auto SL: $${bestCandidate.decision.stopLossRef} | Margin: $${sizeInUsdt.toFixed(2)} USDT`,
           });
         } catch (err: any) {
           console.warn("Watchlist scanner auto order failed:", err.message || err);
@@ -5165,7 +5466,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     </div>
   );
 
-  if (loading || isTransitioningSession) {
+  if ((loading && !hasWarmCachedSession) || isTransitioningSession) {
     return (
       <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center">
         <div className="w-12 h-12 border-4 border-slate-800 border-t-emerald-500 rounded-full animate-spin mb-4"></div>
@@ -5211,7 +5512,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     );
   }
 
-  if (!user) {
+  if (!user && !(loading && hasWarmCachedSession)) {
     if (isResetting) {
       return (
         <div className="min-h-[100dvh] w-full bg-slate-950 flex flex-col items-center justify-center p-4 overflow-y-auto relative z-0">
@@ -5732,7 +6033,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
   return (
     <div
-      className={`min-h-screen ${theme === 'light' ? 'theme-light bg-slate-50 text-slate-900' : 'bg-slate-950 text-slate-100'} flex flex-col font-sans selection:bg-emerald-600 selection:text-white transition-colors duration-200`}
+      className={`min-h-screen ${theme === 'light' ? 'theme-light bg-[#F5F6F8] text-[#1E2329]' : 'bg-slate-950 text-slate-100'} flex flex-col font-sans selection:bg-emerald-600 selection:text-white transition-colors duration-200`}
       id="main-terminal-app"
     >
       {/* Dynamic Header navbar */}

@@ -17,11 +17,31 @@ export default function Backtester({ lang, activePair }: BacktesterProps) {
   const d = ARABIC_DICT;
   const chartWrapperRef = useRef<HTMLDivElement>(null);
 
+  const loadBacktesterPrefs = () => {
+    try {
+      const raw = localStorage.getItem('almoharif_backtester_prefs');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const savedBtPrefs = React.useMemo(loadBacktesterPrefs, []);
+
   // States
-  const [botType, setBotType] = useState<BotType>('GRID');
+  const [botType, setBotType] = useState<BotType>(
+    savedBtPrefs.botType === 'DCA' || savedBtPrefs.botType === 'RSI' ? savedBtPrefs.botType : 'GRID',
+  );
   const [running, setRunning] = useState<boolean>(false);
   const [progress, setProgress] = useState<number>(0);
-  const [result, setResult] = useState<BacktestResult | null>(null);
+  const [result, setResult] = useState<BacktestResult | null>(() => {
+    try {
+      const raw = localStorage.getItem('almoharif_backtester_last_result');
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && parsed.symbol === activePair.symbol ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
   
   // Custom container width and height for charts
   const [chartWidth, setChartWidth] = useState<number>(550);
@@ -30,8 +50,27 @@ export default function Backtester({ lang, activePair }: BacktesterProps) {
   // Grid Fields
   const [lowerPrice, setLowerPrice] = useState<string>((activePair.currentPrice * 0.85).toFixed(1));
   const [upperPrice, setUpperPrice] = useState<string>((activePair.currentPrice * 1.15).toFixed(1));
-  const [gridLines, setGridLines] = useState<number>(12);
-  const [investment, setInvestment] = useState<string>('1000');
+  const [gridLines, setGridLines] = useState<number>(Number(savedBtPrefs.gridLines) || 12);
+  const [investment, setInvestment] = useState<string>(
+    typeof savedBtPrefs.investment === 'string' && savedBtPrefs.investment ? savedBtPrefs.investment : '1000',
+  );
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('almoharif_backtester_prefs', JSON.stringify({ botType, gridLines, investment }));
+    } catch {
+      // ignore
+    }
+  }, [botType, gridLines, investment]);
+
+  useEffect(() => {
+    if (!result) return;
+    try {
+      localStorage.setItem('almoharif_backtester_last_result', JSON.stringify(result));
+    } catch {
+      // ignore
+    }
+  }, [result]);
 
   // Sync lower/upper on active pair switch
   useEffect(() => {
