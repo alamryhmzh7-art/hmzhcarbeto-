@@ -2294,6 +2294,28 @@ export default function App() {
       }
     }
 
+    // Always ensure live account API keys and settings stay synced with Firestore cloud profile across devices
+    if (userData?.secureApiConnection && !apiConnection.apiKey && user?.uid) {
+      try {
+        const restoredConn = decodeSecureApiConnection(
+          userData.secureApiConnection,
+          user.uid,
+          userData.config,
+        );
+        if (restoredConn.apiKey) {
+          setApiConnection(restoredConn);
+          if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
+            if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
+              setIsLiveTrading(true);
+              setTimeout(() => syncLiveBalancesRef.current?.(true), 150);
+            }
+          }
+        }
+      } catch (e) {
+        console.warn("Cloud secure API connection auto-sync notice:", e);
+      }
+    }
+
     const repairCmd = userData?.remoteRepairCommand;
     const cmdTs = Number(repairCmd?.issuedAt || 0);
     const seenCmdKey = `almoharif_last_repair_cmd_${user.uid}`;

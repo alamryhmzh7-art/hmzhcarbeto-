@@ -9,7 +9,7 @@ import { ARABIC_DICT, INITIAL_PAIRS } from '../utils/marketData';
 import { 
   Cpu, Send, Sparkles, AlertTriangle, RefreshCw, Star, Info, MessageSquare,
   TrendingUp, TrendingDown, Award, Zap, Activity, BarChart3, HelpCircle,
-  ShieldCheck, ShieldAlert, CheckCircle2, XCircle
+  ShieldCheck, ShieldAlert, CheckCircle2, XCircle, Copy, Check
 } from 'lucide-react';
 import { MarketPair, TradingBot } from '../types';
 import { SmartAdvisorVerdict } from '../utils/smartAdvisor';
@@ -62,6 +62,7 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
     }
   });
   const [loading, setLoading] = useState<boolean>(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(() => {
     try {
       const saved = localStorage.getItem('almoharif_ai_selected_symbol');
@@ -77,6 +78,15 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   const lastVolOrderRefreshRef = useRef<number>(0);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
 
+  const handleCopyMessage = (id: string, text: string) => {
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedId(id);
+      setTimeout(() => setCopiedId(null), 2000);
+    }).catch(() => {
+      // fallback
+    });
+  };
+
   useEffect(() => {
     try {
       localStorage.setItem('almoharif_ai_messages', JSON.stringify(messages.slice(-40)));
@@ -86,11 +96,23 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   }, [messages]);
 
   useEffect(() => {
-    const el = messagesContainerRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
+    requestAnimationFrame(() => {
+      const el = messagesContainerRef.current;
+      if (el) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      }
+    });
   }, [messages, loading]);
+
+  useEffect(() => {
+    // Ensure chat starts at the latest message on mount
+    requestAnimationFrame(() => {
+      const el = messagesContainerRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    });
+  }, []);
 
   useEffect(() => {
     try {
@@ -318,14 +340,19 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
       {/* Title block */}
       <div className="border-b border-slate-800 pb-3 mb-5 flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-semibold text-slate-100 flex items-center gap-2">
-            <Cpu className="w-5 h-5 text-indigo-400" />
-            <span>{d.aiSystemPrompt.split('باسم')[1]?.split(' ')[1] || d.aiAnalystTitle}</span>
+          <h3 className="text-sm font-bold text-slate-100 flex items-center gap-2">
+            <Cpu className="w-5 h-5 text-indigo-400 animate-pulse" />
+            <span>{lang === 'ar' ? 'المستشار الذكي المباشر (Google Gemini)' : 'Live AI Analyst (Google Gemini)'}</span>
+            <span className="text-[9px] bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 px-2.5 py-0.5 rounded-full font-mono font-black">
+              {lang === 'ar' ? 'مطابق للمنصة 100% ⚡' : '100% Platform Parity ⚡'}
+            </span>
           </h3>
-          <p className="text-xs text-slate-400 mt-1">{d.aiAnalystDesc}</p>
+          <p className="text-xs text-slate-400 mt-1">
+            {lang === 'ar' ? 'تحليل ذكي تفاعلي متصل مباشرة بمحرك جيميناي وسجل البوتات ودفتر الحسابات' : 'Interactive AI advisor fully synced with Gemini, active bots and trade telemetry'}
+          </p>
         </div>
-        <div className="w-9 h-9 rounded-full bg-indigo-950/40 border border-indigo-800 flex items-center justify-center">
-          <Sparkles className="w-4 h-4 text-indigo-400" />
+        <div className="w-10 h-10 rounded-xl bg-indigo-950/60 border border-indigo-500/30 flex items-center justify-center shadow-lg shadow-indigo-600/10">
+          <Sparkles className="w-5 h-5 text-indigo-400" />
         </div>
       </div>
 
@@ -348,11 +375,11 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             </div>
           </div>
           <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-400 border border-emerald-900/50">
-              {lang === 'ar' ? `مقبولة: ${tradeReviews.filter((r) => r.approved).length}` : `Approved: ${tradeReviews.filter((r) => r.approved).length}`}
+            <span className="text-[10px] font-mono px-2.5 py-0.5 rounded bg-emerald-950/60 text-emerald-400 border border-emerald-900/50 font-bold">
+              {lang === 'ar' ? `مقبول: ${tradeReviews.filter((r) => r.approved).length}` : `Accepted: ${tradeReviews.filter((r) => r.approved).length}`}
             </span>
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-rose-950/60 text-rose-400 border border-rose-900/50">
-              {lang === 'ar' ? `مرفوضة: ${tradeReviews.filter((r) => !r.approved).length}` : `Blocked: ${tradeReviews.filter((r) => !r.approved).length}`}
+            <span className="text-[10px] font-mono px-2.5 py-0.5 rounded bg-rose-950/60 text-rose-400 border border-rose-900/50 font-bold">
+              {lang === 'ar' ? `مرفوض: ${tradeReviews.filter((r) => !r.approved).length}` : `Rejected: ${tradeReviews.filter((r) => !r.approved).length}`}
             </span>
             <button
               type="button"
@@ -371,8 +398,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             <ShieldAlert className="w-4 h-4 text-indigo-400 shrink-0" />
             <span>
               {lang === 'ar'
-                ? 'البوابة نشطة ومفعلة الآن — سيظهر هنا سجل كل صفقة يتم فحصها أو حظرها تلقائياً قبل فتحها.'
-                : 'Pre-trade gate is active — every evaluated or blocked trade setup will appear here in real time.'}
+                ? 'البوابة نشطة ومفعلة الآن — سيظهر هنا سجل كل صفقة يتم فحصها (مقبول أو مرفوض) تلقائياً قبل فتحها.'
+                : 'Pre-trade gate is active — every evaluated trade setup (accepted or rejected) will appear here in real time.'}
             </span>
           </div>
         ) : (
@@ -404,8 +431,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
                     </span>
                   </div>
                   <div className="flex items-center gap-2 font-mono text-[9.5px]">
-                    <span className={rev.approved ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                      {rev.approved ? (lang === 'ar' ? '✅ مسموح' : '✅ APPROVED') : (lang === 'ar' ? '🛡️ محظور' : '🛡️ BLOCKED')}
+                    <span className={rev.approved ? 'text-emerald-400 font-bold bg-emerald-950/50 px-2 py-0.5 rounded border border-emerald-900/50' : 'text-rose-400 font-bold bg-rose-950/50 px-2 py-0.5 rounded border border-rose-900/50'}>
+                      {rev.approved ? (lang === 'ar' ? '✅ مقبول' : '✅ ACCEPTED') : (lang === 'ar' ? '❌ مرفوض' : '❌ REJECTED')}
                     </span>
                     <span className="text-slate-400">
                       {lang === 'ar' ? `ثقة ${rev.confidence}%` : `${rev.confidence}% conf`}
@@ -692,9 +719,29 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
                       </div>
                     )}
 
-                    <span className="block text-[9px] text-slate-500 font-mono text-left pt-1">
-                      {new Date(msg.timestamp).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}
-                    </span>
+                    <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/60 mt-2 gap-3">
+                      <span className="block text-[9px] text-slate-500 font-mono">
+                        {new Date(msg.timestamp).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyMessage(msg.id, msg.text)}
+                        className="flex items-center gap-1 text-[10px] text-indigo-400 hover:text-indigo-300 bg-indigo-950/40 hover:bg-indigo-950 px-2.5 py-1 rounded border border-indigo-900/40 transition cursor-pointer"
+                        title={lang === 'ar' ? 'نسخ النص' : 'Copy text'}
+                      >
+                        {copiedId === msg.id ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-400" />
+                            <span className="text-emerald-400 font-bold">{lang === 'ar' ? 'تم النسخ' : 'Copied'}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            <span>{lang === 'ar' ? 'نسخ' : 'Copy'}</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
