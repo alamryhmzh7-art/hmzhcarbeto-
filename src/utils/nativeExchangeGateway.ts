@@ -55,20 +55,9 @@ export const getConfiguredApiBaseUrl = (): string => {
     const candidate = normalizeServerBaseUrl(String(storedBase || envBase || ''));
     if (candidate) return candidate;
 
-    // On hosted web (non-native, non-localhost), same-origin serves /api/* directly.
-    if (
-      !isNative() &&
-      typeof window !== 'undefined' &&
-      window.location?.origin &&
-      !window.location.origin.includes('localhost') &&
-      !window.location.origin.includes('127.0.0.1') &&
-      window.location.origin.startsWith('http')
-    ) {
-      return '';
-    }
-    return '';
+    return 'https://ais-dev-u7un6hh2e475uaiehqhwxn-395727155540.europe-west2.run.app';
   } catch {
-    return '';
+    return 'https://ais-dev-u7un6hh2e475uaiehqhwxn-395727155540.europe-west2.run.app';
   }
 };
 
@@ -1165,7 +1154,7 @@ export async function handleNativeApiRequest(
 
     if (shouldForwardToPlatformServer) {
       try {
-        const remoteResp = await nativeHttp(`${remoteBase}${pathname}${urlObj.search}`, {
+        const remotePromise = nativeHttp(`${remoteBase}${pathname}${urlObj.search}`, {
           method,
           headers: {
             'Content-Type': 'application/json',
@@ -1173,6 +1162,8 @@ export async function handleNativeApiRequest(
           },
           data: method !== 'GET' && method !== 'HEAD' ? body : undefined,
         });
+        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Remote timeout')), 2200));
+        const remoteResp: any = await Promise.race([remotePromise, timeoutPromise]);
         // Reject HTML redirects (e.g., 302 Google Cloud Auth HTML login pages) cleanly
         if (
           remoteResp.ok &&
@@ -1183,7 +1174,7 @@ export async function handleNativeApiRequest(
           return jsonResponse(remoteResp.data, remoteResp.status);
         }
       } catch {
-        // Fall back seamlessly to local live-market quantitative mirror below
+        // Fall back instantly to local live-market quantitative mirror below
       }
     }
 
