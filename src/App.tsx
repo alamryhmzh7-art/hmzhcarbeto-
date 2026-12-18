@@ -232,7 +232,8 @@ export default function App() {
           if (
             key &&
             key.startsWith("almoharif_") &&
-            key !== "almoharif_user_uid"
+            key !== "almoharif_user_uid" &&
+            key !== "almoharif_api_base_url"
           ) {
             keysToRemove.push(key);
           }
@@ -576,7 +577,8 @@ export default function App() {
           key &&
           key.startsWith("almoharif_") &&
           key !== "almoharif_user_uid" &&
-          key !== "almoharif_seen_update_ver"
+          key !== "almoharif_seen_update_ver" &&
+          key !== "almoharif_api_base_url"
         ) {
           keysToRemove.push(key);
         }

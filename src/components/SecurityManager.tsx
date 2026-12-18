@@ -7,7 +7,12 @@ import React, { useState, useEffect } from 'react';
 import { ApiConnection } from '../types';
 import { ARABIC_DICT } from '../utils/marketData';
 import { encryptForUser } from '../utils/crypto';
-import { nativeApiFetch } from '../utils/nativeExchangeGateway';
+import {
+  nativeApiFetch,
+  getConfiguredApiBaseUrl,
+  setConfiguredApiBaseUrl,
+  testPlatformServerConnection,
+} from '../utils/nativeExchangeGateway';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -98,6 +103,52 @@ export default function SecurityManager({
   // Dynamic outbound egress IP detection
   const [serverOutboundIp, setServerOutboundIp] = useState<string | null>(null);
   const [loadingIp, setLoadingIp] = useState<boolean>(false);
+
+  // Central Platform Server URL sync (unifies APK / PWA with web platform server)
+  const [platformServerUrl, setPlatformServerUrl] = useState<string>(() => getConfiguredApiBaseUrl());
+  const [serverSyncing, setServerSyncing] = useState<boolean>(false);
+  const [serverSyncFeedback, setServerSyncFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  const handleSaveAndTestServerUrl = async (targetUrl?: string) => {
+    const candidate = (targetUrl ?? platformServerUrl).trim();
+    if (!candidate) {
+      setConfiguredApiBaseUrl('');
+      setPlatformServerUrl('');
+      setServerSyncFeedback({
+        ok: true,
+        msg:
+          lang === 'ar'
+            ? 'ℹ️ تم مسح رابط الخادم المخصص؛ يعمل التطبيق الآن بالمحرك المحلي الكمي التلقائي.'
+            : 'ℹ️ Custom server URL cleared; running on built-in local quantitative engine.',
+      });
+      return;
+    }
+
+    setServerSyncing(true);
+    setServerSyncFeedback(null);
+    const res = await testPlatformServerConnection(candidate);
+    setServerSyncing(false);
+
+    if (res.ok) {
+      setConfiguredApiBaseUrl(res.normalizedUrl);
+      setPlatformServerUrl(res.normalizedUrl);
+      setServerSyncFeedback({
+        ok: true,
+        msg:
+          lang === 'ar'
+            ? `✅ تم ربط التطبيق بالخادم المركزي (${res.normalizedUrl}) بنجاح! المستشار الذكي والتداول الآلي مطابقان للمنصة 100%.`
+            : `✅ Linked to central platform server (${res.normalizedUrl})! Gemini AI & Autopilot are now 100% identical to web.`,
+      });
+    } else {
+      setServerSyncFeedback({
+        ok: false,
+        msg:
+          lang === 'ar'
+            ? `⚠️ ${res.error || 'تعذر التحقق من رابط الخادم.'}`
+            : `⚠️ ${res.error || 'Failed to verify platform server URL.'}`,
+      });
+    }
+  };
 
   // Sync profile values when userData or support target changes
   useEffect(() => {
@@ -1145,6 +1196,71 @@ export default function SecurityManager({
                     </div>
                   )}
                 </div>
+              </div>
+
+              {/* Central Platform Server URL Sync (Unifies Web & APK 100%) */}
+              <div className="border-t border-slate-800 pt-6 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <Bot className="w-5 h-5 text-emerald-400 shrink-0" />
+                    <div>
+                      <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wide">
+                        {lang === 'ar'
+                          ? '🔗 ربط التطبيق بالخادم المركزي للمنصة (توحيد المستشار الذكي والروبوتات)'
+                          : '🔗 Central Platform Server Sync (Unify Web & Mobile AI)'}
+                      </h4>
+                      <p className="text-[10px] text-slate-400">
+                        {lang === 'ar'
+                          ? 'أدخل رابط المنصة المنشور (Publish URL) ليعمل المستشار المالي Gemini ورادار الحيتان والبوت التلقائي داخل التطبيق بنفس النظام تماماً.'
+                          : 'Enter your published web platform URL so mobile APK shares the exact live Gemini AI, Whale Relay & 24/7 Autopilot.'}
+                      </p>
+                    </div>
+                  </div>
+                  {typeof window !== 'undefined' &&
+                    window.location?.origin?.startsWith('https://') &&
+                    !window.location.origin.includes('localhost') &&
+                    !window.location.origin.includes('ais-dev-') && (
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAndTestServerUrl(window.location.origin)}
+                        className="text-[10px] px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold cursor-pointer shrink-0"
+                      >
+                        {lang === 'ar' ? 'استخدام رابط هذه المنصة تلقائياً' : 'Use Current Platform URL'}
+                      </button>
+                    )}
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="url"
+                    dir="ltr"
+                    value={platformServerUrl}
+                    onChange={(e) => setPlatformServerUrl(e.target.value)}
+                    placeholder="https://your-published-app.run.app"
+                    className="flex-1 bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    disabled={serverSyncing}
+                    onClick={() => handleSaveAndTestServerUrl()}
+                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-bold rounded-lg transition flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                  >
+                    {serverSyncing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
+                    <span>{lang === 'ar' ? 'حفظ وفحص التطابق' : 'Save & Verify Link'}</span>
+                  </button>
+                </div>
+
+                {serverSyncFeedback && (
+                  <div
+                    className={`text-[11px] p-3 rounded-lg border leading-relaxed ${
+                      serverSyncFeedback.ok
+                        ? 'bg-emerald-950/25 border-emerald-500/30 text-emerald-300'
+                        : 'bg-amber-950/25 border-amber-500/30 text-amber-300'
+                    }`}
+                  >
+                    {serverSyncFeedback.msg}
+                  </div>
+                )}
               </div>
 
               {/* Dynamic Outbound IP section */}

@@ -1,48 +1,55 @@
 /**
  * Hamza Crypto Pro - Service Worker
- * Specialized for background monitoring and notification dispatch.
+ * Specialized for always-fresh platform shell updates & API bypass.
  */
 
-const CACHE_NAME = 'hamza-crypto-v1';
+const CACHE_NAME = 'hamza-crypto-v4';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
-  '/manifest.json'
+  '/manifest.json',
 ];
 
 self.addEventListener('install', (event) => {
-  console.log('[SW] Install Event');
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(ASSETS_TO_CACHE);
-    })
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS_TO_CACHE))
   );
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
-  console.log('[SW] Activate Event');
-  event.waitUntil(self.clients.claim());
-});
-
-// Periodic Sync (experimental/limited support) or just keep it active
-self.addEventListener('periodicsync', (event) => {
-  if (event.tag === 'check-markets') {
-    console.log('[SW] Periodic Sync: Checking markets in background...');
-    // In a real app, you would fetch API data here and show notification if needed
-  }
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((k) => k !== CACHE_NAME)
+          .map((k) => caches.delete(k))
+      )
+    ).then(() => self.clients.claim())
+  );
 });
 
 self.addEventListener('fetch', (event) => {
-  // Simple fetch pass-through or cache-first for specific assets
+  const url = new URL(event.request.url);
+  // Never cache API endpoints — always fetch live server/exchange state
+  if (url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Network-first for HTML navigation so PWAs always run the latest platform UI
   if (event.request.mode === 'navigate') {
-    event.respondWith(fetch(event.request).catch(() => caches.match('/index.html')));
+    event.respondWith(
+      fetch(event.request)
+        .then((resp) => {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', clone)).catch(() => {});
+          return resp;
+        })
+        .catch(() => caches.match('/index.html'))
+    );
   }
 });
 
-// Communication with client
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'CHECK_STATUS') {
-    event.ports[0].postMessage({ status: 'active', timestamp: Date.now() });
+  if (event.data && event.data.type === 'CHECK_STATUS' && event.ports?.[0]) {
+    event.ports[0].postMessage({ status: 'active', version: CACHE_NAME, timestamp: Date.now() });
   }
 });
