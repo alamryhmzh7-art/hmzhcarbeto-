@@ -50,17 +50,19 @@ const normalizeServerBaseUrl = (raw: string): string => {
   return cleaned;
 };
 
+const SHARED_PLATFORM_URL = 'https://ais-pre-u7un6hh2e475uaiehqhwxn-395727155540.europe-west2.run.app';
+
 export const getConfiguredApiBaseUrl = (): string => {
   try {
     const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
     const storedBase =
       typeof window !== 'undefined' ? window.localStorage?.getItem(API_BASE_STORAGE_KEY) : '';
     const candidate = normalizeServerBaseUrl(String(storedBase || envBase || ''));
-    if (candidate) return candidate;
+    if (candidate && !candidate.includes('ais-dev-')) return candidate;
 
-    return 'https://ais-dev-u7un6hh2e475uaiehqhwxn-395727155540.europe-west2.run.app';
+    return SHARED_PLATFORM_URL;
   } catch {
-    return 'https://ais-dev-u7un6hh2e475uaiehqhwxn-395727155540.europe-west2.run.app';
+    return SHARED_PLATFORM_URL;
   }
 };
 
@@ -1157,15 +1159,34 @@ export async function handleNativeApiRequest(
 
     if (shouldForwardToPlatformServer) {
       try {
+        const incomingHeaders: Record<string, string> = {};
+        if (init?.headers) {
+          if (init.headers instanceof Headers) {
+            init.headers.forEach((v, k) => {
+              incomingHeaders[k] = v;
+            });
+          } else if (Array.isArray(init.headers)) {
+            init.headers.forEach(([k, v]) => {
+              incomingHeaders[k] = v;
+            });
+          } else {
+            Object.assign(incomingHeaders, init.headers);
+          }
+        }
+        const mergedHeaders: Record<string, string> = {
+          ...incomingHeaders,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        };
+        const timeoutMs = pathname.startsWith('/api/gemini/') ? 18000 : 8000;
         const remotePromise = nativeHttp(`${remoteBase}${pathname}${urlObj.search}`, {
           method,
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
+          headers: mergedHeaders,
           data: method !== 'GET' && method !== 'HEAD' ? body : undefined,
         });
-        const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Remote timeout')), 2200));
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Remote timeout')), timeoutMs)
+        );
         const remoteResp: any = await Promise.race([remotePromise, timeoutPromise]);
         // Reject HTML redirects (e.g., 302 Google Cloud Auth HTML login pages) cleanly
         if (
