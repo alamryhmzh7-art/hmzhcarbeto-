@@ -800,7 +800,7 @@ export async function handleNativeApiRequest(
         const openMs = Number(c[0]) || Date.now();
         const dt = new Date(openMs);
         const timeStr =
-          interval === '1d'
+          interval === '1d' || interval === '3d' || interval === '1w' || interval === '1mo'
             ? dt.toLocaleDateString('en-US', { day: '2-digit', month: 'short' })
             : dt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
         return {

@@ -2744,6 +2744,9 @@ STRICT RULES:
     else if (interval === '1h') intervalMs = 60 * 60 * 1000;
     else if (interval === '2h') intervalMs = 2 * 60 * 60 * 1000;
     else if (interval === '4h') intervalMs = 4 * 60 * 60 * 1000;
+    else if (interval === '3d') intervalMs = 3 * 24 * 60 * 60 * 1000;
+    else if (interval === '1w') intervalMs = 7 * 24 * 60 * 60 * 1000;
+    else if (interval === '1M') intervalMs = 30 * 24 * 60 * 60 * 1000;
 
     let currPrice = basePrice * 0.95;
     for (let i = limit; i >= 0; i--) {
@@ -2946,8 +2949,12 @@ STRICT RULES:
       const rawClean = decodeURIComponent(symbol as string).toUpperCase().replace(/[-/]/g, '').trim();
       const cleanSymbol = market === 'futures' ? formatFuturesSymbol(rawClean) : rawClean;
       let binanceInterval = '1d';
-      const rawInt = (interval as string).toLowerCase();
-      if (rawInt === '1d') binanceInterval = '1d';
+      const rawIntStr = String(interval);
+      const rawInt = rawIntStr.toLowerCase();
+      if (rawIntStr === '1M') binanceInterval = '1M';
+      else if (rawInt === '1d') binanceInterval = '1d';
+      else if (rawInt === '3d') binanceInterval = '3d';
+      else if (rawInt === '1w') binanceInterval = '1w';
       else if (rawInt === '1m') binanceInterval = '1m';
       else if (rawInt === '5m') binanceInterval = '5m';
       else if (rawInt === '15m') binanceInterval = '15m';
@@ -3032,7 +3039,7 @@ STRICT RULES:
             const formatted = klines.map((candle: any) => {
               const openMs = Number(candle[0]) || Date.now();
               const openTime = new Date(openMs);
-              const timeStr = binanceInterval === '1d'
+              const timeStr = (binanceInterval === '1d' || binanceInterval === '3d' || binanceInterval === '1w' || binanceInterval === '1M')
                 ? openTime.toLocaleDateString('en-US', { day: '2-digit', month: 'short' })
                 : openTime.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
@@ -3424,7 +3431,7 @@ STRICT RULES:
         : '';
 
       const coinContextBlock = coinSnap
-        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price} (24h: ${coinSnap.change24h.toFixed(2)}%)\n- Rebound Answer: ${coinSnap.reboundVerdictEn} | Confirmation: ${coinSnap.confirmStatusEn}\n- Rebound Horizon: ${coinSnap.reboundHorizonLabelEn}\n- Quant Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100) | Direction: ${coinSnap.planDirection}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)} | Volume Ratio: ${coinSnap.volRatio.toFixed(2)}x\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Key Support: $${coinSnap.support} | Key Resistance: $${coinSnap.resistance} (${coinSnap.planAtrSource} ATR: ${coinSnap.planAtrPct}%)\n- Computed Entry Zone: $${coinSnap.planEntryMin} – $${coinSnap.planEntryMax}\n- Computed Targets: TP1 $${coinSnap.planTp1} (+${coinSnap.planTp1Pct}%) | TP2 $${coinSnap.planTp2} (+${coinSnap.planTp2Pct}%) | TP3 $${coinSnap.planTp3} (+${coinSnap.planTp3Pct}% est.)\n- Computed Stop Loss: $${coinSnap.planSl} (${coinSnap.planSlPct}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n`
+        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price} (24h: ${coinSnap.change24h.toFixed(2)}%)\n- User Selected Mode: ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n- Rebound Answer: ${coinSnap.reboundVerdictEn} | Confirmation: ${coinSnap.confirmStatusEn}\n- Higher-Timeframe Structure Horizon: ${coinSnap.reboundHorizonLabelEn} (explicitly clarify if this differs from the user's selected trading mode)\n- Quant Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100) | Direction: ${coinSnap.planDirection}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)} | Volume Ratio: ${coinSnap.volRatio.toFixed(2)}x\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Key Support: $${coinSnap.support} | Key Resistance: $${coinSnap.resistance} (${coinSnap.planAtrSource} ATR: ${coinSnap.planAtrPct}%)\n- Computed Entry Zone: $${coinSnap.planEntryMin} – $${coinSnap.planEntryMax}\n- Computed Targets: TP1 $${coinSnap.planTp1} (+${coinSnap.planTp1Pct}%) | TP2 $${coinSnap.planTp2} (+${coinSnap.planTp2Pct}%) | TP3 $${coinSnap.planTp3} (+${coinSnap.planTp3Pct}% est.)\n- Computed Stop Loss: $${coinSnap.planSl} (${coinSnap.planSlPct}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n`
         : targetSymbol
           ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked. If live telemetry is missing, clearly state data is unavailable/estimated instead of inventing numbers.\n`
           : '';

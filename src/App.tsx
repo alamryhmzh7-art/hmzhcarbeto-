@@ -3359,7 +3359,7 @@ export default function App() {
           const now = Date.now();
           const series = rawK
             .map((k: any, i: number) => ({
-              timestamp: Number(k?.time ?? k?.[0]) || (now - (rawK.length - i) * stepMs),
+              timestamp: Number(k?.timestamp ?? k?.[0]) || (now - (rawK.length - i) * stepMs),
               price: parseFloat(k?.close ?? k?.[4] ?? 0),
             }))
             .filter((pt) => Number.isFinite(pt.price) && pt.price > 0);

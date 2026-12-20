@@ -25,7 +25,7 @@ import {
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot } from "../types";
-import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
+import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 import TradingHorizonControl from "./TradingHorizonControl";
@@ -536,6 +536,7 @@ export default function FuturesTrading({
     const saved = localStorage.getItem("almoharif_futures_manual_side");
     return saved ? JSON.parse(saved) : "LONG";
   });
+  const [quickSmartSide, setQuickSmartSide] = useState<"LONG" | "SHORT" | null>(null);
   const [marginType, setMarginType] = useState<"ISOLATED" | "CROSS">(() => {
     const saved = localStorage.getItem("almoharif_futures_manual_margin");
     return saved ? JSON.parse(saved) : "ISOLATED";
@@ -1380,6 +1381,276 @@ export default function FuturesTrading({
     }
   };
 
+
+  // One-Click Smart Auto Trade: User picks a coin and taps Buy (LONG) or Sell (SHORT);
+  // Bot automatically computes safe leverage, wallet slice, SL, TP1/TP2/TP3, trailing stop & manages it continuously.
+  const handleOneClickSmartTrade = async (direction: "LONG" | "SHORT") => {
+    if (quickSmartSide) return;
+    const priceToUse = activePair?.currentPrice && activePair.currentPrice > 0 ? activePair.currentPrice : currentSpotPrice;
+    if (!priceToUse || priceToUse <= 0) {
+      onTriggerToast?.({
+        id: `qs-noprice-${Date.now()}`,
+        symbol: activePair.symbol,
+        timestamp: Date.now(),
+        isError: true,
+        aiExplanationAr: `⚠️ تعذر قراءة السعر الحي لزوج ${activePair.symbol} الآن. يرجى المحاولة بعد ثوانٍ.`,
+        aiExplanationEn: `⚠️ Live price for ${activePair.symbol} is temporarily unavailable. Please retry in a moment.`,
+      });
+      return;
+    }
+
+    const normSym = activePair.symbol.toUpperCase().replace("/", "");
+    const existingSameSide = positions.find(
+      (p) => p.symbol.toUpperCase().replace("/", "") === normSym && p.side === direction
+    );
+    if (existingSameSide) {
+      onTriggerToast?.({
+        id: `qs-dup-${Date.now()}`,
+        symbol: activePair.symbol,
+        timestamp: Date.now(),
+        isVolatilityWarning: true,
+        aiExplanationAr: `⚠️ لديك بالفعل مركز ${direction === "LONG" ? "شراء (LONG)" : "بيع (SHORT)"} مفتوح على ${activePair.symbol} ويديره البوت تلقائياً الآن.`,
+        aiExplanationEn: `⚠️ You already have an active ${direction} position on ${activePair.symbol} being managed automatically.`,
+      });
+      return;
+    }
+
+    setQuickSmartSide(direction);
+    setPositionSide(direction);
+    try {
+      const hProfile = activeHorizonProfile;
+      const hRisk = hProfile.risk;
+      const lev = Math.max(1, Math.min(125, Math.round(leverage || hRisk.recommendedLeverage)));
+
+      // Gather real bars for ATR/SR-based SL & TP1/TP2/TP3
+      let bars = (priceHistory15m[activePair.symbol] || []).map((pt) => ({ price: pt.price }));
+      if (bars.length < 10) {
+        try {
+          const kr = await fetch(
+            `/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=${hProfile.timeframes.primary}&limit=40&market=futures`
+          );
+          if (kr.ok) {
+            const rawK = await kr.json();
+            if (Array.isArray(rawK) && rawK.length >= 5) {
+              bars = rawK
+                .map((k: any) => ({
+                  open: parseFloat(k?.open ?? k?.[1] ?? 0) || undefined,
+                  high: parseFloat(k?.high ?? k?.[2] ?? 0) || undefined,
+                  low: parseFloat(k?.low ?? k?.[3] ?? 0) || undefined,
+                  price: parseFloat(k?.close ?? k?.[4] ?? 0),
+                }))
+                .filter((b: any) => b.price > 0);
+            }
+          }
+        } catch {
+          // safe fallback to horizon ATR range inside computeHorizonTradePlan
+        }
+      }
+
+      const plan = computeHorizonTradePlan({
+        horizon: hProfile.id,
+        direction,
+        currentPrice: priceToUse,
+        bars,
+        leverage: lev,
+        overrides: activeHorizonOverrides,
+        confirmationStatus: "CONFIRMED",
+      });
+
+      const isLiveMode = Boolean(isLiveTrading && apiConnection?.isConnected && apiConnection?.apiKey && apiConnection?.apiSecret);
+      const totalFuturesBalance = isLiveMode
+        ? Math.max(liveWalletBalance || 0, liveBalance || 0, portfolio.futuresUsdt || 0)
+        : Math.max(portfolio.futuresUsdt || 0, 0);
+      const availableBal = isLiveMode
+        ? Math.max(liveBalance || 0, 0)
+        : Math.max(portfolio.futuresUsdt || 0, 0);
+      const availableWithPending = Math.max(0, availableBal - pendingMarginRef.current);
+
+      if (totalFuturesBalance <= 0 || availableWithPending <= 0) {
+        onTriggerToast?.({
+          id: `qs-bal-${Date.now()}`,
+          symbol: activePair.symbol,
+          timestamp: Date.now(),
+          isError: true,
+          aiExplanationAr: `⚠️ رصيد العقود الآجلة المتاح غير كافٍ لتنفيذ الصفقة التلقائية على ${activePair.symbol}. يرجى التأكد من توفر رصيد USDT في محفظة العقود الآجلة.`,
+          aiExplanationEn: `⚠️ Insufficient available Futures USDT balance to execute the auto trade on ${activePair.symbol}.`,
+        });
+        return;
+      }
+
+      // Same safe wallet slice logic as Algo Bot (1/3 wallet, scaling cleanly for small accounts)
+      const sliceFraction = hRisk.capitalSliceFraction || 1 / 3;
+      let margin = Math.min(totalFuturesBalance * sliceFraction * 0.985, availableWithPending * 0.985);
+      if (isLiveMode && margin * lev < 5.25) {
+        const halfMargin = (totalFuturesBalance / 2) * 0.96;
+        const singleMargin = availableWithPending * 0.94;
+        if (halfMargin * lev >= 5.25 && availableWithPending >= halfMargin && positions.length < 2) {
+          margin = Math.min(halfMargin, availableWithPending * 0.96);
+        } else if (singleMargin * lev >= 5.25 && positions.length === 0) {
+          margin = singleMargin;
+        }
+      }
+
+      if (margin <= 0 || (isLiveMode && margin * lev < 5.1)) {
+        onTriggerToast?.({
+          id: `qs-min-${Date.now()}`,
+          symbol: activePair.symbol,
+          timestamp: Date.now(),
+          isError: true,
+          aiExplanationAr: `⚠️ حجم الصفقة ($${(margin * lev).toFixed(2)}) أقل من الحد الأدنى لمنصة بينانس ($5.10) برافعة ${lev}x. زِد الرصيد أو ارفع الرافعة ضمن إعدادات المدى.`,
+          aiExplanationEn: `⚠️ Notional size ($${(margin * lev).toFixed(2)}) is below Binance $5.10 minimum at ${lev}x leverage.`,
+        });
+        return;
+      }
+
+      let qty = formatFuturesQuantity((margin * lev) / priceToUse, activePair.symbol, priceToUse);
+      if (isLiveMode && qty * priceToUse < 5.5) {
+        qty = formatFuturesQuantity(5.5 / priceToUse, activePair.symbol, priceToUse);
+      }
+      if (!Number.isFinite(qty) || qty <= 0) {
+        onTriggerToast?.({
+          id: `qs-qty-${Date.now()}`,
+          symbol: activePair.symbol,
+          timestamp: Date.now(),
+          isError: true,
+          aiExplanationAr: `⚠️ تعذر احتساب كمية صالحة لزوج ${activePair.symbol}.`,
+          aiExplanationEn: `⚠️ Could not calculate a valid order quantity for ${activePair.symbol}.`,
+        });
+        return;
+      }
+
+      const finalMargin = parseFloat(((qty * priceToUse) / lev).toFixed(2));
+      const lockKey = `${activePair.symbol}-${direction}`;
+      if (executionLockRef.current[lockKey]) return;
+      executionLockRef.current[lockKey] = true;
+      pendingMarginRef.current += finalMargin;
+
+      const releaseLock = () => {
+        executionLockRef.current[lockKey] = false;
+        pendingMarginRef.current = Math.max(0, pendingMarginRef.current - finalMargin);
+      };
+
+      const sideAr = direction === "LONG" ? "شراء (LONG 📈)" : "بيع (SHORT 📉)";
+      const sideEn = direction === "LONG" ? "BUY (LONG 📈)" : "SELL (SHORT 📉)";
+      const targetsAr = `TP1: $${plan.targets[0].price} (+${plan.targets[0].pct}%) | TP2: $${plan.targets[1].price} (+${plan.targets[1].pct}%) | TP3: $${plan.targets[2].price} (+${plan.targets[2].pct}%)`;
+      const targetsEn = `TP1: $${plan.targets[0].price} (+${plan.targets[0].pct}%) | TP2: $${plan.targets[1].price} (+${plan.targets[1].pct}%) | TP3: $${plan.targets[2].price} (+${plan.targets[2].pct}%)`;
+
+      if (isLiveMode) {
+        try {
+          const response = await fetch("/api/gateway/futures/execute", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              apiKey: apiConnection.apiKey,
+              apiSecret: apiConnection.apiSecret,
+              useTestnet: apiConnection.useTestnet === true,
+              exchange: apiConnection.exchange,
+              symbol: normSym,
+              side: direction === "LONG" ? "BUY" : "SELL",
+              type: "MARKET",
+              amount: qty,
+              leverage: lev,
+              marginType: "ISOLATED",
+              positionSide: direction,
+              source: "ALGO_BOT",
+              stopLoss: plan.stopLoss.price,
+              autoStopLoss: true,
+            }),
+          });
+          const resData = await response.json().catch(() => ({}));
+          if (!response.ok || !resData?.success) {
+            onTriggerToast?.({
+              id: `qs-err-${Date.now()}`,
+              symbol: activePair.symbol,
+              timestamp: Date.now(),
+              isError: true,
+              aiExplanationAr: `❌ فشل تنفيذ أمر ${sideAr} على ${activePair.symbol}: ${resData?.error || "تحقق من الرصيد وصلاحيات API"}.`,
+              aiExplanationEn: `❌ Failed to execute ${sideEn} on ${activePair.symbol}: ${resData?.error || "Check balance & API permissions"}.`,
+            });
+            return;
+          }
+
+          lastTradeOpenTimeRef.current = Date.now();
+          setAlgoTradedSymbols((prev) => (prev.includes(activePair.symbol.toUpperCase()) ? prev : [...prev, activePair.symbol.toUpperCase()]));
+          setTimeout(() => fetchRealFuturesData(true), 1200);
+
+          onTriggerToast?.({
+            id: `qs-live-${Date.now()}`,
+            botId: "sweep-scanner-bot",
+            symbol: activePair.symbol,
+            timestamp: Date.now(),
+            isMilestone: true,
+            horizon: hProfile.id,
+            horizonLabelAr: hProfile.shortLabelAr,
+            horizonLabelEn: hProfile.labelEn,
+            timeframe: hProfile.timeframes.primary,
+            aiExplanationAr: `⚡ [تنفيذ ذكي تلقائي — حقيقي] تم فتح ${sideAr} على ${activePair.symbol} وسيديرها البوت تلقائياً بالكامل!\n• الرافعة: ${lev}x | الهامش: $${finalMargin} USDT | الكمية: ${qty}\n• وقف الخسارة (SL): $${plan.stopLoss.price} (${plan.stopLoss.pct}%)\n• الأهداف المتدرجة: ${targetsAr}\n• الحماية: نقل الوقف لنقطة دخول رابحة عند +${hRisk.breakevenTriggerRoe}% ROE + تتبع ذكي عند +${hRisk.trailingTriggerRoe}% ROE`,
+            aiExplanationEn: `⚡ [One-Click Smart Auto — LIVE] Opened ${sideEn} on ${activePair.symbol} under full bot management!\n• Leverage: ${lev}x | Margin: $${finalMargin} USDT | Qty: ${qty}\n• SL: $${plan.stopLoss.price} (${plan.stopLoss.pct}%)\n• Targets: ${targetsEn}\n• Shield: Breakeven at +${hRisk.breakevenTriggerRoe}% ROE + Trailing at +${hRisk.trailingTriggerRoe}% ROE`,
+          });
+        } finally {
+          setTimeout(releaseLock, 1200);
+        }
+        return;
+      }
+
+      // Paper / Simulation mode with full automatic bot management fields
+      try {
+        if (onUpdatePortfolio) onUpdatePortfolio(-finalMargin, 0);
+        const activationMovePct = Math.max(0.4, hRisk.trailingTriggerRoe / lev);
+        const trailingCallbackPct = Math.max(0.25, hRisk.trailingCallbackRoe / lev);
+        const activationPrice =
+          direction === "LONG"
+            ? priceToUse * (1 + activationMovePct / 100)
+            : priceToUse * (1 - activationMovePct / 100);
+        const liqPrice = calcLiquidationPrice(direction, priceToUse, lev);
+
+        const newPosition: FuturesPosition = {
+          id: `pos-auto-${Date.now()}`,
+          symbol: activePair.symbol,
+          side: direction,
+          leverage: lev,
+          marginType: "ISOLATED",
+          entryPrice: parseFloat(priceToUse.toFixed(priceToUse < 1 ? 4 : 2)),
+          currentPrice: priceToUse,
+          amount: parseFloat(qty.toFixed(4)),
+          margin: finalMargin,
+          liquidationPrice: parseFloat(liqPrice.toFixed(4)),
+          unrealizedPnl: 0,
+          unrealizedPnlPercent: 0,
+          stopLoss: plan.stopLoss.price,
+          takeProfit: plan.targets[1].price,
+          trailingStopEnabled: true,
+          isSmartTrailing: true,
+          activationPrice: parseFloat(activationPrice.toFixed(priceToUse < 1 ? 4 : 2)),
+          trailingStopOffset: parseFloat(trailingCallbackPct.toFixed(2)),
+          peakPrice: parseFloat(priceToUse.toFixed(priceToUse < 1 ? 4 : 2)),
+          timestamp: Date.now(),
+        };
+
+        setPositions((prev) => [newPosition, ...prev]);
+        setAlgoTradedSymbols((prev) => (prev.includes(activePair.symbol.toUpperCase()) ? prev : [...prev, activePair.symbol.toUpperCase()]));
+        lastTradeOpenTimeRef.current = Date.now();
+
+        onTriggerToast?.({
+          id: `qs-sim-${Date.now()}`,
+          botId: "sweep-scanner-bot",
+          symbol: activePair.symbol,
+          timestamp: Date.now(),
+          isMilestone: true,
+          horizon: hProfile.id,
+          horizonLabelAr: hProfile.shortLabelAr,
+          horizonLabelEn: hProfile.labelEn,
+          timeframe: hProfile.timeframes.primary,
+          aiExplanationAr: `⚡ [تنفيذ ذكي تلقائي — تجريبي] تم فتح ${sideAr} على ${activePair.symbol} وتفعيله تحت إدارة البوت الكاملة!\n• الرافعة: ${lev}x | الهامش: $${finalMargin} USDT | الكمية: ${qty}\n• وقف الخسارة (SL): $${plan.stopLoss.price} (${plan.stopLoss.pct}%)\n• الأهداف المتدرجة: ${targetsAr}\n• الحماية: تتبع ذكي تلقائي مفعل`,
+          aiExplanationEn: `⚡ [One-Click Smart Auto — Paper] Opened ${sideEn} on ${activePair.symbol} under full bot management!\n• Leverage: ${lev}x | Margin: $${finalMargin} USDT | Qty: ${qty}\n• SL: $${plan.stopLoss.price} (${plan.stopLoss.pct}%)\n• Targets: ${targetsEn}\n• Shield: Auto smart trailing active`,
+        });
+      } finally {
+        setTimeout(releaseLock, 800);
+      }
+    } finally {
+      setQuickSmartSide(null);
+    }
+  };
 
   // Close all positions
   const handleMarketCloseAll = async () => {
@@ -2623,6 +2894,136 @@ The bot is active and scanning markets every 2.5s for instant reaction.
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left Control Column (8 cols in broad layout) */}
         <div className="xl:col-span-8 space-y-6">
+          {/* One-Click Smart Auto-Execution Panel: Pick any coin, tap Buy/Sell, bot handles everything automatically */}
+          <div
+            id="futures-oneclick-smart-bar"
+            className="bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950/40 border border-indigo-500/35 rounded-xl p-4 shadow-lg space-y-3"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-xs font-black text-white flex items-center gap-1.5">
+                    <Zap className="w-4 h-4 text-amber-400" />
+                    {lang === "ar"
+                      ? `تنفيذ ذكي تلقائي لـ ${activePair.symbol}`
+                      : `One-Click Smart Auto for ${activePair.symbol}`}
+                  </span>
+                  {(() => {
+                    const hs = getHorizonBadgeClasses(activeHorizon);
+                    return (
+                      <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md border ${hs.badgeClass}`}>
+                        {lang === "ar" ? activeHorizonProfile.shortLabelAr : activeHorizonProfile.labelEn}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <p className="text-[11px] text-slate-400 leading-snug">
+                  {lang === "ar"
+                    ? "اضغط شراء أو بيع فقط — وسيحسب البوت الرافعة والهامش الآمن ووقف الخسارة والأهداف المتدرجة والتتبع الذكي ويدير الصفقة تلقائياً."
+                    : "Just tap Buy or Sell — the bot automatically sets safe leverage, margin slice, SL, stepped TPs, and trailing protection."}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-[10px] font-mono text-slate-300 bg-slate-950/80 border border-slate-800 rounded-lg px-2.5 py-1.5 shrink-0">
+                <span>
+                  <span className="text-slate-500">{lang === "ar" ? "الرافعة: " : "Lev: "}</span>
+                  <strong className="text-amber-400">{Math.max(1, Math.min(125, Math.round(leverage || 10)))}x</strong>
+                </span>
+                <span className="text-slate-700">|</span>
+                <span>
+                  <span className="text-slate-500">SL: </span>
+                  <strong className="text-rose-400">-{activeHorizonProfile.risk.stopLossRoe}%</strong>
+                </span>
+                <span className="text-slate-700">|</span>
+                <span>
+                  <span className="text-slate-500">TP: </span>
+                  <strong className="text-emerald-400">+{activeHorizonProfile.risk.tp1Roe}/{activeHorizonProfile.risk.tp2Roe}/{activeHorizonProfile.risk.tp3Roe}%</strong>
+                </span>
+              </div>
+            </div>
+
+            {/* Direct User Leverage Control for One-Click Smart Auto Trade */}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800/80 rounded-lg px-3 py-2">
+              <span className="text-[11px] font-bold text-slate-300 shrink-0">
+                {lang === "ar" ? "اختر الرافعة المالية بنفسك:" : "Set Your Leverage:"}
+              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {[3, 5, 10, 15, 20, 25, 50].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setLeverage(preset)}
+                    className={`px-2 py-1 rounded-md text-[10px] font-mono font-black border transition cursor-pointer ${
+                      Math.round(leverage) === preset
+                        ? "bg-amber-500 text-slate-950 border-amber-400 shadow-sm"
+                        : "bg-slate-900 text-slate-300 border-slate-700 hover:border-amber-500/50 hover:text-amber-300"
+                    }`}
+                  >
+                    {preset}x
+                  </button>
+                ))}
+                <div className="flex items-center bg-slate-900 border border-slate-700 rounded-md px-1.5 py-0.5 focus-within:border-amber-400">
+                  <input
+                    type="number"
+                    min={1}
+                    max={125}
+                    value={leverage}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      if (!Number.isNaN(val)) {
+                        setLeverage(Math.max(1, Math.min(125, val)));
+                      }
+                    }}
+                    className="w-11 bg-transparent text-amber-400 font-mono font-black text-xs text-center outline-none"
+                    aria-label={lang === "ar" ? "الرافعة المالية" : "Leverage"}
+                  />
+                  <span className="text-[10px] font-mono font-bold text-slate-400">x</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                disabled={quickSmartSide !== null}
+                onClick={() => handleOneClickSmartTrade("LONG")}
+                className="w-full py-3 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-60 text-slate-950 font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/40 transition cursor-pointer"
+              >
+                {quickSmartSide === "LONG" ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <TrendingUp className="w-4 h-4" />
+                )}
+                <span>
+                  {quickSmartSide === "LONG"
+                    ? (lang === "ar" ? "جاري الفتح وإدارة الصفقة..." : "Opening & activating bot...")
+                    : (lang === "ar"
+                        ? `شراء تلقائي ${activePair.symbol} (LONG)`
+                        : `Auto Buy ${activePair.symbol} (LONG)`)}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={quickSmartSide !== null}
+                onClick={() => handleOneClickSmartTrade("SHORT")}
+                className="w-full py-3 px-4 rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-60 text-slate-950 font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-rose-950/40 transition cursor-pointer"
+              >
+                {quickSmartSide === "SHORT" ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <TrendingDown className="w-4 h-4" />
+                )}
+                <span>
+                  {quickSmartSide === "SHORT"
+                    ? (lang === "ar" ? "جاري الفتح وإدارة الصفقة..." : "Opening & activating bot...")
+                    : (lang === "ar"
+                        ? `بيع تلقائي ${activePair.symbol} (SHORT)`
+                        : `Auto Sell ${activePair.symbol} (SHORT)`)}
+                </span>
+              </button>
+            </div>
+          </div>
+
           {futuresTab === "MANUAL" && (
             <div
               id="futures-trading-panel"

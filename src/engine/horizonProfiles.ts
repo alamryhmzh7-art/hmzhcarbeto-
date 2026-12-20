@@ -397,7 +397,7 @@ export function resolveEffectiveHorizonProfile(
   const tp1Roe = clamp(custom.tp1Roe, base.risk.tp1Roe, 4, 200);
   const tp2Roe = Math.max(tp1Roe + 2, clamp(custom.tp2Roe, base.risk.tp2Roe, 6, 350));
   const tp3Roe = Math.max(tp2Roe + 2, clamp(custom.tp3Roe, base.risk.tp3Roe, 10, 600));
-  const leverage = Math.round(clamp(custom.leverage, base.risk.recommendedLeverage, 1, base.risk.maxLeverageCap));
+  const leverage = Math.round(clamp(custom.leverage, base.risk.recommendedLeverage, 1, 125));
   const breakevenTriggerRoe = clamp(custom.breakevenTriggerRoe, base.risk.breakevenTriggerRoe, 3, 120);
   const breakevenLockRoe = clamp(custom.breakevenLockRoe, base.risk.breakevenLockRoe, 1, breakevenTriggerRoe - 1);
   const trailingTriggerRoe = clamp(custom.trailingTriggerRoe, base.risk.trailingTriggerRoe, 5, 180);
@@ -519,7 +519,7 @@ export function computeHorizonTradePlan(params: {
 }): HorizonTradePlan {
   const profile = resolveEffectiveHorizonProfile(params.horizon, params.overrides);
   const { direction, currentPrice } = params;
-  const effLev = Math.max(1, Math.min(profile.risk.maxLeverageCap, Math.round(params.leverage || profile.risk.recommendedLeverage)));
+  const effLev = Math.max(1, Math.min(125, Math.round(params.leverage || profile.risk.recommendedLeverage)));
 
   const atrCalc = params.bars && params.bars.length >= 8 ? calculateAtrFromBars(params.bars, 14) : null;
   let atrPct: number;
