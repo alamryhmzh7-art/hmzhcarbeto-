@@ -25,9 +25,10 @@ import {
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot } from "../types";
-import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard } from "../engine";
+import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
+import TradingHorizonControl from "./TradingHorizonControl";
 
 interface FuturesTradingProps {
   lang: "ar" | "en";
@@ -53,6 +54,10 @@ interface FuturesTradingProps {
   onResumeAllBots?: () => void;
   onUpdateBotConfig?: (id: string, updatedConfig: any) => void;
   onSelectPair?: (symbol: string, currentPrice?: number) => void;
+  tradingHorizon?: TradingHorizon;
+  onChangeTradingHorizon?: (next: TradingHorizon) => void;
+  horizonOverrides?: HorizonOverridesMap;
+  onChangeHorizonOverrides?: (next: HorizonOverridesMap) => void;
 }
 
 
@@ -78,7 +83,37 @@ export default function FuturesTrading({
   onResumeAllBots,
   onUpdateBotConfig,
   onSelectPair,
+  tradingHorizon: propTradingHorizon,
+  onChangeTradingHorizon,
+  horizonOverrides: propHorizonOverrides,
+  onChangeHorizonOverrides,
 }: FuturesTradingProps) {
+  const [localHorizon, setLocalHorizon] = useState<TradingHorizon>(() => loadStoredTradingHorizon());
+  const [localHorizonOverrides, setLocalHorizonOverrides] = useState<HorizonOverridesMap>(() => loadStoredHorizonOverrides());
+  const activeHorizon = propTradingHorizon ?? localHorizon;
+  const activeHorizonOverrides = propHorizonOverrides ?? localHorizonOverrides;
+  const activeHorizonProfile = resolveEffectiveHorizonProfile(activeHorizon, activeHorizonOverrides);
+
+  const handleSetTradingHorizon = (next: TradingHorizon) => {
+    if (onChangeTradingHorizon) onChangeTradingHorizon(next);
+    else {
+      setLocalHorizon(next);
+      saveStoredTradingHorizon(next);
+    }
+    const nextProf = resolveEffectiveHorizonProfile(next, activeHorizonOverrides);
+    setAlgoLeverage(nextProf.risk.recommendedLeverage);
+    setAlgoTakeProfit(nextProf.risk.tp2Roe);
+    setAlgoStopLoss(-nextProf.risk.stopLossRoe);
+    setAlgoMaxConcurrentTrades(nextProf.risk.maxConcurrentTrades);
+  };
+
+  const handleSetHorizonOverrides = (next: HorizonOverridesMap) => {
+    if (onChangeHorizonOverrides) onChangeHorizonOverrides(next);
+    else {
+      setLocalHorizonOverrides(next);
+      saveStoredHorizonOverrides(next);
+    }
+  };
   // Global View Mode
   const [futuresTab, setFuturesTab] = useState<"MANUAL" | "ALGO" | "BOTS">(() => {
     const saved = localStorage.getItem("almoharif_futures_tab");
@@ -1518,6 +1553,8 @@ export default function FuturesTrading({
             activeSymbol: activePair.symbol,
             symbols: allPairs.map((p) => p.symbol),
             managedSymbols: algoTradedSymbols,
+            tradingHorizon: activeHorizon,
+            horizonOverrides: activeHorizonOverrides,
           }),
         });
         if (res.ok) {
@@ -1549,6 +1586,8 @@ export default function FuturesTrading({
     algoAutoSearchPair,
     algoMaxConcurrentTrades,
     activePair.symbol,
+    activeHorizon,
+    activeHorizonOverrides,
   ]);
 
   // Poll 24/7 Server Autopilot events and sync managed symbols
@@ -1639,24 +1678,26 @@ export default function FuturesTrading({
               if (!isTradedByBot) continue; // Skip manual live positions!
 
               const ageMin = (Date.now() - (pos.timestamp || Date.now())) / 60000;
-              const baseSL = algoExecutionMode === "SMART_AUTO" ? -14.0 : -Math.min(18, Math.abs(algoStopLoss || 12.0));
-              const targetTP = algoExecutionMode === "SMART_AUTO" ? 28.0 : Math.abs(algoTakeProfit || 26.0);
+              const hRisk = activeHorizonProfile.risk;
+              const baseSL = algoExecutionMode === "SMART_AUTO" ? -hRisk.stopLossRoe : -Math.min(45, Math.abs(algoStopLoss || hRisk.stopLossRoe));
+              const targetTP = algoExecutionMode === "SMART_AUTO" ? hRisk.tp3Roe : Math.abs(algoTakeProfit || hRisk.tp2Roe);
+              const tp1Trigger = algoExecutionMode === "SMART_AUTO" ? hRisk.tp1Roe : targetTP * 0.5;
 
               const uPnl = pos.unrealizedPnlPercent || 0;
               const peakPnl = pos.maxPnlPercent !== undefined ? pos.maxPnlPercent : uPnl;
 
               const hasDonePartialTp = pos.partialTpExecuted === true;
-              const isPartialTpTriggered = !hasDonePartialTp && uPnl >= targetTP * 0.50;
+              const isPartialTpTriggered = !hasDonePartialTp && uPnl >= tp1Trigger;
 
               const isProfit = uPnl >= targetTP;
               const isLoss = uPnl <= baseSL;
 
-              const isBreakevenExit = peakPnl >= 8.0 && uPnl <= 1.5;
-              const isTrailingStopTriggered = peakPnl >= 12.0 && uPnl <= peakPnl - 4.5;
+              const isBreakevenExit = peakPnl >= hRisk.breakevenTriggerRoe && uPnl <= hRisk.breakevenLockRoe;
+              const isTrailingStopTriggered = peakPnl >= hRisk.trailingTriggerRoe && uPnl <= peakPnl - hRisk.trailingCallbackRoe;
 
-              const isLossGraceOver = ageMin >= 3.5;
-              const isProfitGraceOver = ageMin >= 1.5;
-              const isCatastrophicLoss = uPnl <= -18.0;
+              const isLossGraceOver = ageMin >= hRisk.lossGraceMinutes;
+              const isProfitGraceOver = ageMin >= hRisk.profitGraceMinutes;
+              const isCatastrophicLoss = uPnl <= -hRisk.catastrophicSlRoe;
 
               let exitReason = "";
               let shouldExit = false;
@@ -1823,12 +1864,14 @@ export default function FuturesTrading({
                 rsi: pairObj.rsi,
                 sentimentScore: pairObj.sentimentScore,
                 btcTrend,
+                horizon: activeHorizon,
               };
               const derived = deriveMarketMetrics(preInputs);
               const fullInputs: EngineInputs = {
                 ...preInputs,
                 rsi: derived.rsi,
                 whaleActivity: derived.whaleActivity,
+                horizon: activeHorizon,
               };
               const dec = evaluateTradeDecision(fullInputs);
               const srOk = dec.action === 'HOLD' ? true : evaluateSupportResistanceGuard(fullInputs, dec.action).passed;
@@ -3167,6 +3210,34 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                   </div>
                 </div>
               </div>
+
+              {/* Dedicated Smart Trading Horizon Selector & ATR Plan Panel */}
+              <TradingHorizonControl
+                lang={lang}
+                horizon={activeHorizon}
+                onChangeHorizon={handleSetTradingHorizon}
+                overrides={activeHorizonOverrides}
+                onChangeOverrides={handleSetHorizonOverrides}
+                activePair={activePair}
+                variant="full"
+                direction={algoSide === "SHORT" ? "SHORT" : "LONG"}
+                onApplyPlanToTrade={(plan) => {
+                  setAlgoLeverage(plan.leverage);
+                  setAlgoTakeProfit(plan.tp2Roe);
+                  setAlgoStopLoss(-plan.slRoe);
+                  setAlgoMaxConcurrentTrades(plan.maxConcurrentTrades);
+                  if (plan.tp2Price > 0) setTakeProfit(String(plan.tp2Price));
+                  if (plan.slPrice > 0) setStopLoss(String(plan.slPrice));
+                  onTriggerToast?.({
+                    id: `horizon-applied-${Date.now()}`,
+                    symbol: activePair.symbol,
+                    timestamp: Date.now(),
+                    isMilestone: true,
+                    aiExplanationAr: `🎯 تم تطبيق استراتيجية (${activeHorizonProfile.labelAr}): رافعة ${plan.leverage}x | TP1 +${plan.tp1Roe}% | TP2 +${plan.tp2Roe}% | TP3 +${plan.tp3Roe}% | SL -${plan.slRoe}%`,
+                    aiExplanationEn: `🎯 Applied (${activeHorizonProfile.labelEn}) strategy: ${plan.leverage}x | TP1 +${plan.tp1Roe}% | TP2 +${plan.tp2Roe}% | TP3 +${plan.tp3Roe}% | SL -${plan.slRoe}%`,
+                  });
+                }}
+              />
 
               {/* SMART AUTO vs MANUAL CONFIG selector */}
               <div className="bg-slate-950 p-4 rounded-xl border border-slate-850 space-y-3">

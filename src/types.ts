@@ -186,6 +186,10 @@ export interface ToastNotification {
   volatilityPriceEnd?: number;
   aiExplanationAr?: string;
   aiExplanationEn?: string;
+  horizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+  horizonLabelAr?: string;
+  horizonLabelEn?: string;
+  timeframe?: string;
 }
 
 export interface SentimentData {

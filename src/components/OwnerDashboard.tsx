@@ -1229,7 +1229,7 @@ export default function OwnerDashboard({
                       onChange={(e) => setEditTimeframe(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-2 font-mono text-slate-100 focus:outline-none focus:border-indigo-500"
                     >
-                      {["1m", "5m", "15m", "30m", "1h", "2h", "4h"].map((tf) => (
+                      {["1m", "5m", "15m", "30m", "1h", "2h", "4h", "1d", "1w"].map((tf) => (
                         <option key={tf} value={tf}>
                           {tf}
                         </option>

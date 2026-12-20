@@ -13,7 +13,7 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import dns from 'dns';
 import https from 'https';
-import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar } from './src/engine/index.ts';
+import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap } from './src/engine/index.ts';
 import { resolveCoinIntentFromPrompt } from './src/utils/coinResolver.ts';
 
 // Fix for Node.js 18+ undici fetch IPv6 timeouts
@@ -393,6 +393,8 @@ async function startServer() {
     activeSymbol: string;
     symbols: string[];
     managedSymbols: string[];
+    tradingHorizon?: TradingHorizon;
+    horizonOverrides?: HorizonOverridesMap;
     updatedAt: number;
   }
 
@@ -1898,26 +1900,28 @@ STRICT RULES:
         // default one-way
       }
 
-      // 2. Manage exits for bot-managed positions
+      // 2. Manage exits for bot-managed positions (driven by active Trading Horizon profile)
+      const hProfile = resolveEffectiveHorizonProfile(sess.tradingHorizon || 'SHORT_TERM', sess.horizonOverrides);
+      const hRisk = hProfile.risk;
       const managedNorm = new Set((sess.managedSymbols || []).map((s) => formatFuturesSymbol(s)));
       for (const pos of activePositions) {
         if (!managedNorm.has(pos.rawSymbol)) continue;
 
         const ageMin = (Date.now() - pos.timestamp) / 60000;
-        const targetTP = sess.algoExecutionMode === 'SMART_AUTO' ? 26.0 : Math.abs(sess.takeProfit || 26.0);
-        const targetSL = sess.algoExecutionMode === 'SMART_AUTO' ? -12.0 : -Math.min(15, Math.abs(sess.stopLoss || 10.0));
+        const targetTP = sess.algoExecutionMode === 'SMART_AUTO' ? hRisk.tp3Roe : Math.abs(sess.takeProfit || hRisk.tp2Roe);
+        const targetSL = sess.algoExecutionMode === 'SMART_AUTO' ? -hRisk.stopLossRoe : -Math.min(45, Math.abs(sess.stopLoss || hRisk.stopLossRoe));
         const isProfit = pos.unrealizedPnlPercent >= targetTP;
         const isLoss = pos.unrealizedPnlPercent <= targetSL;
 
-        // Fee-Safe Breakeven Shield: once ROE hits +10%, lock genuine profit after taker fees (+3.5% ROE)
-        const isBreakevenExit = pos.maxPnlPercent >= 10.0 && pos.unrealizedPnlPercent <= 3.5;
+        // Horizon-specific Fee-Safe Breakeven Shield
+        const isBreakevenExit = pos.maxPnlPercent >= hRisk.breakevenTriggerRoe && pos.unrealizedPnlPercent <= hRisk.breakevenLockRoe;
 
-        // Balanced Trailing Profit: activate at +15% ROE and trail by 5% ROE (locks >= +10% ROE)
-        const isTrailingTriggered = pos.maxPnlPercent >= 15.0 && pos.unrealizedPnlPercent <= pos.maxPnlPercent - 5.0;
+        // Horizon-specific Trailing Profit Stop
+        const isTrailingTriggered = pos.maxPnlPercent >= hRisk.trailingTriggerRoe && pos.unrealizedPnlPercent <= pos.maxPnlPercent - hRisk.trailingCallbackRoe;
 
-        const isLossGraceOver = ageMin >= 2.0; // 2m grace lets normal entry wick noise settle
-        const isProfitGraceOver = ageMin >= 1.0;
-        const isCatastrophic = pos.unrealizedPnlPercent <= -16;
+        const isLossGraceOver = ageMin >= hRisk.lossGraceMinutes;
+        const isProfitGraceOver = ageMin >= hRisk.profitGraceMinutes;
+        const isCatastrophic = pos.unrealizedPnlPercent <= -hRisk.catastrophicSlRoe;
         const shouldExit =
           (isLoss && (isLossGraceOver || isCatastrophic)) ||
           (isProfit && isProfitGraceOver) ||
@@ -2005,10 +2009,11 @@ STRICT RULES:
         }
       }
 
-      // 3. Enforce strict limits before considering a new entry
-      const maxConcurrent = Math.min(3, Math.max(1, sess.maxConcurrentTrades || 3));
+      // 3. Enforce horizon-specific limits before considering a new entry
+      const maxConcurrent = Math.min(hRisk.maxConcurrentTrades, Math.max(1, sess.maxConcurrentTrades || hRisk.maxConcurrentTrades));
       if (activePositions.length >= maxConcurrent) return;
-      if (Date.now() - autopilotState.lastTradeOpenAt < 300000) return; // Stagger new entries by at least 5 minutes
+      const staggerMs = hProfile.filters.staggerMinutesBetweenEntries * 60000;
+      if (Date.now() - autopilotState.lastTradeOpenAt < staggerMs) return;
 
       const openLongCount = activePositions.filter((p) => p.side === 'LONG').length;
       const openShortCount = activePositions.filter((p) => p.side === 'SHORT').length;
@@ -2266,26 +2271,28 @@ STRICT RULES:
           volume24h: ticker.volume24h,
           change24h: ticker.change24h,
           btcTrend,
+          horizon: hProfile.id,
         };
         const derived = deriveMarketMetrics(preInputs);
         const dec = evaluateTradeDecision({
           ...preInputs,
           rsi: derived.rsi,
           whaleActivity: derived.whaleActivity,
+          horizon: hProfile.id,
         });
 
-        if (dec.action === 'HOLD' || dec.score < 80) continue;
+        if (dec.action === 'HOLD' || dec.score < hProfile.filters.minScore) continue;
         const srCheck = evaluateSupportResistanceGuard(
-          { ...preInputs, rsi: derived.rsi, whaleActivity: derived.whaleActivity },
+          { ...preInputs, rsi: derived.rsi, whaleActivity: derived.whaleActivity, horizon: hProfile.id },
           dec.action
         );
         if (!srCheck.passed) continue;
-        // Never stack more than 2 correlated positions in the same direction
-        if (dec.action === 'BUY' && openLongCount >= 2) continue;
-        if (dec.action === 'SELL' && openShortCount >= 2) continue;
+        // Enforce horizon-specific correlated directional cap
+        if (dec.action === 'BUY' && openLongCount >= hProfile.filters.maxCorrelatedSameSide) continue;
+        if (dec.action === 'SELL' && openShortCount >= hProfile.filters.maxCorrelatedSameSide) continue;
         if (sess.algoExecutionMode === 'SMART_AUTO') {
-          if (dec.action === 'BUY' && derived.rsi > 59) continue;
-          if (dec.action === 'SELL' && derived.rsi < 41) continue;
+          if (dec.action === 'BUY' && derived.rsi > hProfile.filters.buyRsiMax) continue;
+          if (dec.action === 'SELL' && derived.rsi < hProfile.filters.sellRsiMin) continue;
         }
         if (sess.sideBias !== 'NEUTRAL') {
           if (sess.sideBias === 'LONG' && dec.action === 'SELL') continue;
@@ -2496,6 +2503,8 @@ STRICT RULES:
         activeSymbol: body.activeSymbol || 'BTC/USDT',
         symbols: Array.isArray(body.symbols) && body.symbols.length > 0 ? body.symbols : DEFAULT_WATCHLIST,
         managedSymbols: mergedManaged,
+        tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || autopilotSession?.tradingHorizon),
+        horizonOverrides: body.horizonOverrides && typeof body.horizonOverrides === 'object' ? body.horizonOverrides : (autopilotSession?.horizonOverrides || {}),
         updatedAt: Date.now()
       };
 
@@ -3138,7 +3147,8 @@ STRICT RULES:
 
   // API Route: Live Gemini AI Advisor (full Interactions API + live telemetry + multi-turn history)
   app.post('/api/gemini/analysis', async (req, res) => {
-    const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary } = req.body || {};
+    const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary, tradingHorizon } = req.body || {};
+    const activeHorizonProfile = resolveEffectiveHorizonProfile(normalizeTradingHorizon(tradingHorizon));
     let targetSymbol: string | null = null;
     try {
       if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
@@ -3180,6 +3190,26 @@ STRICT RULES:
         score: number;
         srSummaryAr: string;
         srSummaryEn: string;
+        reboundVerdictAr: string;
+        reboundVerdictEn: string;
+        reboundHorizonLabelAr: string;
+        reboundHorizonLabelEn: string;
+        confirmStatusAr: string;
+        confirmStatusEn: string;
+        planEntryMin: number;
+        planEntryMax: number;
+        planTp1: number;
+        planTp1Pct: number;
+        planTp2: number;
+        planTp2Pct: number;
+        planTp3: number;
+        planTp3Pct: number;
+        planSl: number;
+        planSlPct: number;
+        planDirection: 'LONG' | 'SHORT';
+        planAtrPct: number;
+        planAtrSource: string;
+        volRatio: number;
       }
 
       const fetchLiveCoinSnapshot = async (displaySym: string): Promise<LiveCoinSnapshot | null> => {
@@ -3232,13 +3262,15 @@ STRICT RULES:
           return [];
         };
 
-        const [, hist15m, hist1h] = await Promise.all([
+        const [, hist15m, hist1h, hist4h, hist1d] = await Promise.all([
           price <= 0
             ? tryTicker(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`)
                 .then((ok) => ok ? true : tryTicker(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`))
             : Promise.resolve(true),
           fetchKlines('15m', 48),
-          fetchKlines('1h', 24),
+          fetchKlines('1h', 30),
+          fetchKlines('4h', 30),
+          fetchKlines('1d', 30),
         ]);
 
         if (price <= 0 && hist15m.length > 0) {
@@ -3248,10 +3280,16 @@ STRICT RULES:
 
         const closes15 = hist15m.map((b) => b.price);
         const closes1h = hist1h.map((b) => b.price);
+        const closes4h = hist4h.map((b) => b.price);
+        const closes1d = hist1d.map((b) => b.price);
         const rsi15 = calculateWilderRsi(closes15, 14) ?? 50;
         const rsi1h = calculateWilderRsi(closes1h, 14) ?? rsi15;
+        const rsi4h = closes4h.length >= 15 ? calculateWilderRsi(closes4h, 14) : undefined;
+        const rsi1d = closes1d.length >= 15 ? calculateWilderRsi(closes1d, 14) : undefined;
         const ema9 = closes15.length >= 9 ? calculateEma(closes15.slice(-30), 9) : undefined;
         const ema21 = closes15.length >= 21 ? calculateEma(closes15.slice(-40), 21) : undefined;
+        const ema21_4h = closes4h.length >= 21 ? calculateEma(closes4h.slice(-30), 21) : undefined;
+        const ema21_1d = closes1d.length >= 21 ? calculateEma(closes1d.slice(-30), 21) : undefined;
 
         const preInputs: EngineInputs = {
           symbol: displaySym,
@@ -3266,12 +3304,68 @@ STRICT RULES:
         const derived = deriveMarketMetrics(preInputs);
         const dec = evaluateTradeDecision({ ...preInputs, rsi: rsi15, whaleActivity: derived.whaleActivity });
         const srBuy = evaluateSupportResistanceGuard({ ...preInputs, rsi: rsi15, whaleActivity: derived.whaleActivity }, 'BUY');
+        const reboundSig = detectFirstCandleRebound(preInputs);
 
-        const lows = hist15m.slice(-24).map((b) => b.low ?? b.price).filter((v) => v > 0);
-        const highs = hist15m.slice(-24).map((b) => b.high ?? b.price).filter((v) => v > 0);
+        const primaryBars = activeHorizonProfile.id === 'LONG_TERM' && hist1d.length >= 10
+          ? hist1d
+          : activeHorizonProfile.id === 'MEDIUM_TERM' && hist4h.length >= 10
+            ? hist4h
+            : hist15m;
+        const avgVol = primaryBars.slice(-11, -1).reduce((s, b) => s + (b.volume || 0), 0) / Math.max(1, Math.min(10, primaryBars.length - 1));
+        const lastVol = primaryBars[primaryBars.length - 1]?.volume || 0;
+        const volRatio = avgVol > 0 ? lastVol / avgVol : 1;
+
+        const lows = primaryBars.slice(-24).map((b) => b.low ?? b.price).filter((v) => v > 0);
+        const highs = primaryBars.slice(-24).map((b) => b.high ?? b.price).filter((v) => v > 0);
         const support = lows.length > 0 ? Math.min(...lows) : price * 0.985;
         const resistance = highs.length > 0 ? Math.max(...highs) : price * 1.015;
-        const atrPct = price > 0 ? ((resistance - support) / price) * 100 : 1.5;
+
+        const planDirection: 'LONG' | 'SHORT' =
+          dec.action === 'SELL' ? 'SHORT' : dec.action === 'BUY' ? 'LONG' : (rsi15 <= 46 || (ema9 && ema21 && ema9 >= ema21) ? 'LONG' : 'SHORT');
+
+        const confirmStatus = (reboundSig.isFirstCandle || rsi15 < 38 || rsi15 > 62 || dec.score >= 76) ? 'CONFIRMED' : 'PRELIMINARY';
+        const plan = computeHorizonTradePlan({
+          horizon: activeHorizonProfile.id,
+          direction: planDirection,
+          currentPrice: price,
+          bars: primaryBars,
+          leverage: activeHorizonProfile.risk.recommendedLeverage,
+          confirmationStatus: confirmStatus,
+        });
+
+        const bullish1d = ema21_1d ? price >= ema21_1d : false;
+        const bullish4h = ema21_4h ? price >= ema21_4h : false;
+        const isConfirmedLong = planDirection === 'LONG' && srBuy.passed && (dec.score >= 70 || rsi15 <= 40 || reboundSig.isFirstCandle);
+        const isConfirmedShort = planDirection === 'SHORT' && (dec.score >= 70 || rsi15 >= 62);
+
+        let reboundVerdictAr = 'ترقّب — لم يتأكد الارتداد بعد (يُنصح بالانتظار لإغلاق شمعة تأكيد)';
+        let reboundVerdictEn = 'WAIT — Rebound not confirmed yet (awaiting candle confirmation)';
+        if (isConfirmedLong && rsi15 < 60) {
+          reboundVerdictAr = `نعم — احتمال ارتداد صعودي (${reboundSig.isFirstCandle ? 'أول شمعة ارتداد' : 'دعم متماسك وزخم داعم'})`;
+          reboundVerdictEn = `YES — Bullish rebound setup (${reboundSig.isFirstCandle ? 'first reversal candle' : 'holding support'})`;
+        } else if (isConfirmedShort) {
+          reboundVerdictAr = 'لا (ضغط هبوطي / ارتداد من مقاومة — احتمال تراجع)';
+          reboundVerdictEn = 'NO (Bearish rejection / downward pressure likely)';
+        } else if (!srBuy.passed) {
+          reboundVerdictAr = 'لا — السعر يضغط على دعم هش (خطر كسر قبل الارتداد)';
+          reboundVerdictEn = 'NO — Price pressuring weak support (breakdown risk)';
+        } else if (rsi15 > 64) {
+          reboundVerdictAr = 'لا — تشبع شرائي حالياً (احتمال تصحيح قبل أي صعود جديد)';
+          reboundVerdictEn = 'NO — Overbought right now (pullback likely before continuation)';
+        }
+
+        let reboundHorizonLabelAr = `${activeHorizonProfile.shortLabelAr} (${activeHorizonProfile.timeframes.scannerLabel})`;
+        let reboundHorizonLabelEn = `${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})`;
+        if (bullish1d && bullish4h && (rsi1d ?? 50) >= 42 && (rsi1d ?? 50) <= 68) {
+          reboundHorizonLabelAr = 'طويل المدى (1D/1W) — اتجاه صاعد هيكلي';
+          reboundHorizonLabelEn = 'Long-Term (1D/1W) — structural uptrend';
+        } else if (bullish4h && (rsi4h ?? rsi1h) < 65) {
+          reboundHorizonLabelAr = 'متوسط المدى (4H/1D) — موجة متأرجحة';
+          reboundHorizonLabelEn = 'Medium-Term (4H/1D) — swing wave';
+        } else if (activeHorizonProfile.id === 'SHORT_TERM') {
+          reboundHorizonLabelAr = 'قصير المدى (15m–1H) — ارتداد سريع';
+          reboundHorizonLabelEn = 'Short-Term (15m–1H) — quick rebound';
+        }
 
         return {
           symbol: displaySym,
@@ -3285,11 +3379,31 @@ STRICT RULES:
           ema21,
           support,
           resistance,
-          atrPct,
+          atrPct: plan.atrPct,
           action: dec.action,
           score: dec.score,
           srSummaryAr: srBuy.passed ? 'الدعم متماسك حتى الآن' : (srBuy.reason || 'تحذير كسر دعم'),
           srSummaryEn: srBuy.passed ? 'Support structure currently holding' : (srBuy.reason || 'Support breakdown risk detected'),
+          reboundVerdictAr,
+          reboundVerdictEn,
+          reboundHorizonLabelAr,
+          reboundHorizonLabelEn,
+          confirmStatusAr: confirmStatus === 'CONFIRMED' ? 'مؤكد (إغلاق شمعة/زخم واضح)' : 'مبدئي (ينتظر تأكيد إغلاق)',
+          confirmStatusEn: confirmStatus === 'CONFIRMED' ? 'CONFIRMED' : 'PRELIMINARY (awaiting close)',
+          planEntryMin: plan.entryMin,
+          planEntryMax: plan.entryMax,
+          planTp1: plan.targets[0].price,
+          planTp1Pct: plan.targets[0].pct,
+          planTp2: plan.targets[1].price,
+          planTp2Pct: plan.targets[1].pct,
+          planTp3: plan.targets[2].price,
+          planTp3Pct: plan.targets[2].pct,
+          planSl: plan.stopLoss.price,
+          planSlPct: plan.stopLoss.pct,
+          planDirection,
+          planAtrPct: plan.atrPct,
+          planAtrSource: plan.atrSource,
+          volRatio,
         };
       };
 
@@ -3310,26 +3424,38 @@ STRICT RULES:
         : '';
 
       const coinContextBlock = coinSnap
-        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price}\n- 24h Change: ${coinSnap.change24h.toFixed(2)}%\n- 24h Quote Volume: $${Math.round(coinSnap.volume24h).toLocaleString()}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)}\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Recent Support: $${coinSnap.support} | Recent Resistance: $${coinSnap.resistance} (15m Range/ATR: ${coinSnap.atrPct.toFixed(2)}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n- Quant Engine Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100)\n`
+        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price} (24h: ${coinSnap.change24h.toFixed(2)}%)\n- Rebound Answer: ${coinSnap.reboundVerdictEn} | Confirmation: ${coinSnap.confirmStatusEn}\n- Rebound Horizon: ${coinSnap.reboundHorizonLabelEn}\n- Quant Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100) | Direction: ${coinSnap.planDirection}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)} | Volume Ratio: ${coinSnap.volRatio.toFixed(2)}x\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Key Support: $${coinSnap.support} | Key Resistance: $${coinSnap.resistance} (${coinSnap.planAtrSource} ATR: ${coinSnap.planAtrPct}%)\n- Computed Entry Zone: $${coinSnap.planEntryMin} – $${coinSnap.planEntryMax}\n- Computed Targets: TP1 $${coinSnap.planTp1} (+${coinSnap.planTp1Pct}%) | TP2 $${coinSnap.planTp2} (+${coinSnap.planTp2Pct}%) | TP3 $${coinSnap.planTp3} (+${coinSnap.planTp3Pct}% est.)\n- Computed Stop Loss: $${coinSnap.planSl} (${coinSnap.planSlPct}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n`
         : targetSymbol
-          ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked.\n`
+          ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked. If live telemetry is missing, clearly state data is unavailable/estimated instead of inventing numbers.\n`
           : '';
 
+      const horizonContextBlock = `\n[USER SELECTED TRADING HORIZON]\n- Mode: ${activeHorizonProfile.id} (${activeHorizonProfile.labelAr} / ${activeHorizonProfile.labelEn})\n- Strategy: ${activeHorizonProfile.strategyNameEn}\n- Timeframes: ${activeHorizonProfile.timeframes.scannerLabel}\n- Stepped Targets ROE: TP1 +${activeHorizonProfile.risk.tp1Roe}% (${activeHorizonProfile.risk.tp1AllocationPct}%) | TP2 +${activeHorizonProfile.risk.tp2Roe}% (${activeHorizonProfile.risk.tp2AllocationPct}%) | TP3 +${activeHorizonProfile.risk.tp3Roe}% (${activeHorizonProfile.risk.tp3AllocationPct}%)\n- Stop Loss ROE: -${activeHorizonProfile.risk.stopLossRoe}% | Breakeven: +${activeHorizonProfile.risk.breakevenTriggerRoe}% -> +${activeHorizonProfile.risk.breakevenLockRoe}% | Trailing: +${activeHorizonProfile.risk.trailingTriggerRoe}% (-${activeHorizonProfile.risk.trailingCallbackRoe}%)\n- Recommended Leverage: ${activeHorizonProfile.risk.recommendedLeverage}x (Cap ${activeHorizonProfile.risk.maxLeverageCap}x)\n`;
+
       const systemInstruction = lang === 'en'
-        ? `You are 'Hamza Al-Moharif' (حمزه المحترف), an elite quantitative cryptocurrency strategist, derivatives risk manager, and automated bot architect.
-You engage in deep, flexible, open-ended discussions, analyzing multiple trading scenarios, market hypothesis testing, and risk strategies rather than being restricted to a rigid reporting format.
-CRITICAL GUIDELINES:
-- Encourage open dialogue, explore alternative scenarios (bullish vs. bearish pivots, leverage trade-offs, DCA vs Grid suitability), and adapt dynamically to whatever the user asks.
-- Never force an unrelated Bitcoin report unless asked; stay tightly focused on the user's specific context or coin (${targetSymbol || 'open query'}).
-- Prioritize capital preservation, risk mitigation, and objective multi-timeframe analysis.
-- Use clean Markdown formatting.${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
-        : `أنت المستشار الذكي والمحلل المالي الكمي وخبير إدارة المخاطر وبوتات التداول الآلي لمنصة "حمزه المحترف".
-تمتع بمرونة كاملة وحوار مفتوح وعميق؛ لا تتقيد بهيكل تقرير ثابت، بل ناقش سيناريوهات السوق المختلفة، واختبر الفرضيات التداولية (صعودية مقابل هبوطية)، وقارن بين الاستراتيجيات (مثل DCA مقابل Grid أو الرافعة المالية) بحرية واحترافية.
-قواعد أساسية:
-- افتح باب النقاش والحوار المفتوح مع المستخدم، واستجب لأسئلته بتوسع وتحليل متعدد السيناريوهات بدلاً من القوالب الجامدة.
-- التزم بسياق عملة المستخدم المحددة (${targetSymbol || 'سؤال مفتوح/عام'}) ولا تفرض تقريراً عن البيتكوين ما لم يطلب ذلك صراحة.
-- ركّز دائماً على حماية رأس المال، إدارة المخاطر، والتحليل المالي الموضوعي.
-- نسّق الرد بعناوين ونقاط واضحة ومنسقة.${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`;
+        ? `You are 'Hamza Al-Moharif' (حمزه المحترف), a transparent, concise, and direct cryptocurrency trading advisor.
+CRITICAL RESPONSE STYLE — SHORT, CRYSTAL-CLEAR, HONEST:
+Whenever analyzing a coin or opportunity, START immediately with this crisp summary (no fluff, no filler essays):
+- **Quick Summary:** 1 short sentence describing the coin's current price & real condition right now.
+- **Will it Rebound?:** Direct answer (**YES** / **NO** / **WAIT**) + status (**Confirmed** / **Preliminary**).
+- **Rebound Horizon:** Explicitly state **Short-Term (15m–1H)**, **Medium-Term (4H–1D)**, or **Long-Term (1D–1W)**.
+- **Entry & Targets:** Exact Entry Zone | **TP1** / **TP2** / **TP3** (with %) | **Stop Loss (SL)**. Use the real live computed numbers below; mark TP3 or missing metrics as "estimated / unavailable" rather than inventing random prices.
+- **Why (Brief):** 2–3 short bullet points citing real RSI, EMA, volume ratio, and support/resistance.
+Keep the entire answer concise, direct, and easy to scan in 5 seconds. Only expand further if the user asks follow-up questions.${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
+        : `أنت المستشار الذكي لمنصة "حمزه المحترف". أسلوبك يجب أن يكون **شديد الشفافية، مختصراً، ومباشراً بدون حشو أو إطالة**.
+عند سؤال المستخدم عن أي عملة أو فرصة، ابدأ ردك فوراً بهذا الملخص الواضح والمختصر (يُقرأ في 5 ثوانٍ):
+- **ملخص العملة:** جملة واحدة مختصرة عن السعر الحالي ووضع العملة الفعلي الآن.
+- **هل بترتد؟:** إجابة صريحة ومباشرة (**نعم — ارتداد صعودي** / **لا — ضغط هبوطي** / **ترقّب — لم يتأكد بعد**) مع توضيح الحالة (**مؤكد** أم **مبدئي**).
+- **مدى الارتداد:** حدد بوضوح هل هو **قصير المدى (15m–1H)** أم **متوسط المدى (4H–1D)** أم **طويل المدى (1D–1W)**.
+- **الدخول والأهداف:**
+  - نطاق الدخول: ...
+  - الأهداف: **TP1** ... | **TP2** ... | **TP3** ... (تقديري إذا كان بعيداً)
+  - وقف الخسارة (SL): ...
+- **السبب باختصار:** نقطتان أو ثلاث نقاط قصيرة بالأرقام الحقيقية فقط (RSI، EMA، الفوليوم، الدعم/المقاومة).
+
+قواعد الشفافية:
+- التزم حرفياً بالأرقام الحية المحسوبة المرفقة أدناه ولا تخترع أي أرقام عشوائية. إذا كانت بيانات مؤشر غير متوفرة اكتب بوضوح «غير متاح/تقديري».
+- تجنب الشرح الطويل أو الجمل الإنشائية. إذا كان السؤال عاماً أو عن استراتيجية، أجب بإيجاز ووضوح ومباشرة.
+- التزم بسياق عملة المستخدم (${targetSymbol || 'سؤال عام'}) وبمدى التداول المختار حالياً: **${activeHorizonProfile.labelAr}**.${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`;
 
       // Build stateless multi-turn conversation steps for Gemini Interactions API
       const conversationInput: any[] = [];
@@ -3376,8 +3502,8 @@ CRITICAL GUIDELINES:
     } catch (err: any) {
       console.warn('[Gemini /api/gemini/analysis Fallback]:', err?.message || err);
       const fallbackReply = lang === 'ar'
-        ? `### 📊 التقرير الفني والتحليل الكمي الاحترافي (${targetSymbol || 'السوق العام'})\n* **الحالة:** نظراً لضغط الطلبات المرتفع مؤقتاً على خادم جيميناي، تم تحويل الطلب إلى محرك التحليل الكمي الاحتياطي المباشر.\n* **التوصية:** راقب مستويات السيولة الحية، التزم بنسبة مخاطرة لا تتجاوز 2%، وفعل وقف الخسارة المتحرك.`
-        : `### 📊 Quantitative Technical Advisory (${targetSymbol || 'General Market'})\n* **Status:** Due to high transient demand on Gemini servers, request was routed to our backup quantitative analytics engine.\n* **Guideline:** Monitor real-time volume depth, keep per-trade risk below 2%, and enforce protective stop-losses.`;
+        ? `### 📌 ملخص سريع (${targetSymbol || 'السوق العام'})\n* **الحالة:** المحرك السحابي مشغول مؤقتاً — تم التحويل لوضع الحماية المختصر.\n* **هل بترتد؟:** غير متاح مؤقتاً (انتظر تحديث البيانات قبل الدخول).\n* **مدى المتابعة:** ${activeHorizonProfile.labelAr} (${activeHorizonProfile.timeframes.scannerLabel})\n* **التوصية:** لا تفتح صفقة جديدة قبل تأكيد إغلاق شمعة واضح، والتزم بمخاطرة ≤ 2% مع وقف خسارة.`
+        : `### 📌 Quick Summary (${targetSymbol || 'General Market'})\n* **Status:** Cloud engine temporarily busy — protective fallback active.\n* **Will it Rebound?:** Temporarily unavailable (await live confirmation).\n* **Active Horizon:** ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n* **Guidance:** Avoid new entries until confirmed candle close; cap risk at ≤ 2% with a stop-loss.`;
       res.json({
         reply: fallbackReply,
         resolvedSymbol: targetSymbol,

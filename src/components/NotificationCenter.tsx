@@ -16,6 +16,7 @@ import {
   Sparkle
 } from 'lucide-react';
 import { ToastNotification } from '../types';
+import { getHorizonBadgeClasses, HORIZON_PROFILES } from '../engine';
 
 interface NotificationCenterProps {
   lang: 'ar' | 'en';
@@ -307,11 +308,22 @@ export default function NotificationCenter({
                         {iconElement}
                       </div>
                       <div>
-                        <h5 className="font-extrabold text-slate-200 text-xs flex items-center gap-2">
+                        <h5 className="font-extrabold text-slate-200 text-xs flex items-center gap-2 flex-wrap">
                           {n.symbol === 'PORTFOLIO_LIQUIDATION' || n.symbol === 'OFFLINE_PROFIT' ? '' : n.symbol}
                           <span className={`text-[8px] px-2 py-0.5 rounded font-black border uppercase tracking-wider ${tagColorClass}`}>
                             {tagLabel}
                           </span>
+                          {n.horizon && HORIZON_PROFILES[n.horizon] && (() => {
+                            const hs = getHorizonBadgeClasses(n.horizon);
+                            const hp = HORIZON_PROFILES[n.horizon];
+                            return (
+                              <span className={`inline-flex items-center gap-1 text-[8px] px-2 py-0.5 rounded font-black border tracking-wide ${hs.badgeClass}`}>
+                                <span className={`w-1.5 h-1.5 rounded-full ${hs.dotClass}`} />
+                                {lang === 'ar' ? (n.horizonLabelAr || hp.shortLabelAr) : (n.horizonLabelEn || hp.labelEn)}
+                                {n.timeframe ? ` · ${n.timeframe.toUpperCase()}` : ''}
+                              </span>
+                            );
+                          })()}
                         </h5>
                         <div className="flex items-center gap-1.5 text-[10px] text-slate-500 mt-0.5">
                           <Calendar className="w-3 h-3 block opacity-60" />

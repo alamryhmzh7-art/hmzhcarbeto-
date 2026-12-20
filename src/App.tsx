@@ -24,8 +24,9 @@ import { INITIAL_PAIRS, ARABIC_DICT } from "./utils/marketData";
 import { encryptForUser, decryptForUser } from "./utils/crypto";
 import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
-import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard } from "./engine";
+import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
+import TradingHorizonControl from "./components/TradingHorizonControl";
 import SpotTrading from "./components/SpotTrading";
 import Backtester from "./components/Backtester";
 import SecurityManager from "./components/SecurityManager";
@@ -430,6 +431,21 @@ export default function App() {
     }
   }, [whaleTradingEnabled, manualWatchlistScannerEnabled]);
 
+  const [tradingHorizon, setTradingHorizon] = useState<TradingHorizon>(() => loadStoredTradingHorizon());
+  const [horizonOverrides, setHorizonOverrides] = useState<HorizonOverridesMap>(() => loadStoredHorizonOverrides());
+
+  useEffect(() => {
+    if (!supportTargetUserIdRef.current) {
+      saveStoredTradingHorizon(tradingHorizon);
+    }
+  }, [tradingHorizon]);
+
+  useEffect(() => {
+    if (!supportTargetUserIdRef.current) {
+      saveStoredHorizonOverrides(horizonOverrides);
+    }
+  }, [horizonOverrides]);
+
   // Global background engine toggle (Always OFF - Simulation Mode Disabled)
   const [simulationsEnabled] = useState<boolean>(false);
 
@@ -491,9 +507,9 @@ export default function App() {
     return saved === "true"; // defaults to false (manual start preferred)
   });
 
-  const [reboundRadarTimeframe, setReboundRadarTimeframe] = useState<"1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h">(() => {
+  const [reboundRadarTimeframe, setReboundRadarTimeframe] = useState<"1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "1d" | "1w">(() => {
     const saved = localStorage.getItem("almoharif_rebound_radar_timeframe");
-    return (saved as "1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h") || "5m";
+    return (saved as "1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "1d" | "1w") || "5m";
   });
 
   const [quickScalpScannerLog, setQuickScalpScannerLog] = useState<any[]>(() => {
@@ -1222,6 +1238,7 @@ export default function App() {
   const quickScalpProtectorEnabledRef = useRef<boolean>(quickScalpProtectorEnabled);
   const langRef = useRef<"ar" | "en">(lang);
   const reboundRadarTimeframeRef = useRef(reboundRadarTimeframe);
+  const tradingHorizonRef = useRef<TradingHorizon>(tradingHorizon);
 
   // Synchronous ref assignments during render body
   activeBotsRef.current = activeBots;
@@ -1238,6 +1255,7 @@ export default function App() {
   quickScalpProtectorEnabledRef.current = quickScalpProtectorEnabled;
   langRef.current = lang;
   reboundRadarTimeframeRef.current = reboundRadarTimeframe;
+  tradingHorizonRef.current = tradingHorizon;
 
   const normalizePairSym = (sym: string) => sym.toUpperCase().replace(/\//g, "").trim();
 
@@ -1536,6 +1554,13 @@ export default function App() {
     }
 
     const isAr = lang === "ar";
+    const resolvedHorizon = toast.horizon ? HORIZON_PROFILES[toast.horizon] : null;
+    const horizonLineAr = resolvedHorizon
+      ? `\n⏳ المدى الزمني: <b>${toast.horizonLabelAr || resolvedHorizon.shortLabelAr}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
+      : "";
+    const horizonLineEn = resolvedHorizon
+      ? `\n⏳ Time Horizon: <b>${toast.horizonLabelEn || resolvedHorizon.labelEn}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
+      : "";
     let title = "🔔 <b>تنبيه منصة التداول الهجين (Hamza Al-Moharif Hybrid bot)</b>";
     let body = "";
     let asciiChart = "";
@@ -1551,8 +1576,8 @@ export default function App() {
       const changeStr = `${percent >= 0 ? "+" : ""}${percent.toFixed(2)}%`;
 
       body = isAr
-        ? `⚠️ تم رصد انحراف أو هبوط خاطف مفاجئ في الأسواق المراقبة!\n📊 الأصل المالي: <b>${toast.symbol}</b>\n📈 نسبة الارتجاج: <b>${changeStr}</b>\n\n📌 <b>التحليل الفني والتعليمات المباشرة:</b>\n${toast.aiExplanationAr || ""}`
-        : `⚠️ Sudden extreme price shock registered in exchange liquidity fields!\n📊 Target Asset: <b>${toast.symbol}</b>\n📈 Impact Margin: <b>${changeStr}</b>\n\n📌 <b>AI Technical Analysis & Advice:</b>\n${toast.aiExplanationEn || ""}`;
+        ? `⚠️ تم رصد انحراف أو هبوط خاطف مفاجئ في الأسواق المراقبة!\n📊 الأصل المالي: <b>${toast.symbol}</b>${horizonLineAr}\n📈 نسبة الارتجاج: <b>${changeStr}</b>\n\n📌 <b>التحليل الفني والتعليمات المباشرة:</b>\n${toast.aiExplanationAr || ""}`
+        : `⚠️ Sudden extreme price shock registered in exchange liquidity fields!\n📊 Target Asset: <b>${toast.symbol}</b>${horizonLineEn}\n📈 Impact Margin: <b>${changeStr}</b>\n\n📌 <b>AI Technical Analysis & Advice:</b>\n${toast.aiExplanationEn || ""}`;
 
       if (percent < 0) {
         asciiChart = isAr
@@ -1577,15 +1602,16 @@ export default function App() {
         ? `📋 <b>حصة تأمين المحفظة (Safety Guarantee Break):</b>\n<code>[████████████████████] 100% SECURED</code>\n<code>الرصيد المحرر: $${recoveredSum} USDT</code>\n<code>مستوى الأمان: 100% (أقصى درجات الحماية الاستباقية)</code>`
         : `📋 <b>Portfolio Safety Standing Visual Chart:</b>\n<code>[████████████████████] 100% SECURED</code>\n<code>Liquidated Balance: $${recoveredSum} USDT</code>\n<code>Vulnerability Risk: 0% (Fully Shielded)</code>`;
     } else if (toast.isMilestone) {
-      title =
-        "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
+      title = (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" || toast.botId === "decision-engine")
+        ? `🔎 <b>تنبيه ماسح الفرص${resolvedHorizon ? ` — ${toast.horizonLabelAr || resolvedHorizon.shortLabelAr}` : ""}</b>`
+        : "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
       const hasProfitNum = typeof toast.profit === "number" && Number.isFinite(toast.profit);
       const profitVal = hasProfitNum ? toast.profit!.toFixed(2) : null;
       const hasPct = typeof toast.milestonePercentage === "number" && Number.isFinite(toast.milestonePercentage);
 
       body = isAr
-        ? `🎉 ${toast.symbol}: ${hasPct ? `نسبة العائد <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "تم إغلاق صفقة بنجاح"}${profitVal ? `\n💸 الصافي المضاف للرصيد: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationAr ? `\n\n📌 ${toast.aiExplanationAr}` : ""}`
-        : `🎉 ${toast.symbol}: ${hasPct ? `Net ROI <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "Trade closed profitably"}${profitVal ? `\n💸 Net Profit Credited: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationEn ? `\n\n📌 ${toast.aiExplanationEn}` : ""}`;
+        ? `🎉 ${toast.symbol}:${horizonLineAr}\n${hasPct ? `نسبة العائد <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" ? "تم رصد فرصة جديدة من ماسح الفرص" : "تم إغلاق صفقة بنجاح")}${profitVal ? `\n💸 الصافي المضاف للرصيد: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationAr ? `\n\n📌 ${toast.aiExplanationAr}` : ""}`
+        : `🎉 ${toast.symbol}:${horizonLineEn}\n${hasPct ? `Net ROI <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" ? "New opportunity detected by scanner" : "Trade closed profitably")}${profitVal ? `\n💸 Net Profit Credited: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationEn ? `\n\n📌 ${toast.aiExplanationEn}` : ""}`;
 
       if (hasPct) {
         const mPercent = Math.abs(toast.milestonePercentage!);
@@ -1608,8 +1634,8 @@ export default function App() {
         ? `\n💵 Net Realized PnL: <b>${toast.profit! >= 0 ? "+" : ""}${toast.profit!.toFixed(2)} USDT</b>`
         : "";
       body = isAr
-        ? `🤖 تم معالجة وتحديث الصفقة!\n📊 زوج الأصول: <b>${toast.symbol}</b>\n🦾 الأداة المشغلة: <b>${toast.botType || "AUTO"} System</b>${profitLineAr}` + (toast.aiExplanationAr ? `\n\n📌 <b>التفاصيل الفنية:</b>\n${toast.aiExplanationAr}` : '')
-        : `🤖 Automated trade update!\n📊 Market Pair: <b>${toast.symbol}</b>\n🦾 Module: <b>${toast.botType || "AUTO"} System</b>${profitLineEn}` + (toast.aiExplanationEn ? `\n\n📌 <b>Technical Details:</b>\n${toast.aiExplanationEn}` : '');
+        ? `🤖 تم معالجة وتحديث الصفقة!\n📊 زوج الأصول: <b>${toast.symbol}</b>${horizonLineAr}\n🦾 الأداة المشغلة: <b>${toast.botType || "AUTO"} System</b>${profitLineAr}` + (toast.aiExplanationAr ? `\n\n📌 <b>التفاصيل الفنية:</b>\n${toast.aiExplanationAr}` : '')
+        : `🤖 Automated trade update!\n📊 Market Pair: <b>${toast.symbol}</b>${horizonLineEn}\n🦾 Module: <b>${toast.botType || "AUTO"} System</b>${profitLineEn}` + (toast.aiExplanationEn ? `\n\n📌 <b>Technical Details:</b>\n${toast.aiExplanationEn}` : '');
 
       asciiChart = "";
     }
@@ -1632,25 +1658,53 @@ export default function App() {
         err,
       );
     }
-  }, []);
+  }, [lang]);
 
   // Unified toast dispatch wrapper that additionally sends real-time Telegram alerts
   const handleTriggerToast = useCallback((toast: ToastNotification) => {
+    const isSystemOnly =
+      toast.isError ||
+      toast.symbol === "PORTFOLIO_LIQUIDATION" ||
+      toast.botId === "mode-switch" ||
+      (toast.id && (toast.id.startsWith("admin-") || toast.id.startsWith("support-")));
+    const shouldAttachHorizon =
+      !toast.horizon &&
+      !isSystemOnly &&
+      (toast.botId === "sweep-scanner-bot" ||
+        toast.botId === "rebound-radar" ||
+        toast.botId === "decision-engine" ||
+        toast.botId === "price-alert" ||
+        /رادار|مستكشف|ماسح|محرك القرار|scanner|radar|opportunity/i.test(
+          `${toast.aiExplanationAr || ""} ${toast.aiExplanationEn || ""}`
+        ));
+    const enrichedToast: ToastNotification = shouldAttachHorizon
+      ? (() => {
+          const info = classifyOpportunityHorizon(toast.timeframe, undefined, tradingHorizonRef.current);
+          return {
+            ...toast,
+            horizon: info.id,
+            horizonLabelAr: info.labelAr,
+            horizonLabelEn: info.labelEn,
+            timeframe: toast.timeframe || info.timeframeTag,
+          };
+        })()
+      : toast;
+
     setTimeout(() => {
       if (!toastsMutedRef.current) {
-        setToasts((prev) => [toast, ...prev].slice(0, 5));
+        setToasts((prev) => [enrichedToast, ...prev].slice(0, 5));
       }
 
       // Save to local notifications history (max 100 entries to prevent local storage size overflow)
       setNotificationsHistory((prev) => {
-        const updated = [toast, ...prev].slice(0, 100);
+        const updated = [enrichedToast, ...prev].slice(0, 100);
         if (!supportTargetUserIdRef.current) {
           localStorage.setItem("almoharif_notifications_history", JSON.stringify(updated));
         }
         return updated;
       });
 
-      sendTelegramNotification(toast);
+      sendTelegramNotification(enrichedToast);
     }, 0);
   }, [sendTelegramNotification]);
 
@@ -1712,6 +1766,8 @@ export default function App() {
       telegramChatId: apiConnection.telegramChatId || "",
       exchange: apiConnection.exchange || "Binance",
       useTestnet: apiConnection.useTestnet === true,
+      tradingHorizon,
+      horizonOverrides,
     };
   }, [
     pairs,
@@ -1724,6 +1780,8 @@ export default function App() {
     quickScalpScannerEnabled,
     whaleTradingEnabled,
     manualWatchlistScannerEnabled,
+    tradingHorizon,
+    horizonOverrides,
     apiConnection.telegramBotToken,
     apiConnection.telegramChatId,
     apiConnection.exchange,
@@ -1895,6 +1953,16 @@ export default function App() {
             if (typeof v === "string") localStorage.setItem(k, v);
           });
         } catch { /* ignore */ }
+      }
+      if (cfg && typeof cfg.tradingHorizon === "string") {
+        setTradingHorizon(normalizeTradingHorizon(cfg.tradingHorizon));
+      } else if (useDefaults) {
+        setTradingHorizon("SHORT_TERM");
+      }
+      if (cfg && cfg.horizonOverrides && typeof cfg.horizonOverrides === "object") {
+        setHorizonOverrides(cfg.horizonOverrides);
+      } else if (useDefaults) {
+        setHorizonOverrides({});
       }
 
       if (options?.clearSecretKeys || (cfg && typeof cfg === "object")) {
@@ -2641,9 +2709,16 @@ export default function App() {
   const priceHistory4hRef = useRef<
     Record<string, { timestamp: number; price: number }[]>
   >({});
+  const priceHistory1dRef = useRef<
+    Record<string, { timestamp: number; price: number }[]>
+  >({});
+  const priceHistory1wRef = useRef<
+    Record<string, { timestamp: number; price: number }[]>
+  >({});
   const lastVolatilityTriggerRef = useRef<Record<string, number>>({});
   const peakPricesRef = useRef<Record<string, number>>({});
   const klineCacheRef = useRef<Record<string, { data: any[], lastFetch: number }>>({});
+  const klineMacroCacheRef = useRef<Record<string, { data: { timestamp: number; price: number }[], lastFetch: number }>>({});
 
   // Browser-native push notification dispatcher
   const dispatchBrowserNotification = (
@@ -2854,6 +2929,26 @@ export default function App() {
         const list4h = priceHistory4hRef.current[pair.symbol];
         list4h.push({ timestamp: now, price: pair.currentPrice });
         priceHistory4hRef.current[pair.symbol] = list4h.filter((item) => now - item.timestamp <= 14400000);
+
+        // 1-day rolling tail (kept alongside hydrated Binance 1d candles)
+        if (!priceHistory1dRef.current[pair.symbol]) {
+          priceHistory1dRef.current[pair.symbol] = [];
+        }
+        const list1d = priceHistory1dRef.current[pair.symbol];
+        if (list1d.length === 0 || now - list1d[list1d.length - 1].timestamp >= 300000) {
+          list1d.push({ timestamp: now, price: pair.currentPrice });
+          if (list1d.length > 90) priceHistory1dRef.current[pair.symbol] = list1d.slice(-90);
+        }
+
+        // 1-week rolling tail (kept alongside hydrated Binance 1w candles)
+        if (!priceHistory1wRef.current[pair.symbol]) {
+          priceHistory1wRef.current[pair.symbol] = [];
+        }
+        const list1w = priceHistory1wRef.current[pair.symbol];
+        if (list1w.length === 0 || now - list1w[list1w.length - 1].timestamp >= 1800000) {
+          list1w.push({ timestamp: now, price: pair.currentPrice });
+          if (list1w.length > 90) priceHistory1wRef.current[pair.symbol] = list1w.slice(-90);
+        }
 
         // Look for a point in filtered where price has changed by >= 2.0%
         if (filtered.length < 2) return;
@@ -3237,6 +3332,55 @@ export default function App() {
       clearInterval(klineTimer);
     };
   }, [serializedSymbols]);
+
+  // Hydrate real 1d / 1w klines from Binance gateway when user selects daily or weekly timeframe
+  const hydrateMacroKlines = useCallback(async (tf: "1d" | "1w") => {
+    const currentPairs = pairsRef.current;
+    if (!currentPairs || currentPairs.length === 0) return;
+    const ttlMs = tf === "1d" ? 300000 : 900000;
+    const targetRef = tf === "1d" ? priceHistory1dRef : priceHistory1wRef;
+    const stepMs = tf === "1d" ? 86400000 : 604800000;
+
+    await Promise.all(
+      currentPairs.slice(0, 12).map(async (pair) => {
+        try {
+          const cacheKey = `${pair.symbol}_${tf}`;
+          const cached = klineMacroCacheRef.current[cacheKey];
+          if (cached && Date.now() - cached.lastFetch < ttlMs && cached.data.length >= 5) {
+            targetRef.current[pair.symbol] = cached.data;
+            return;
+          }
+          const kResp = await fetch(
+            `/api/gateway/klines?symbol=${encodeURIComponent(pair.symbol)}&interval=${tf}&limit=45&market=futures`
+          );
+          if (!kResp.ok) return;
+          const rawK = await kResp.json();
+          if (!Array.isArray(rawK) || rawK.length === 0) return;
+          const now = Date.now();
+          const series = rawK
+            .map((k: any, i: number) => ({
+              timestamp: Number(k?.time ?? k?.[0]) || (now - (rawK.length - i) * stepMs),
+              price: parseFloat(k?.close ?? k?.[4] ?? 0),
+            }))
+            .filter((pt) => Number.isFinite(pt.price) && pt.price > 0);
+          if (series.length >= 2) {
+            targetRef.current[pair.symbol] = series;
+            klineMacroCacheRef.current[cacheKey] = { data: series, lastFetch: Date.now() };
+          }
+        } catch {
+          // Safe skip per symbol
+        }
+      })
+    );
+  }, []);
+
+  useEffect(() => {
+    if (reboundRadarTimeframe === "1d" || reboundRadarTimeframe === "1w") {
+      hydrateMacroKlines(reboundRadarTimeframe);
+      const timer = setInterval(() => hydrateMacroKlines(reboundRadarTimeframe), reboundRadarTimeframe === "1d" ? 300000 : 900000);
+      return () => clearInterval(timer);
+    }
+  }, [reboundRadarTimeframe, serializedSymbols, hydrateMacroKlines]);
 
   // Fake price fluctuations removed because we now have reliable websocket data
 
@@ -5084,6 +5228,7 @@ export default function App() {
 
         lastScannedTradeTimeRef.current = nowMs;
 
+        const watchHorizon = classifyOpportunityHorizon(undefined, bestCandidate.rsi, tradingHorizonRef.current);
         try {
           await handleAddNewOrder({
             symbol: coin.symbol,
@@ -5097,8 +5242,8 @@ export default function App() {
             isFutures: true,
             stopLoss: bestCandidate.decision.stopLossRef,
             takeProfit: bestCandidate.decision.takeProfitRef,
-            aiReasonAr: `${reasonAr} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
-            aiReasonEn: `${reasonEn} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
+            aiReasonAr: `[${watchHorizon.labelAr}] ${reasonAr} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
+            aiReasonEn: `[${watchHorizon.labelEn}] ${reasonEn} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
           });
 
           handleTriggerToast({
@@ -5107,8 +5252,12 @@ export default function App() {
             botType: "GRID",
             symbol: coin.symbol,
             timestamp: Date.now(),
-            aiExplanationAr: `🔍 [مستكشف الصفقات] تم فتح صفقة ${tradeDirectionAr} لـ ${coin.symbol} | التقييم: ${bestCandidate.confidenceScore}/100 | الرافعة: ${dynamicLeverage}x | وقف الخسارة الآلي: $${bestCandidate.decision.stopLossRef} | الهامش: $${sizeInUsdt.toFixed(2)} USDT`,
-            aiExplanationEn: `🔍 [Watchlist Scanner] Opened ${tradeDirectionEn} on ${coin.symbol} | Score: ${bestCandidate.confidenceScore}/100 | Leverage: ${dynamicLeverage}x | Auto SL: $${bestCandidate.decision.stopLossRef} | Margin: $${sizeInUsdt.toFixed(2)} USDT`,
+            horizon: watchHorizon.id,
+            horizonLabelAr: watchHorizon.labelAr,
+            horizonLabelEn: watchHorizon.labelEn,
+            timeframe: watchHorizon.timeframeTag,
+            aiExplanationAr: `🔍 [مستكشف الصفقات • ${watchHorizon.labelAr}] تم فتح صفقة ${tradeDirectionAr} لـ ${coin.symbol} | التقييم: ${bestCandidate.confidenceScore}/100 | الرافعة: ${dynamicLeverage}x | وقف الخسارة الآلي: $${bestCandidate.decision.stopLossRef} | الهامش: $${sizeInUsdt.toFixed(2)} USDT`,
+            aiExplanationEn: `🔍 [Watchlist Scanner • ${watchHorizon.labelEn}] Opened ${tradeDirectionEn} on ${coin.symbol} | Score: ${bestCandidate.confidenceScore}/100 | Leverage: ${dynamicLeverage}x | Auto SL: $${bestCandidate.decision.stopLossRef} | Margin: $${sizeInUsdt.toFixed(2)} USDT`,
           });
         } catch (err: any) {
           console.warn("Watchlist scanner auto order failed:", err.message || err);
@@ -5167,6 +5316,8 @@ export default function App() {
           if (currentTimeframe === "1h") hist = priceHistory1hRef.current[coin.symbol] || [];
           if (currentTimeframe === "2h") hist = priceHistory2hRef.current[coin.symbol] || [];
           if (currentTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
+          if (currentTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
+          if (currentTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
           
           if (hist.length < 2) return best;
           const pCurrent = coin.currentPrice;
@@ -5199,24 +5350,34 @@ export default function App() {
         if (bestCandidate) {
           const typeAr = bestCandidate.type === "BULLISH" ? "صعودي (ارتداد من القاع)" : "هبوطي (ارتداد من القمة)";
           const typeEn = bestCandidate.type === "BULLISH" ? "Bullish (Rebound from Bottom)" : "Bearish (Rejection from Top)";
+          const radarHorizon = classifyOpportunityHorizon(currentTimeframe, undefined, tradingHorizonRef.current);
           
           logsToBatch.push({
             id: `radar-sum-${now}`,
             timestamp: now,
             symbol: bestCandidate.symbol,
             type: "INFO",
-            msgAr: `🔎 [رادار الارتداد - ${currentTimeframe}] أفضل فرصة حالية: ${bestCandidate.symbol}\n📈 الاتجاه: ${typeAr}\n🛡️ الثقة: ${bestCandidate.confidence}%`,
-            msgEn: `🔎 [Rebound Radar - ${currentTimeframe}] Best current candidate: ${bestCandidate.symbol}\n📈 Direction: ${typeEn}\n🛡️ Confidence: ${bestCandidate.confidence}%`
+            horizon: radarHorizon.id,
+            horizonLabelAr: radarHorizon.labelAr,
+            horizonLabelEn: radarHorizon.labelEn,
+            timeframe: currentTimeframe,
+            msgAr: `🔎 [رادار الارتداد - ${currentTimeframe} • ${radarHorizon.labelAr}] أفضل فرصة حالية: ${bestCandidate.symbol}\n⏳ المدى: ${radarHorizon.labelAr}\n📈 الاتجاه: ${typeAr}\n🛡️ الثقة: ${bestCandidate.confidence}%`,
+            msgEn: `🔎 [Rebound Radar - ${currentTimeframe} • ${radarHorizon.labelEn}] Best current candidate: ${bestCandidate.symbol}\n⏳ Horizon: ${radarHorizon.labelEn}\n📈 Direction: ${typeEn}\n🛡️ Confidence: ${bestCandidate.confidence}%`
           });
           
           if (bestCandidate.confidence > 55) {
             handleTriggerToast({
               id: Date.now().toString(),
+              botId: "rebound-radar",
               symbol: bestCandidate.symbol,
               timestamp: Date.now(),
               isMilestone: true,
-              aiExplanationAr: `🔎 [رادار الارتدادات] أفضل فرصة: ${bestCandidate.symbol} (${typeAr}) بثقة ${bestCandidate.confidence}%`,
-              aiExplanationEn: `🔎 [Rebound Radar] Best opportunity: ${bestCandidate.symbol} (${typeEn}) with ${bestCandidate.confidence}% confidence`,
+              horizon: radarHorizon.id,
+              horizonLabelAr: radarHorizon.labelAr,
+              horizonLabelEn: radarHorizon.labelEn,
+              timeframe: currentTimeframe,
+              aiExplanationAr: `🔎 [رادار الارتدادات • ${radarHorizon.labelAr} (${currentTimeframe})] أفضل فرصة: ${bestCandidate.symbol} (${typeAr}) بثقة ${bestCandidate.confidence}%`,
+              aiExplanationEn: `🔎 [Rebound Radar • ${radarHorizon.labelEn} (${currentTimeframe})] Best opportunity: ${bestCandidate.symbol} (${typeEn}) with ${bestCandidate.confidence}% confidence`,
             });
           }
           
@@ -5239,6 +5400,8 @@ export default function App() {
         if (currentTimeframe === "1h") selectedHist = priceHistory1hRef.current[coin.symbol] || [];
         if (currentTimeframe === "2h") selectedHist = priceHistory2hRef.current[coin.symbol] || [];
         if (currentTimeframe === "4h") selectedHist = priceHistory4hRef.current[coin.symbol] || [];
+        if (currentTimeframe === "1d") selectedHist = priceHistory1dRef.current[coin.symbol] || [];
+        if (currentTimeframe === "1w") selectedHist = priceHistory1wRef.current[coin.symbol] || [];
         
         const hist15m = priceHistory15mRef.current[coin.symbol] || [];
         if (selectedHist.length < 2 && hist15m.length < 2) continue;
@@ -5326,14 +5489,19 @@ export default function App() {
           currentActiveCount++;
 
           const label = decision.score >= 95 ? "استثنائية" : decision.score >= 85 ? "قوية" : "عادية";
+          const aiHorizon = classifyOpportunityHorizon(currentTimeframe, derived.rsi, tradingHorizonRef.current);
 
           logsToBatch.push({
             id: `log-${now}-${Math.random()}`,
             timestamp: now,
             symbol: coin.symbol,
             type: "SUCCESS",
-            msgAr: `⚡ [المحرك الذكي - ${label}] تم تنفيذ ${decision.action === 'BUY' ? 'شراء' : 'بيع'} للعملة ${coin.symbol}! الثقة: ${decision.score}%. السبب: ${decision.reasons.join(', ')}`,
-            msgEn: `⚡ [AI Engine - ${label}] Executed ${decision.action} on ${coin.symbol}! Confidence: ${decision.score}%. Reasons: ${decision.reasons.join(', ')}`,
+            horizon: aiHorizon.id,
+            horizonLabelAr: aiHorizon.labelAr,
+            horizonLabelEn: aiHorizon.labelEn,
+            timeframe: currentTimeframe,
+            msgAr: `⚡ [المحرك الذكي - ${label} • ${aiHorizon.labelAr}] تم تنفيذ ${decision.action === 'BUY' ? 'شراء' : 'بيع'} للعملة ${coin.symbol}! الثقة: ${decision.score}%. السبب: ${decision.reasons.join(', ')}`,
+            msgEn: `⚡ [AI Engine - ${label} • ${aiHorizon.labelEn}] Executed ${decision.action} on ${coin.symbol}! Confidence: ${decision.score}%. Reasons: ${decision.reasons.join(', ')}`,
             rsi5m: decision.score,
             rsi15m: decision.confidence,
             price: coin.currentPrice,
@@ -5348,13 +5516,17 @@ export default function App() {
             symbol: coin.symbol,
             profit: 0,
             timestamp: now,
+            horizon: aiHorizon.id,
+            horizonLabelAr: aiHorizon.labelAr,
+            horizonLabelEn: aiHorizon.labelEn,
+            timeframe: currentTimeframe,
             isVolatilityWarning: decision.score >= 90,
-            aiExplanationAr: `🤖 [محرك القرار الذكي] 
+            aiExplanationAr: `🤖 [محرك القرار الذكي • ${aiHorizon.labelAr} (${currentTimeframe})] 
 ${decision.aiCommentaryAr}
 
 الأسباب:
 ${decision.reasons.map(r => '• '+r).join('\n')}`,
-            aiExplanationEn: `🤖 [Smart Decision Engine] 
+            aiExplanationEn: `🤖 [Smart Decision Engine • ${aiHorizon.labelEn} (${currentTimeframe})] 
 ${decision.aiCommentaryEn}
 
 Reasons:
@@ -6099,6 +6271,25 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
         className="flex-1 max-w-7xl w-full mx-auto p-4 md:p-6"
         id="primary-view-container"
       >
+        {/* Global Smart Trading Horizon Switcher (Always visible on trading & AI tabs) */}
+        {(activeTab === "spot" ||
+          activeTab === "bots" ||
+          activeTab === "backtest" ||
+          activeTab === "futures" ||
+          activeTab === "ai") && (
+          <div className="mb-4">
+            <TradingHorizonControl
+              lang={lang}
+              horizon={tradingHorizon}
+              onChangeHorizon={setTradingHorizon}
+              overrides={horizonOverrides}
+              onChangeOverrides={setHorizonOverrides}
+              activePair={activePair}
+              variant="compact"
+            />
+          </div>
+        )}
+
         {/* Trading pair fast select strip (Visible in relevant screens) */}
         {(activeTab === "spot" ||
           activeTab === "bots" ||
@@ -6230,10 +6421,15 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                     <option value="1h">{lang === "ar" ? "1 ساعة" : "1h"}</option>
                     <option value="2h">{lang === "ar" ? "2 ساعة" : "2h"}</option>
                     <option value="4h">{lang === "ar" ? "4 ساعات" : "4h"}</option>
+                    <option value="1d">{lang === "ar" ? "يومي (1D)" : "1D (Daily)"}</option>
+                    <option value="1w">{lang === "ar" ? "أسبوعي (1W)" : "1W (Weekly)"}</option>
                   </select>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={async () => {
+                      if (reboundRadarTimeframe === "1d" || reboundRadarTimeframe === "1w") {
+                        await hydrateMacroKlines(reboundRadarTimeframe);
+                      }
                       const bestCoin = pairs.reduce((best, coin) => {
                         let hist = priceHistory5mRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
@@ -6242,6 +6438,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                         if (reboundRadarTimeframe === "1h") hist = priceHistory1hRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "2h") hist = priceHistory2hRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
+                        if (reboundRadarTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
+                        if (reboundRadarTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
                         
                         if (hist.length < 2) return best;
                         const pCurrent = coin.currentPrice;
@@ -6281,23 +6479,33 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                         const now = Date.now();
                         const typeAr = bestCoin.type === "BULLISH" ? "صعودي (ارتداد من القاع)" : "هبوطي (ارتداد من القمة)";
                         const typeEn = bestCoin.type === "BULLISH" ? "Bullish (Rebound from Bottom)" : "Bearish (Rejection from Top)";
+                        const scanHorizon = classifyOpportunityHorizon(reboundRadarTimeframe, undefined, tradingHorizonRef.current);
                         
                         setQuickScalpScannerLog(prev => [{
                           id: `log-${now}-${Math.random()}`,
                           timestamp: now,
                           symbol: bestCoin.symbol,
                           type: "INFO",
-                          msgAr: `🔎 [أفضل فرصة - ${reboundRadarTimeframe}] تم العثور على ${bestCoin.symbol} كأفضل مرشح!\n📈 نوع الارتداد: ${typeAr}\n🛡️ نسبة الثقة: ${bestCoin.confidence}%`,
-                          msgEn: `🔎 [Best Opportunity - ${reboundRadarTimeframe}] ${bestCoin.symbol} identified as best candidate!\n📈 Rebound Type: ${typeEn}\n🛡️ Confidence: ${bestCoin.confidence}%`
+                          horizon: scanHorizon.id,
+                          horizonLabelAr: scanHorizon.labelAr,
+                          horizonLabelEn: scanHorizon.labelEn,
+                          timeframe: reboundRadarTimeframe,
+                          msgAr: `🔎 [أفضل فرصة - ${reboundRadarTimeframe} • ${scanHorizon.labelAr}] تم العثور على ${bestCoin.symbol} كأفضل مرشح!\n⏳ المدى الزمني: ${scanHorizon.labelAr}\n📈 نوع الارتداد: ${typeAr}\n🛡️ نسبة الثقة: ${bestCoin.confidence}%`,
+                          msgEn: `🔎 [Best Opportunity - ${reboundRadarTimeframe} • ${scanHorizon.labelEn}] ${bestCoin.symbol} identified as best candidate!\n⏳ Horizon: ${scanHorizon.labelEn}\n📈 Rebound Type: ${typeEn}\n🛡️ Confidence: ${bestCoin.confidence}%`
                         }, ...prev]);
                         
                         handleTriggerToast({
                           id: Date.now().toString(),
+                          botId: "rebound-radar",
                           symbol: bestCoin.symbol,
                           timestamp: Date.now(),
                           isMilestone: true,
-                          aiExplanationAr: `🔎 [رادار الارتدادات] أفضل فرصة: ${bestCoin.symbol} (${typeAr}) بثقة ${bestCoin.confidence}%`,
-                          aiExplanationEn: `🔎 [Rebound Radar] Best opportunity: ${bestCoin.symbol} (${typeEn}) with ${bestCoin.confidence}% confidence`,
+                          horizon: scanHorizon.id,
+                          horizonLabelAr: scanHorizon.labelAr,
+                          horizonLabelEn: scanHorizon.labelEn,
+                          timeframe: reboundRadarTimeframe,
+                          aiExplanationAr: `🔎 [رادار الارتدادات • ${scanHorizon.labelAr} (${reboundRadarTimeframe})] أفضل فرصة: ${bestCoin.symbol} (${typeAr}) بثقة ${bestCoin.confidence}%`,
+                          aiExplanationEn: `🔎 [Rebound Radar • ${scanHorizon.labelEn} (${reboundRadarTimeframe})] Best opportunity: ${bestCoin.symbol} (${typeEn}) with ${bestCoin.confidence}% confidence`,
                         });
                       }
                     }}
@@ -6424,6 +6632,15 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                             <span className={`text-[9.5px] font-black px-1 py-0.5 rounded ${typeColor} shrink-0`}>
                               {typeLabel}
                             </span>
+                            {log.horizon && HORIZON_PROFILES[log.horizon as TradingHorizon] && (() => {
+                              const hs = getHorizonBadgeClasses(log.horizon as TradingHorizon);
+                              const hp = HORIZON_PROFILES[log.horizon as TradingHorizon];
+                              return (
+                                <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded border shrink-0 ${hs.badgeClass}`}>
+                                  {lang === "ar" ? (log.horizonLabelAr || hp.shortLabelAr) : (log.horizonLabelEn || hp.labelEn)}
+                                </span>
+                              );
+                            })()}
                             {log.symbol !== "SYSTEM" && (
                               <span className="text-indigo-400 font-bold shrink-0">{log.symbol}</span>
                             )}
@@ -6914,6 +7131,10 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 onResumeAllBots={handleResumeAllBots}
                 onUpdateBotConfig={handleUpdateBotConfig}
                 onSelectPair={handleSelectPairBySymbol}
+                tradingHorizon={tradingHorizon}
+                onChangeTradingHorizon={setTradingHorizon}
+                horizonOverrides={horizonOverrides}
+                onChangeHorizonOverrides={setHorizonOverrides}
               />
             )}
           </div>
@@ -7010,7 +7231,15 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             />
           )}
 
-          {activeTab === "ai" && <AIAnalyst lang={lang} activeBots={activeBots} allPairs={pairs} />}
+          {activeTab === "ai" && (
+            <AIAnalyst
+              lang={lang}
+              activeBots={activeBots}
+              allPairs={pairs}
+              tradingHorizon={tradingHorizon}
+              horizonOverrides={horizonOverrides}
+            />
+          )}
 
           
           <div className={activeTab === "whales" ? "block" : "hidden"}>

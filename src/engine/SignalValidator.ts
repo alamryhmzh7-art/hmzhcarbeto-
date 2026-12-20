@@ -1,6 +1,7 @@
 import { EngineInputs } from './types';
 import { checkTradeEntry } from './TradeExecution';
 import { deriveMarketMetrics, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard } from './indicators';
+import { resolveEffectiveHorizonProfile } from './horizonProfiles';
 
 export function validateSignal(inputs: EngineInputs, score: number, direction: string): { passed: boolean, reason: string | null } {
   const pCurrent = inputs.currentPrice;
@@ -8,9 +9,11 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     return { passed: false, reason: 'Invalid market price' };
   }
 
+  const horizonProfile = resolveEffectiveHorizonProfile(inputs.horizon || 'SHORT_TERM');
   const { rsi, whaleActivity: whaleAct, prices15m: p15m } = deriveMarketMetrics(inputs);
   const rebound = detectFirstCandleRebound(inputs);
-  const isFirstCandleMatch = rebound.isFirstCandle && rebound.signal === direction;
+  const isFirstCandleMatch =
+    inputs.horizon !== 'LONG_TERM' && rebound.isFirstCandle && rebound.signal === direction;
 
   // 1. Multi-Timeframe Trend Filter (1H + 15M EMA alignment)
   if (direction === 'BUY' || direction === 'SELL') {
@@ -26,15 +29,15 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     }
   }
 
-  // 1.5 Volatility Filter
+  // 1.5 Horizon-aware Volatility Filter
   if (p15m.length >= 20) {
     const last20 = p15m.slice(-20);
     const mean = last20.reduce((a, b) => a + b, 0) / 20;
     const stdDev = Math.sqrt(last20.reduce((s, x) => s + Math.pow(x - mean, 2), 0) / 20);
     const bandwidth = mean > 0 ? ((4 * stdDev) / mean) * 100 : 0;
 
-    if (bandwidth < 0.35) {
-      return { passed: false, reason: `Volatility Filter: Market too flat/sideways (Bandwidth ${bandwidth.toFixed(2)}% < 0.35%)` };
+    if (bandwidth < horizonProfile.filters.minBandwidthPct * 0.85) {
+      return { passed: false, reason: `Volatility Filter (${horizonProfile.id}): Market too flat/sideways (Bandwidth ${bandwidth.toFixed(2)}%)` };
     }
   }
 
@@ -42,41 +45,41 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     return { passed: false, reason: "Insufficient Liquidity/Volume" };
   }
 
-  // 2. High-Conviction Score Threshold (>= 80)
-  if (score < 80) {
-    return { passed: false, reason: `Score too low (${score}/100). Requires high-conviction alignment (>= 80)` };
+  // 2. Horizon-specific Conviction Score Threshold
+  const minScore = horizonProfile.filters.minScore;
+  if (score < minScore) {
+    return { passed: false, reason: `Score too low (${score}/100) for ${horizonProfile.id}. Requires >= ${minScore}` };
   }
 
-  // 3. Strict Momentum & Anti-Overbought / Anti-Oversold RSI Filter
+  // 3. Horizon-specific Momentum & Anti-Overbought / Anti-Oversold RSI Filter
   if (direction === 'BUY') {
-    // Never buy in overbought conditions even if a 5m micro-bounce fires
-    if (rsi > 59) {
+    if (rsi > horizonProfile.filters.buyRsiMax) {
       return {
         passed: false,
-        reason: `Overbought Guard: 15m RSI (${rsi.toFixed(1)}) is overextended (> 59) — BUY blocked`
+        reason: `Overbought Guard (${horizonProfile.id}): RSI (${rsi.toFixed(1)}) > ${horizonProfile.filters.buyRsiMax} — BUY blocked`
       };
     }
-    const isOversold = rsi <= 45;
-    const isSweetSpot = rsi >= 47 && rsi <= 58;
+    const isOversold = rsi <= Math.max(40, horizonProfile.filters.buyRsiMax - 12);
+    const isSweetSpot = rsi >= Math.min(47, horizonProfile.filters.buyRsiMin + 12) && rsi <= horizonProfile.filters.buyRsiMax;
     if (!isOversold && !isSweetSpot && !isFirstCandleMatch) {
       return {
         passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe BUY rebound zone (<= 45 or 47–58)`
+        reason: `Momentum Filter (${horizonProfile.id}): RSI (${rsi.toFixed(1)}) outside safe BUY zone (<= ${horizonProfile.filters.buyRsiMax})`
       };
     }
   } else if (direction === 'SELL') {
-    if (rsi < 41) {
+    if (rsi < horizonProfile.filters.sellRsiMin) {
       return {
         passed: false,
-        reason: `Oversold Guard: 15m RSI (${rsi.toFixed(1)}) is oversold (< 41) — SELL blocked`
+        reason: `Oversold Guard (${horizonProfile.id}): RSI (${rsi.toFixed(1)}) < ${horizonProfile.filters.sellRsiMin} — SELL blocked`
       };
     }
-    const isOverbought = rsi >= 55;
-    const isSweetSpot = rsi >= 42 && rsi <= 53;
+    const isOverbought = rsi >= Math.min(60, horizonProfile.filters.sellRsiMin + 12);
+    const isSweetSpot = rsi >= horizonProfile.filters.sellRsiMin && rsi <= Math.max(53, horizonProfile.filters.sellRsiMax - 12);
     if (!isOverbought && !isSweetSpot && !isFirstCandleMatch) {
       return {
         passed: false,
-        reason: `Momentum Filter: RSI (${rsi.toFixed(1)}) outside safe SELL rejection zone (>= 55 or 42–53)`
+        reason: `Momentum Filter (${horizonProfile.id}): RSI (${rsi.toFixed(1)}) outside safe SELL zone (>= ${horizonProfile.filters.sellRsiMin})`
       };
     }
   }

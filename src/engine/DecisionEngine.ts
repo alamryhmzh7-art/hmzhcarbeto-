@@ -21,7 +21,7 @@ export function evaluateTradeDecision(inputs: EngineInputs): DecisionResult {
   // 2. Risk Management
   // Assume a default volatility estimate based on 24h change, capped between 1% and 5%
   const estimatedVolatility = Math.max(1, Math.min(Math.abs(inputs.change24h) / 4 || 2, 5));
-  const risk = evaluateRisk(inputs.currentPrice, direction, estimatedVolatility);
+  const risk = evaluateRisk(inputs.currentPrice, direction, estimatedVolatility, inputs.horizon || 'SHORT_TERM');
 
   if (!risk.passed) {
     reasons.push(`Risk/Reward ratio too low (${risk.rr.toFixed(2)}). Rejected by Risk Manager.`);

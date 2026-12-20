@@ -19,6 +19,7 @@ export interface EngineInputs {
   whaleActivity?: number; // 0 to 100
   btcCorrelation?: number; // -1 to 1
   btcTrend?: 'UP' | 'DOWN' | 'SIDEWAYS';
+  horizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
 }
 
 export interface DecisionResult {

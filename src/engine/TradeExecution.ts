@@ -1,5 +1,6 @@
 import { EngineInputs } from './types';
 import { deriveMarketMetrics, calculateEma, detectFirstCandleRebound } from './indicators';
+import { resolveEffectiveHorizonProfile } from './horizonProfiles';
 
 /**
  * Validates a trade entry using multi-timeframe EMA alignment (1h + 15m)
@@ -10,21 +11,25 @@ export function checkTradeEntry(
   direction: 'BUY' | 'SELL' | 'NEUTRAL'
 ): { passed: boolean; reason: string | null; ema200: number } {
   const pCurrent = inputs.currentPrice;
+  const horizonProfile = resolveEffectiveHorizonProfile(inputs.horizon || 'SHORT_TERM');
+  const antiChaseMultUp = 1 + horizonProfile.filters.antiChaseMaxPct / 100;
+  const antiChaseMultDown = 1 - horizonProfile.filters.antiChaseMaxPct / 100;
   const { prices15m: p15m, rsi } = deriveMarketMetrics(inputs);
   const rebound = detectFirstCandleRebound(inputs);
-  const isFirstCandleMatch = rebound.isFirstCandle && rebound.signal === direction;
+  const isFirstCandleMatch =
+    inputs.horizon !== 'LONG_TERM' && rebound.isFirstCandle && rebound.signal === direction;
 
-  if (direction === 'BUY' && inputs.btcTrend === 'DOWN' && !(isFirstCandleMatch && rsi <= 36)) {
+  if (direction === 'BUY' && inputs.btcTrend === 'DOWN' && !(isFirstCandleMatch && rsi <= 36 && inputs.horizon === 'SHORT_TERM')) {
     return {
       passed: false,
-      reason: 'BTC Regime Guard: Blocking LONG entries while BTC trend is bearish',
+      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking LONG entries while BTC trend is bearish`,
       ema200: pCurrent
     };
   }
-  if (direction === 'SELL' && inputs.btcTrend === 'UP' && !(isFirstCandleMatch && rsi >= 64)) {
+  if (direction === 'SELL' && inputs.btcTrend === 'UP' && !(isFirstCandleMatch && rsi >= 64 && inputs.horizon === 'SHORT_TERM')) {
     return {
       passed: false,
-      reason: 'BTC Regime Guard: Blocking SHORT entries while BTC trend is bullish',
+      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking SHORT entries while BTC trend is bullish`,
       ema200: pCurrent
     };
   }
@@ -43,16 +48,14 @@ export function checkTradeEntry(
   const ema21_1h = p1h.length >= 21 ? calculateEma(p1h, 21) : undefined;
 
   if (direction === 'BUY') {
-    // Anti-Chasing Guard: never buy already extended pumps >0.9% above 15m EMA21
-    if (ema21_15m !== undefined && pCurrent > ema21_15m * 1.009) {
+    if (ema21_15m !== undefined && pCurrent > ema21_15m * antiChaseMultUp) {
       return {
         passed: false,
-        reason: `Anti-Chase Guard: Price ($${pCurrent.toFixed(4)}) already stretched >0.9% above 15m EMA21 ($${ema21_15m.toFixed(4)})`,
+        reason: `Anti-Chase Guard (${horizonProfile.id}): Price ($${pCurrent.toFixed(4)}) stretched >${horizonProfile.filters.antiChaseMaxPct}% above EMA21 ($${ema21_15m.toFixed(4)})`,
         ema200
       };
     }
 
-    // Standard entries must clear 15m EMA9; First-Candle Rebound is allowed right on Candle #1
     if (!isFirstCandleMatch && ema9_15m !== undefined && pCurrent < ema9_15m * 0.999) {
       return {
         passed: false,
@@ -68,10 +71,10 @@ export function checkTradeEntry(
         ema21_15m !== undefined &&
         pCurrent > ema9_15m * 1.0005 &&
         ema9_15m > ema21_15m;
-      if (belowBoth1h && !flipped15mBullish) {
+      if (belowBoth1h && (!flipped15mBullish || inputs.horizon === 'LONG_TERM')) {
         return {
           passed: false,
-          reason: `1H Trend Guard: Price ($${pCurrent.toFixed(4)}) is below 1H EMA9/EMA21 without confirmed 15m reversal`,
+          reason: `1H Trend Guard (${horizonProfile.id}): Price ($${pCurrent.toFixed(4)}) is below 1H EMA9/EMA21`,
           ema200
         };
       }
@@ -79,11 +82,10 @@ export function checkTradeEntry(
   }
 
   if (direction === 'SELL') {
-    // Anti-Chasing Guard: never short already extended dumps >0.9% below 15m EMA21
-    if (ema21_15m !== undefined && pCurrent < ema21_15m * 0.991) {
+    if (ema21_15m !== undefined && pCurrent < ema21_15m * antiChaseMultDown) {
       return {
         passed: false,
-        reason: `Anti-Chase Guard: Price ($${pCurrent.toFixed(4)}) already stretched >0.9% below 15m EMA21 ($${ema21_15m.toFixed(4)})`,
+        reason: `Anti-Chase Guard (${horizonProfile.id}): Price ($${pCurrent.toFixed(4)}) stretched >${horizonProfile.filters.antiChaseMaxPct}% below EMA21 ($${ema21_15m.toFixed(4)})`,
         ema200
       };
     }

@@ -6,7 +6,8 @@
 import React, { useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { ToastNotification } from '../types';
-import { X, Zap, Sparkles, TrendingUp, BellRing, ArrowUp, ArrowDown, Grid, RefreshCw, AlertTriangle, BrainCircuit } from 'lucide-react';
+import { getHorizonBadgeClasses, HORIZON_PROFILES } from '../engine';
+import { X, Zap, Sparkles, TrendingUp, BellRing, ArrowUp, ArrowDown, Grid, RefreshCw, AlertTriangle, BrainCircuit, Clock } from 'lucide-react';
 
 interface ToastListProps {
   lang: 'ar' | 'en';
@@ -77,6 +78,10 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
     ? "bg-indigo-500 animate-pulse"
     : "bg-emerald-500/80";
 
+  const isScannerAlert = toast.botId === 'sweep-scanner-bot' || toast.botId === 'rebound-radar' || toast.botId === 'decision-engine';
+  const horizonInfo = toast.horizon ? HORIZON_PROFILES[toast.horizon] : null;
+  const horizonStyles = toast.horizon ? getHorizonBadgeClasses(toast.horizon) : null;
+
   return (
     <motion.div
       layout
@@ -118,17 +123,19 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
 
         {/* Content text block */}
         <div className="flex-1 space-y-1">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wide font-sans">
               {isVolatilityWarning
                 ? (lang === 'ar' ? '⚠️ تحذير تقلب ذكي (AI)' : '⚠️ Smart Volatility Alert (AI)')
                 : isPriceAlert 
                 ? (lang === 'ar' ? 'تنبيه السوق المستهدف!' : 'Target Threshold Hit!') 
+                : isScannerAlert
+                ? (lang === 'ar' ? '🔎 تنبيه ماسح الفرص!' : '🔎 Opportunity Scanner Alert!')
                 : toast.isMilestone
                 ? (lang === 'ar' ? '🚀 إنجاز استثنائي للبوت!' : '🚀 Bot milestone achieved!')
                 : (lang === 'ar' ? 'تمت صفقة موازنة آمنة!' : 'Arbitrage Trade Filled!')}
             </span>
-            <span className="text-[9px] font-mono text-slate-500">
+            <span className="text-[9px] font-mono text-slate-500 shrink-0">
               {new Date(toast.timestamp).toLocaleTimeString(lang === 'ar' ? 'ar-EG' : 'en-US', {
                 hour: '2-digit',
                 minute: '2-digit',
@@ -137,11 +144,32 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
             </span>
           </div>
 
+          {horizonInfo && horizonStyles && (
+            <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold tracking-wide ${horizonStyles.badgeClass}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${horizonStyles.dotClass}`} />
+                <Clock className="w-2.5 h-2.5 shrink-0 opacity-80" />
+                {lang === 'ar'
+                  ? (toast.horizonLabelAr || horizonInfo.shortLabelAr)
+                  : (toast.horizonLabelEn || horizonInfo.labelEn)}
+              </span>
+              {toast.timeframe && (
+                <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded border border-slate-700/80 bg-slate-950/70 text-slate-300">
+                  {toast.timeframe.toUpperCase()}
+                </span>
+              )}
+            </div>
+          )}
+
           <h4 className="text-xs font-bold text-white leading-snug">
             {isVolatilityWarning
               ? (lang === 'ar' ? 'حركة أسعار حادة مفاجئة (تنبيه ذكي)' : 'Sudden Sharp Volatility Event')
               : isPriceAlert 
               ? (lang === 'ar' ? 'تنبيه مراقبة سعر فوري' : botName) 
+              : isScannerAlert
+              ? (lang === 'ar'
+                  ? `فرصة ${toast.symbol}${horizonInfo ? ` — ${toast.horizonLabelAr || horizonInfo.shortLabelAr}` : ''}`
+                  : `${toast.symbol} Opportunity${horizonInfo ? ` — ${toast.horizonLabelEn || horizonInfo.labelEn}` : ''}`)
               : toast.isMilestone
               ? (typeof toast.milestonePercentage === 'number' && Number.isFinite(toast.milestonePercentage)
                   ? (lang === 'ar'

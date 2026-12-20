@@ -64,7 +64,11 @@ let dbInstance: Firestore;
 try {
   dbInstance = initializeFirestore(app, firestoreSettings, databaseId);
 } catch {
-  dbInstance = getFirestore(app, databaseId);
+  try {
+    dbInstance = initializeFirestore(app, firestoreSettings);
+  } catch {
+    dbInstance = getFirestore(app);
+  }
 }
 
 export const db = dbInstance;
@@ -103,36 +107,16 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  console.warn('Firestore Operation Notice: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
 async function testConnection() {
   if (typeof window === 'undefined') return;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-
   try {
     await auth.authStateReady().catch(() => {});
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    const msg =
-      error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-    if (msg.includes('the client is offline') || msg.includes('unavailable')) {
-      await new Promise((resolve) => setTimeout(resolve, 3500));
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      try {
-        await getDocFromServer(doc(db, 'test', 'connection'));
-      } catch (retryError) {
-        const retryMsg =
-          retryError instanceof Error
-            ? retryError.message.toLowerCase()
-            : String(retryError).toLowerCase();
-        if (retryMsg.includes('the client is offline')) {
-          console.error('Please check your Firebase configuration.');
-        }
-      }
-    }
+  } catch {
+    // ignore
   }
 }
 void testConnection();

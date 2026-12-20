@@ -14,6 +14,12 @@ import {
 import { MarketPair, TradingBot } from '../types';
 import { SmartAdvisorVerdict } from '../utils/smartAdvisor';
 import { nativeApiFetch } from '../utils/nativeExchangeGateway';
+import {
+  TradingHorizon,
+  HorizonOverridesMap,
+  loadStoredTradingHorizon,
+  resolveEffectiveHorizonProfile,
+} from '../engine/horizonProfiles';
 
 interface ChatMessage {
   id: string;
@@ -26,9 +32,19 @@ interface AIAnalystProps {
   lang: 'ar' | 'en';
   activeBots?: TradingBot[];
   allPairs?: MarketPair[];
+  tradingHorizon?: TradingHorizon;
+  horizonOverrides?: HorizonOverridesMap;
 }
 
-export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAnalystProps) {
+export default function AIAnalyst({
+  lang,
+  activeBots = [],
+  allPairs = [],
+  tradingHorizon: propHorizon,
+  horizonOverrides,
+}: AIAnalystProps) {
+  const activeHorizon = propHorizon ?? loadStoredTradingHorizon();
+  const activeHorizonProfile = resolveEffectiveHorizonProfile(activeHorizon, horizonOverrides);
   const d = ARABIC_DICT;
 
   // Local chat items (persisted across app close/reopen)
@@ -42,15 +58,6 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
   };
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
-    try {
-      const saved = localStorage.getItem('almoharif_ai_messages');
-      const parsed = saved ? JSON.parse(saved) : null;
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.slice(-40);
-      }
-    } catch {
-      // ignore storage error
-    }
     return [defaultWelcomeMsg];
   });
 
@@ -86,14 +93,6 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
       // fallback
     });
   };
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('almoharif_ai_messages', JSON.stringify(messages.slice(-40)));
-    } catch {
-      // ignore storage quota
-    }
-  }, [messages]);
 
   useEffect(() => {
     requestAnimationFrame(() => {
@@ -293,6 +292,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             change24h: p.change24h,
             volatility: p.volatility,
           })),
+          tradingHorizon: activeHorizon,
+          horizonOverrides: horizonOverrides || {},
         }),
       });
 
@@ -621,8 +622,8 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
             type="button"
             onClick={() => {
               const reportPrompt = lang === 'ar'
-                ? `قم بتحليل تفصيلي لأداء الروبوتات خلال الـ 24 ساعة الماضية، وافحص زوج العملات ${inspectedPair.symbol} (السعر الحالي: $${inspectedPair.currentPrice.toLocaleString()}) بنسبة تقلّب تبلغ ${inspectedPair.volatility}%. اقترح نطاق دعم ومقاومة (Low: $${inspectedPair.low24h.toLocaleString()} / High: $${inspectedPair.high24h.toLocaleString()}) وأفضل نقطة دخول وإدارة مخاطر.`
-                : `Provide an automated tactical trading audit and inspect ${inspectedPair.symbol} (Current Price: $${inspectedPair.currentPrice.toLocaleString()}) with 24h volatility score of ${inspectedPair.volatility}%. Generate the recommended support/resistance boundary range (Low: $${inspectedPair.low24h.toLocaleString()} / High: $${inspectedPair.high24h.toLocaleString()}) and optimal risk thresholds.`;
+                ? `أعطني رداً مختصراً وشفافاً جداً عن زوج ${inspectedPair.symbol} (السعر: $${inspectedPair.currentPrice.toLocaleString()}) على مدى (${activeHorizonProfile.labelAr} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) كلام مختصر عن العملة، 2) هل بترتد أم لا؟ (مؤكد/مبدئي)، 3) على أي مدى الارتداد (قصير/متوسط/طويل)، 4) نطاق الدخول والأهداف TP1/TP2/TP3 ووقف الخسارة SL.`
+                : `Give a concise, transparent summary for ${inspectedPair.symbol} (Price: $${inspectedPair.currentPrice.toLocaleString()}) on (${activeHorizonProfile.labelEn} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) brief coin snapshot, 2) will it rebound? (confirmed/preliminary), 3) rebound horizon (short/medium/long), 4) entry zone, TP1/TP2/TP3, and SL.`;
               handleSubmitMessage(reportPrompt);
             }}
             disabled={loading}
@@ -630,9 +631,9 @@ export default function AIAnalyst({ lang, activeBots = [], allPairs = [] }: AIAn
           >
             <Sparkles className="w-3.5 h-3.5 text-yellow-300" />
             <span>
-              {lang === 'ar' 
-                ? `طلب تقرير الذكاء الاصطناعي الشامل لـ ${inspectedPair.symbol} ⚡` 
-                : `Generate Smart AI Volatility Report for ${inspectedPair.symbol} ⚡`}
+              {lang === 'ar'
+                ? `تقرير ${activeHorizonProfile.labelAr} الذكي لـ ${inspectedPair.symbol} ⚡`
+                : `${activeHorizonProfile.labelEn} AI Report for ${inspectedPair.symbol} ⚡`}
             </span>
           </button>
         </div>

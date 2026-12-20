@@ -13,6 +13,9 @@ import {
   detectFirstCandleRebound,
   evaluateRisk,
   EngineInputs,
+  computeHorizonTradePlan,
+  resolveEffectiveHorizonProfile,
+  normalizeTradingHorizon,
 } from '../engine/index';
 import { resolveCoinIntentFromPrompt } from './coinResolver';
 
@@ -1455,7 +1458,7 @@ export async function handleNativeApiRequest(
         return jsonResponse({ reply, nativeQuant: true });
       }
 
-      // B. Top Market Opportunities / Watchlist Ranking when asked for best coin / market scan
+      // B. Top Market Opportunities / Watchlist Ranking when asked for best coin / market scan (Real ATR + Horizon-aware)
       if (
         !resolvedCoin.symbol &&
         (lPrompt.includes('أفضل') ||
@@ -1469,6 +1472,8 @@ export async function handleNativeApiRequest(
           lPrompt.includes('compare') ||
           lPrompt.includes('ماسح'))
       ) {
+        const horizonId = normalizeTradingHorizon(body.tradingHorizon);
+        const hProfile = resolveEffectiveHorizonProfile(horizonId, body.horizonOverrides);
         const candidates = watchlistSummary.length > 0
           ? watchlistSummary.slice(0, 5)
           : ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT'].map((s) => ({ symbol: s, price: 0, change24h: 0, volatility: 2.5 }));
@@ -1476,58 +1481,82 @@ export async function handleNativeApiRequest(
         for (const item of candidates.slice(0, 3)) {
           const sym = String(item.symbol || 'BTC/USDT');
           try {
-            const k15 = await fetchPublicKlines(sym, '15m', 45, 'futures');
-            const c15 = k15.map((k: any) => parseFloat(k[4]) || 0).filter((v: number) => v > 0);
-            const lastP = c15[c15.length - 1] || Number(item.price) || 0;
+            const kRaw = await fetchPublicKlines(sym, hProfile.timeframes.primary, 50, 'futures');
+            const bars = kRaw
+              .map((k: any) => ({
+                open: parseFloat(k[1]) || 0,
+                high: parseFloat(k[2]) || 0,
+                low: parseFloat(k[3]) || 0,
+                price: parseFloat(k[4]) || 0,
+                volume: parseFloat(k[5]) || 0,
+              }))
+              .filter((b: any) => b.price > 0);
+            const closes = bars.map((b: any) => b.price);
+            const lastP = closes[closes.length - 1] || Number(item.price) || 0;
             if (lastP <= 0) continue;
-            const rsiVal = c15.length >= 15 ? (calculateWilderRsi(c15, 14) ?? 50) : 50;
-            const ema9v = c15.length >= 9 ? (calculateEma(c15, 9) ?? lastP) : lastP;
-            const ema21v = c15.length >= 21 ? (calculateEma(c15, 21) ?? lastP) : lastP;
+            const rsiVal = closes.length >= 15 ? (calculateWilderRsi(closes, 14) ?? 50) : 50;
+            const ema9v = closes.length >= 9 ? (calculateEma(closes, 9) ?? lastP) : lastP;
+            const ema21v = closes.length >= 21 ? (calculateEma(closes, 21) ?? lastP) : lastP;
 
-            const direction = rsiVal <= 42 || ema9v >= ema21v ? 'LONG (صعود)' : 'SHORT (هبوط)';
-            const timeframe = '4H / 15m';
-            const reboundType = rsiVal < 38 ? 'قصير إلى متوسط المدى (Short to Medium Term)' : 'قصير المدى (Short Term Rebound)';
-            const confirmationStatus = rsiVal < 42 || rsiVal > 58 ? 'مؤكد (Confirmed after candle close)' : 'مبدئي (Preliminary setup)';
+            const dir: 'LONG' | 'SHORT' = rsiVal <= 44 || ema9v >= ema21v ? 'LONG' : 'SHORT';
+            const plan = computeHorizonTradePlan({
+              horizon: horizonId,
+              direction: dir,
+              currentPrice: lastP,
+              bars,
+              leverage: hProfile.risk.recommendedLeverage,
+              overrides: body.horizonOverrides,
+              confirmationStatus: rsiVal < 42 || rsiVal > 58 ? 'CONFIRMED' : 'PRELIMINARY',
+            });
 
-            const entryMin = Number((lastP * 0.985).toPrecision(6));
-            const entryMax = Number((lastP * 1.002).toPrecision(6));
-            const tp1 = Number((lastP * 1.035).toPrecision(6));
-            const tp1Pct = '+3.5%';
-            const tp2 = Number((lastP * 1.075).toPrecision(6));
-            const tp2Pct = '+7.5%';
-            const tp3 = Number((lastP * 1.120).toPrecision(6));
-            const tp3Pct = '+12.0%';
-            const slPrice = Number((lastP * 0.960).toPrecision(6));
-            const slPct = '-4.0%';
+            const directionLabel = dir === 'LONG' ? 'LONG (صعود)' : 'SHORT (هبوط)';
+            const confirmLabel =
+              plan.confirmationStatus === 'CONFIRMED'
+                ? (lang === 'ar' ? 'مؤكد (بعد إغلاق الشمعة)' : 'CONFIRMED (Candle closed)')
+                : (lang === 'ar' ? 'مبدئي (انتظار إغلاق الشمعة)' : 'PRELIMINARY (Awaiting close)');
+            const atrNote = plan.atrSource === 'KLINE_ATR' ? `ATR ${plan.atrPct}%` : (lang === 'ar' ? `تقديري ${plan.atrPct}%` : `Est. ${plan.atrPct}%`);
+            const avgVol = bars.slice(-11, -1).reduce((s: number, b: any) => s + b.volume, 0) / Math.max(1, Math.min(10, bars.length - 1));
+            const lastVol = bars[bars.length - 1]?.volume || 0;
+            const volRatio = avgVol > 0 ? lastVol / avgVol : 1;
 
             const reasonList = [
-              lang === 'ar' ? 'ارتداد من منطقة دعم فرعية رئيسية اختُبرت سابقاً' : 'Bounce from tested local support zone',
-              lang === 'ar' ? `مؤشر القوة النسبية RSI عند ${rsiVal.toFixed(1)} مع إشارة تشبع وزخم ارتداد إيجابي` : `RSI at ${rsiVal.toFixed(1)} with bullish momentum divergence`,
-              lang === 'ar' ? 'ارتفاع ملحوظ في حجم التداول (Volume Spike) أعلى متوسط آخر 10 شمعات' : 'Volume spike above 10-candle moving average',
-              lang === 'ar' ? 'اختراق صاعد لخط الاتجاه الهابط قصير المدى مع استقرار فوق المتوسطات' : 'Breakout above short-term descending trendline'
+              lang === 'ar'
+                ? `قراءة RSI على فريم ${hProfile.timeframes.primary} عند ${rsiVal.toFixed(1)} (${rsiVal < 40 ? 'تشبع بيعي/ارتداد' : rsiVal > 60 ? 'تشبع شرائي/تصحيح' : 'زخم متوازن'})`
+                : `${hProfile.timeframes.primary} RSI at ${rsiVal.toFixed(1)}`,
+              lang === 'ar'
+                ? `متوسطات EMA9/EMA21: ${ema9v >= ema21v ? 'تقاطع صاعد داعم للشراء' : 'تقاطع هابط داعم للبيع'}`
+                : `EMA9/EMA21: ${ema9v >= ema21v ? 'Bullish alignment' : 'Bearish alignment'}`,
+              lang === 'ar'
+                ? `السيولة/الفوليوم: ${volRatio.toFixed(2)}× متوسط آخر 10 شمعات`
+                : `Volume: ${volRatio.toFixed(2)}x 10-candle avg`,
+              plan.support && plan.resistance
+                ? (lang === 'ar' ? `دعم مرجعي: $${plan.support} | مقاومة مرجعية: $${plan.resistance} (${atrNote})` : `S/R: $${plan.support} / $${plan.resistance} (${atrNote})`)
+                : (lang === 'ar' ? `تم حساب المستويات بناءً على التذبذب (${atrNote})` : `Levels calculated from volatility (${atrNote})`),
             ];
 
+            const reboundAnswerAr =
+              dir === 'LONG'
+                ? (rsiVal < 44 ? 'نعم — احتمال ارتداد صعودي' : 'ترقّب — ميل صعودي يحتاج تأكيد')
+                : (rsiVal > 58 ? 'لا — ضغط هبوطي / تصحيح محتمل' : 'ترقّب — ميل هبوطي');
+            const reboundAnswerEn =
+              dir === 'LONG'
+                ? (rsiVal < 44 ? 'YES — Bullish rebound setup' : 'WAIT — Bullish bias awaiting close')
+                : (rsiVal > 58 ? 'NO — Bearish pullback likely' : 'WAIT — Bearish bias');
             cards.push(`
-### 💎 فرصة مرصودة احترافية: **${sym}**
-* **الأتجاه / الفريم:** **${direction}** | الفريم: **${timeframe}**
-* **نوع الارتداد:** ${reboundType} | **الحالة:** **${confirmationStatus}**
-* **السعر الحالي:** \`$${lastP >= 100 ? lastP.toFixed(2) : lastP >= 1 ? lastP.toFixed(4) : lastP.toFixed(6)}\`
-* **1️⃣ نطاق الدخول المقترح:** \`$${entryMin} – $${entryMax}\`
-* **2️⃣ الأهداف المتدرجة (Take Profit):**
-  - **الهدف الأول (TP1):** \`$${tp1}\` (${tp1Pct}) — [بناءً على أول مقاومة فرعية / ATR]
-  - **الهدف الثاني (TP2):** \`$${tp2}\` (${tp2Pct}) — [بناءً على مقاومة هيكلية 4H]
-  - **الهدف الثالث (TP3):** \`$${tp3}\` (${tp3Pct}) — [تقديري / غير متاح بالكامل في حالة التذبذب العرضي]
-* **3️⃣ وقف الخسارة (Stop Loss):** \`$${slPrice}\` (${slPct}) — [إغلاق شمعة 4H أسفل مستوى الدعم]
-* **4️⃣ سبب التحليل والمؤشرات الفنية (Indicators Rationale):**
-${reasonList.map(r => `  - ${r}`).join('\n')}
+### 💎 **${sym}** — ${lang === 'ar' ? reboundAnswerAr : reboundAnswerEn}
+* **ملخص سريع:** السعر \`$${plan.currentPrice}\` | الاتجاه: **${directionLabel}** | الثبات: **${confirmLabel}**
+* **هل بترتد؟ / المدى:** **${lang === 'ar' ? reboundAnswerAr : reboundAnswerEn}** | **${lang === 'ar' ? hProfile.labelAr : hProfile.labelEn}** (${hProfile.timeframes.scannerLabel})
+* **نطاق الدخول:** \`$${plan.entryMin} – $${plan.entryMax}\` | **وقف الخسارة (SL):** \`$${plan.stopLoss.price}\` (${plan.stopLoss.pct}%)
+* **الأهداف:** **TP1:** \`$${plan.targets[0].price}\` (+${plan.targets[0].pct}%) | **TP2:** \`$${plan.targets[1].price}\` (+${plan.targets[1].pct}%) | **TP3:** \`$${plan.targets[2].price}\` (+${plan.targets[2].pct}% ${lang === 'ar' ? 'تقديري' : 'est.'})
+* **السبب باختصار:** ${reasonList.slice(0, 2).join(' • ')}
 ---`);
           } catch {
             // skip item on error
           }
         }
         const reply = lang === 'ar'
-          ? `### 📡 تقرير ماسح الفرص والتحليل الاحترافي الشامل\n${cards.join('\n')}\n\n* **إدارة المخاطر:** التزم بنسبة مخاطرة لا تتجاوز 2% لكل صفقة مع تفعيل وقف الخسارة وصلاحية المفاتيح الآمنة.`
-          : `### 📡 Professional Opportunity Scanner & Analyst Report\n${cards.join('\n')}\n\n* **Risk Management:** Enforce max 2% risk per position with strict stop-losses.`;
+          ? `### 📡 ملخص فرص الماسح (${hProfile.labelAr} — ${hProfile.timeframes.scannerLabel})\n${cards.join('\n')}\n\n* **تنبيه:** لا تخاطر بأكثر من 2% من الرصيد والتزم بوقف الخسارة.`
+          : `### 📡 Scanner Opportunities Summary (${hProfile.labelEn} — ${hProfile.timeframes.scannerLabel})\n${cards.join('\n')}\n\n* **Note:** Cap risk at 2% per trade and always enforce the stop-loss.`;
         return jsonResponse({ reply, nativeQuant: true });
       }
 
@@ -1703,52 +1732,64 @@ ${reasonList.map(r => `  - ${r}`).join('\n')}
             : `\n\n> ℹ️ *Running live on-device quantitative engine. Link your platform server URL in **API Security** for identical cloud Gemini commentary.*`
           : '';
 
+      const horizonId = normalizeTradingHorizon(body.tradingHorizon);
+      const hProfile = resolveEffectiveHorizonProfile(horizonId, body.horizonOverrides);
+      const planDir: 'LONG' | 'SHORT' = decision.action === 'SELL' ? 'SHORT' : (rsi15 <= 46 || trendUp ? 'LONG' : 'SHORT');
+      const coinPlan = computeHorizonTradePlan({
+        horizon: horizonId,
+        direction: planDir,
+        currentPrice: price,
+        bars: bars15m.length >= 8 ? bars15m : bars1h,
+        high24h: high24,
+        low24h: low24,
+        leverage: hProfile.risk.recommendedLeverage,
+        overrides: body.horizonOverrides,
+        confirmationStatus: (rebound.isFirstCandle || rsi15 < 38 || rsi15 > 62 || decision.score >= 76) ? 'CONFIRMED' : 'PRELIMINARY',
+      });
+
+      const willReboundAr =
+        rsi15 > 62
+          ? 'لا — تشبع شرائي حالياً (احتمال تصحيح قبل أي صعود)'
+          : !srBuy.passed
+            ? 'لا — الدعم هش ومهدد بالكسر (لا تدخل قبل التأكيد)'
+            : rsi15 < 38 || rebound.isFirstCandle
+              ? 'نعم — بوادر ارتداد صعودي واضحة'
+              : trendUp && trend1hUp && decision.score >= 70
+                ? 'نعم — استمرار/ارتداد صعودي مدعوم'
+                : 'ترقّب — لم يتأكد الارتداد بعد';
+
+      const willReboundEn =
+        rsi15 > 62
+          ? 'NO — Overbought right now (pullback likely first)'
+          : !srBuy.passed
+            ? 'NO — Weak support (avoid entry before bounce confirmation)'
+            : rsi15 < 38 || rebound.isFirstCandle
+              ? 'YES — Clear bullish rebound signals'
+              : trendUp && trend1hUp && decision.score >= 70
+                ? 'YES — Supported bullish rebound / continuation'
+                : 'WAIT — Rebound not confirmed yet';
+
+      const confirmAr = coinPlan.confirmationStatus === 'CONFIRMED' ? 'مؤكد' : 'مبدئي (انتظر إغلاق الشمعة)';
+      const confirmEn = coinPlan.confirmationStatus === 'CONFIRMED' ? 'Confirmed' : 'Preliminary (await close)';
+
       const reply =
         lang === 'ar'
-          ? `### 📊 التقرير الفني الكمي المباشر لزوج ${targetSymbol}
-* **السعر الحالي:** \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24 ساعة)
-* **تقييم محرك القرار الكمي:** **${decision.action}** (${decision.score}/100) ${rebound.isFirstCandle ? '🎯 *(إشارة أول شمعة ارتدادية مرصودة)*' : ''}
-* **الاتجاه على فريم 15 دقيقة (EMA 9 / 21):** ${trendUp ? '🟢 **ميل صعودي نشط** (السعر أعلى المتوسط)' : '🔴 **ضغط هبوطي / تصحيحي** (السعر أسفل المتوسط)'}
-* **الاتجاه على فريم الساعة (1H):** ${trend1hUp ? '🟢 **إيجابي مدعوم**' : '🔴 **سلبي / تصحيحي**'}
-* **مؤشرات الزخم:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}** | **ATR 15m:** ${atrPct}%
-
-#### 🎯 المستويات الفنية وخطة المخاطر لـ ${targetSymbol}
-* **منطقة الدعم الحقيقية (15m):** \`$${fmtP(support)}\` ${srBuy.passed ? '✅ متماسك' : '⚠️ مهدد/تحت ضغط'}
-* **منطقة المقاومة الحقيقية:** \`$${fmtP(resistance)}\`
-* **أهداف الحماية المقترحة (R:R 1:2):** وقف خسارة \`$${fmtP(riskPlan.sl)}\` | هدف جني ربح \`$${fmtP(riskPlan.tp)}\`
-* **قرار المستشار الفني:** ${
-              rsi15 > 62
-                ? `⚠️ ${targetSymbol} في منطقة تشبع شرائي (RSI 15m: ${rsi15})؛ يُمنع الشراء الآن ويُفضّل انتظار تصحيح نحو الدعم \`$${fmtP(support)}\` أو EMA21.`
-                : !srBuy.passed
-                  ? `🛡️ تحذير هيكل الدعم على ${targetSymbol}: السعر يختبر دعماً ضعيفاً أو قريب من كسر؛ لا تدخل شراءً حتى تظهر شمعة ارتداد صريحة أعلى \`$${fmtP(support)}\`.`
-                  : rsi15 < 34
-                    ? `🔎 ${targetSymbol} في منطقة تشبع بيعي؛ راقب تأكيد ارتداد أول شمعة صريح أعلى \`$${fmtP(support)}\` مع وقف خسارة محكم \`$${fmtP(riskPlan.sl)}\`.`
-                    : trendUp && trend1hUp && decision.score >= 70
-                      ? `✅ الزخم على ${targetSymbol} إيجابي ومتزن؛ دخول منضبط مع وقف خسارة إلزامي عند \`$${fmtP(riskPlan.sl)}\` وهدف \`$${fmtP(riskPlan.tp)}\`.`
-                      : `🛡️ الهيكل قصير المدى على ${targetSymbol} في مرحلة توازن/ترقّب؛ انتظر اختراقاً أو ارتداداً مؤكداً قبل رفع المخاطرة.`
-            }${syncBanner}`
-          : `### 📊 Live Quantitative Technical Report for ${targetSymbol}
-* **Current Price:** \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h)
-* **Quant Engine Verdict:** **${decision.action}** (${decision.score}/100) ${rebound.isFirstCandle ? '🎯 *(First-Candle Rebound detected)*' : ''}
-* **15m Structure (EMA 9/21):** ${trendUp ? '🟢 **Bullish Structure**' : '🔴 **Bearish / Corrective Pressure**'}
-* **1H Structure:** ${trend1hUp ? '🟢 **Bullish Alignment**' : '🔴 **Bearish Pressure**'}
-* **Momentum:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}** | **ATR 15m:** ${atrPct}%
-
-#### 🎯 Key Levels & Risk Plan for ${targetSymbol}
-* **Primary Support:** \`$${fmtP(support)}\` (${srBuy.passed ? 'Holding' : 'Breakdown Risk'})
-* **Primary Resistance:** \`$${fmtP(resistance)}\`
-* **Suggested Risk Plan (1:2 R:R):** SL \`$${fmtP(riskPlan.sl)}\` | TP \`$${fmtP(riskPlan.tp)}\`
-* **Actionable Verdict:** ${
-              rsi15 > 62
-                ? `⚠️ ${targetSymbol} is overbought on 15m (RSI ${rsi15})—wait for a pullback toward support \`$${fmtP(support)}\` or EMA21.`
-                : !srBuy.passed
-                  ? `🛡️ Vulnerable support structure detected on ${targetSymbol}—avoid buying until confirmed rebound candle above \`$${fmtP(support)}\`.`
-                  : rsi15 < 34
-                    ? `🔎 ${targetSymbol} is oversold—watch for confirmed 5m/15m first-candle rebound holding above \`$${fmtP(support)}\` with SL \`$${fmtP(riskPlan.sl)}\`.`
-                    : trendUp && trend1hUp && decision.score >= 70
-                      ? `✅ Balanced bullish momentum on ${targetSymbol}—enforce mandatory SL \`$${fmtP(riskPlan.sl)}\` targeting \`$${fmtP(riskPlan.tp)}\`.`
-                      : `🛡️ Short-term structure remains selective on ${targetSymbol}—wait for higher-conviction confirmation.`
-            }${syncBanner}`;
+          ? `### 📌 ملخص المستشار الشفاف: **${targetSymbol}**
+* **نبذة سريعة:** السعر \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24س) — الاتجاه الآن ${trendUp && trend1hUp ? '🟢 صاعد' : !trendUp && !trend1hUp ? '🔴 هابط/تصحيحي' : '🟡 متذبذب'}.
+* **هل بترتد؟:** **${willReboundAr}** | الحالة: **${confirmAr}**
+* **مدى الارتداد:** **${hProfile.labelAr}** (${hProfile.timeframes.scannerLabel})
+* **نطاق الدخول:** \`$${fmtP(coinPlan.entryMin)} – $${fmtP(coinPlan.entryMax)}\`
+* **الأهداف:** **TP1:** \`$${fmtP(coinPlan.targets[0].price)}\` (+${coinPlan.targets[0].pct}%) | **TP2:** \`$${fmtP(coinPlan.targets[1].price)}\` (+${coinPlan.targets[1].pct}%) | **TP3:** \`$${fmtP(coinPlan.targets[2].price)}\` (+${coinPlan.targets[2].pct}% تقديري)
+* **وقف الخسارة (SL):** \`$${fmtP(coinPlan.stopLoss.price)}\` (${coinPlan.stopLoss.pct}%)
+* **السبب باختصار:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}** | دعم \`$${fmtP(support)}\` | مقاومة \`$${fmtP(resistance)}\` | تقييم النظام: **${decision.score}/100**.${syncBanner}`
+          : `### 📌 Transparent Advisor Summary: **${targetSymbol}**
+* **Quick Snapshot:** Price \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h) — Structure is ${trendUp && trend1hUp ? '🟢 Bullish' : !trendUp && !trend1hUp ? '🔴 Bearish' : '🟡 Mixed'}.
+* **Will it Rebound?:** **${willReboundEn}** | Status: **${confirmEn}**
+* **Horizon:** **${hProfile.labelEn}** (${hProfile.timeframes.scannerLabel})
+* **Entry Zone:** \`$${fmtP(coinPlan.entryMin)} – $${fmtP(coinPlan.entryMax)}\`
+* **Targets:** **TP1:** \`$${fmtP(coinPlan.targets[0].price)}\` (+${coinPlan.targets[0].pct}%) | **TP2:** \`$${fmtP(coinPlan.targets[1].price)}\` (+${coinPlan.targets[1].pct}%) | **TP3:** \`$${fmtP(coinPlan.targets[2].price)}\` (+${coinPlan.targets[2].pct}% est.)
+* **Stop Loss (SL):** \`$${fmtP(coinPlan.stopLoss.price)}\` (${coinPlan.stopLoss.pct}%)
+* **Why (Brief):** RSI 15m **${rsi15}** | RSI 1h **${rsi1h}** | Support \`$${fmtP(support)}\` | Resistance \`$${fmtP(resistance)}\` | Score **${decision.score}/100**.${syncBanner}`;
 
       return jsonResponse({ reply, resolvedSymbol: targetSymbol, nativeQuant: true });
     }

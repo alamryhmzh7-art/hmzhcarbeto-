@@ -9,6 +9,7 @@ import { ARABIC_DICT } from '../utils/marketData';
 import { auth, logout } from '../lib/firebase';
 import { updateProfile } from 'firebase/auth';
 import { ToastNotification } from '../types';
+import { getHorizonBadgeClasses, HORIZON_PROFILES } from '../engine';
 import WakeLockToggle from './WakeLockToggle';
 
 interface HeaderProps {
@@ -492,7 +493,16 @@ export default function Header({
                               {itemIcon}
                               {item.symbol === 'PORTFOLIO_LIQUIDATION' || item.symbol === 'OFFLINE_PROFIT' ? '' : item.symbol}
                             </span>
-                            <div className="flex items-center gap-1 shrink-0">
+                            <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
+                              {item.horizon && HORIZON_PROFILES[item.horizon] && (() => {
+                                const hs = getHorizonBadgeClasses(item.horizon);
+                                const hp = HORIZON_PROFILES[item.horizon];
+                                return (
+                                  <span className={`text-[8px] px-1.5 py-0.2 rounded font-black border tracking-wide shrink-0 ${hs.badgeClass}`}>
+                                    {lang === 'ar' ? (item.horizonLabelAr || hp.shortLabelAr) : (item.horizonLabelEn || hp.labelEn)}
+                                  </span>
+                                );
+                              })()}
                               <span className={`text-[8px] px-1 py-0.2 rounded font-black border tracking-wider uppercase shrink-0 ${typeColor}`}>
                                 {typeLabel}
                               </span>
