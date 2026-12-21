@@ -55,7 +55,40 @@ export interface TradeOrder {
   reduceOnly?: boolean;
   isClosing?: boolean;
   realizedReturnUsdt?: number;
+  profit?: number;
   botId?: string;
+  advisorTp1?: number;
+  advisorTp2?: number;
+  advisorTp3?: number;
+  advisorTpStep?: 1 | 2 | 3;
+  advisorTargetSource?: 'GEMINI_ANALYSIS' | 'SMART_ADVISOR_GATE';
+  advisorHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+}
+
+export interface AdvisorTargetPlan {
+  symbol: string;
+  cleanSymbol: string;
+  direction: 'LONG' | 'SHORT';
+  side: 'BUY' | 'SELL';
+  horizon: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+  horizonLabelAr?: string;
+  horizonLabelEn?: string;
+  entryMin: number;
+  entryMax: number;
+  entryMid: number;
+  tp1: number;
+  tp2: number;
+  tp3: number;
+  tp1Pct?: number;
+  tp2Pct?: number;
+  tp3Pct?: number;
+  stopLoss: number;
+  slPct?: number;
+  support?: number;
+  resistance?: number;
+  confirmationStatus?: 'CONFIRMED' | 'PRELIMINARY';
+  source: 'GEMINI_ANALYSIS' | 'SMART_ADVISOR_GATE';
+  updatedAt: number;
 }
 
 export type BotType = 'GRID' | 'DCA' | 'RSI';
@@ -88,6 +121,8 @@ export interface DcaBotConfig {
   maxSafetyOrders: number;
   investmentInterval: '1H' | '4H' | '12H' | '1D' | '1W';
   totalInvestment: number;
+  stopLoss?: number;
+  takeProfit?: number;
   trailingStopLoss?: boolean;
   trailingTakeProfit?: boolean;
   sensitivity?: 'HIGH' | 'MEDIUM' | 'LOW';
@@ -121,6 +156,7 @@ export interface TradingBot {
   reboundTimeframes?: string[]; // ["15m", "35m", "1h"]
   minTradeAmount?: number; // minimum execution budget per trade (e.g. 0.5 USDT)
   autoRebalance?: boolean; // periodically shift capital allocation to top assets
+  useAdvisorTargets?: boolean; // follow Entry/TP1-3/SL drawn by the AI Advisor
 }
 
 export interface BacktestResult {
@@ -143,10 +179,13 @@ export interface BacktestResult {
   }[];
 }
 
+export type SupportedExchange = 'Binance' | 'Bybit' | 'OKX' | 'KuCoin' | 'Gate.io' | 'Bitget';
+
 export interface ApiConnection {
-  exchange: 'Binance' | 'Bybit' | 'OKX';
+  exchange: SupportedExchange;
   apiKey: string;
   apiSecret: string;
+  passphrase?: string;
   ipWhitelisting: boolean;
   withdrawalDisabled: boolean;
   readOnly: boolean;

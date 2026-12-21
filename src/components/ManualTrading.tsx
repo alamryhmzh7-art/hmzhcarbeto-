@@ -4,10 +4,17 @@
  */
 
 import React, { useState, useEffect } from 'react';
-import { MarketPair, OrderType, OrderSide, TradeOrder } from '../types';
+import { MarketPair, OrderType, OrderSide, TradeOrder, AdvisorTargetPlan } from '../types';
 import { generateOrderBook, ARABIC_DICT } from '../utils/marketData';
-import { ArrowDownRight, ArrowUpLeft, AlertTriangle, Play, HelpCircle, CheckCircle2, Download, Lock } from 'lucide-react';
+import { ArrowDownRight, ArrowUpLeft, AlertTriangle, Play, HelpCircle, CheckCircle2, Download, Lock, Target } from 'lucide-react';
 import LeverageRiskCalculator from './LeverageRiskCalculator';
+import {
+  ADVISOR_TARGET_UPDATED_EVENT,
+  formatAdvisorPrice,
+  getAdvisorTarget,
+  isPlanPriceValidForSide,
+} from '../utils/advisorTargets';
+import { emitSettingsDirty } from '../utils/cloudSyncBus';
 
 interface ManualTradingProps {
   lang: 'ar' | 'en';
@@ -92,10 +99,83 @@ export default function ManualTrading({
     const saved = localStorage.getItem(key);
     return saved === 'true';
   });
+  const [useAdvisorTargets, setUseAdvisorTargets] = useState<boolean>(() => {
+    const saved = localStorage.getItem("almoharif_spot_use_advisor_targets");
+    return saved === null ? true : saved === 'true';
+  });
+  const [advisorTpLevel, setAdvisorTpLevel] = useState<1 | 2 | 3>(() => {
+    const saved = Number(localStorage.getItem("almoharif_spot_advisor_tp_level"));
+    return saved === 2 ? 2 : saved === 3 ? 3 : 1;
+  });
+  const [advisorPlan, setAdvisorPlan] = useState<AdvisorTargetPlan | null>(() =>
+    getAdvisorTarget(activePair.symbol)
+  );
 
-  // Save changes to localStorage
+  useEffect(() => {
+    localStorage.setItem("almoharif_spot_use_advisor_targets", String(useAdvisorTargets));
+    emitSettingsDirty();
+  }, [useAdvisorTargets]);
+
+  useEffect(() => {
+    localStorage.setItem("almoharif_spot_advisor_tp_level", String(advisorTpLevel));
+    emitSettingsDirty();
+  }, [advisorTpLevel]);
+
+  useEffect(() => {
+    const refresh = () => setAdvisorPlan(getAdvisorTarget(activePair.symbol));
+    refresh();
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, refresh);
+    return () => window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, refresh);
+  }, [activePair.symbol]);
+
+  useEffect(() => {
+    const onCloudApplied = () => {
+      try {
+        const gLock = localStorage.getItem("almoharif_spot_manual_lock_global");
+        const isGlobal = gLock === null ? true : gLock === "true";
+        setLockSettingsGlobally(isGlobal);
+        const sideVal = localStorage.getItem(isGlobal ? "almoharif_spot_manual_global_side" : "almoharif_spot_manual_side");
+        if (sideVal === "BUY" || sideVal === "SELL") setOrderSide(sideVal);
+        const typeVal = localStorage.getItem(isGlobal ? "almoharif_spot_manual_global_type" : "almoharif_spot_manual_type");
+        if (typeVal === "LIMIT" || typeVal === "MARKET") setOrderType(typeVal);
+        if (isGlobal) {
+          const amtVal = localStorage.getItem("almoharif_spot_manual_global_amount");
+          if (amtVal !== null) setAmount(amtVal);
+          const tpVal = localStorage.getItem("almoharif_spot_manual_global_tp");
+          if (tpVal !== null) setTakeProfit(tpVal);
+          const slVal = localStorage.getItem("almoharif_spot_manual_global_sl");
+          if (slVal !== null) setStopLoss(slVal);
+          const aiSlVal = localStorage.getItem("almoharif_spot_manual_global_use_ai_sl");
+          if (aiSlVal !== null) setUseAiStopLoss(aiSlVal === "true");
+        }
+        const useAdv = localStorage.getItem("almoharif_spot_use_advisor_targets");
+        if (useAdv !== null) setUseAdvisorTargets(useAdv === "true");
+        const tpLvl = Number(localStorage.getItem("almoharif_spot_advisor_tp_level"));
+        if (tpLvl === 1 || tpLvl === 2 || tpLvl === 3) setAdvisorTpLevel(tpLvl);
+        setAdvisorPlan(getAdvisorTarget(activePair.symbol));
+      } catch { /* ignore */ }
+    };
+    window.addEventListener("almoharif:cloud-config-applied", onCloudApplied);
+    return () => window.removeEventListener("almoharif:cloud-config-applied", onCloudApplied);
+  }, [activePair.symbol]);
+
+  const applyAdvisorPlanToForm = React.useCallback((plan: AdvisorTargetPlan | null, tpLevel: 1 | 2 | 3) => {
+    if (!plan) return;
+    const chosenTp = tpLevel === 3 ? plan.tp3 : tpLevel === 2 ? plan.tp2 : plan.tp1;
+    if (chosenTp > 0) setTakeProfit(formatAdvisorPrice(chosenTp, activePriceRef.current || plan.entryMid));
+    if (plan.stopLoss > 0) setStopLoss(formatAdvisorPrice(plan.stopLoss, activePriceRef.current || plan.entryMid));
+  }, []);
+
+  useEffect(() => {
+    if (useAdvisorTargets && advisorPlan && advisorPlan.side === orderSide) {
+      applyAdvisorPlanToForm(advisorPlan, advisorTpLevel);
+    }
+  }, [useAdvisorTargets, advisorPlan, orderSide, advisorTpLevel, applyAdvisorPlanToForm]);
+
+  // Save changes to localStorage & queue cloud sync
   useEffect(() => {
     localStorage.setItem("almoharif_spot_manual_lock_global", String(lockSettingsGlobally));
+    emitSettingsDirty();
   }, [lockSettingsGlobally]);
 
   useEffect(() => {
@@ -104,6 +184,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem("almoharif_spot_manual_side", orderSide);
     }
+    emitSettingsDirty();
   }, [orderSide, lockSettingsGlobally]);
 
   useEffect(() => {
@@ -112,6 +193,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem("almoharif_spot_manual_type", orderType);
     }
+    emitSettingsDirty();
   }, [orderType, lockSettingsGlobally]);
 
   useEffect(() => {
@@ -124,6 +206,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem(`almoharif_spot_manual_amount_${activePair.symbol}`, amount);
     }
+    emitSettingsDirty();
   }, [amount, activePair.symbol, lockSettingsGlobally]);
 
   useEffect(() => {
@@ -132,6 +215,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem(`almoharif_spot_manual_tp_${activePair.symbol}`, takeProfit);
     }
+    emitSettingsDirty();
   }, [takeProfit, activePair.symbol, lockSettingsGlobally]);
 
   useEffect(() => {
@@ -140,6 +224,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem(`almoharif_spot_manual_sl_${activePair.symbol}`, stopLoss);
     }
+    emitSettingsDirty();
   }, [stopLoss, activePair.symbol, lockSettingsGlobally]);
 
   useEffect(() => {
@@ -148,6 +233,7 @@ export default function ManualTrading({
     } else {
       localStorage.setItem(`almoharif_spot_manual_use_ai_sl_${activePair.symbol}`, String(useAiStopLoss));
     }
+    emitSettingsDirty();
   }, [useAiStopLoss, activePair.symbol, lockSettingsGlobally]);
 
   const isMountedRef = React.useRef(true);
@@ -423,6 +509,23 @@ export default function ManualTrading({
       type: 'success',
     });
 
+    const matchingPlan =
+      useAdvisorTargets && isPlanPriceValidForSide(advisorPlan, orderSide, parsedPrice)
+        ? advisorPlan
+        : null;
+    const selectedPlanTp = matchingPlan
+      ? (advisorTpLevel === 3 ? matchingPlan.tp3 : advisorTpLevel === 2 ? matchingPlan.tp2 : matchingPlan.tp1)
+      : undefined;
+
+    const finalTp =
+      !isNaN(parsedTakeProfit) && parsedTakeProfit > 0
+        ? parsedTakeProfit
+        : selectedPlanTp;
+    const finalSl =
+      !isNaN(parsedStopLoss) && parsedStopLoss > 0
+        ? parsedStopLoss
+        : matchingPlan?.stopLoss;
+
     const submitted = await onSubmitOrder({
       symbol: activePair.symbol,
       type: orderType,
@@ -431,8 +534,14 @@ export default function ManualTrading({
       amount: parsedAmount,
       total: parsedPrice * parsedAmount,
       leverage: leverage,
-      takeProfit: !isNaN(parsedTakeProfit) && parsedTakeProfit > 0 ? parsedTakeProfit : undefined,
-      stopLoss: !isNaN(parsedStopLoss) && parsedStopLoss > 0 ? parsedStopLoss : undefined,
+      takeProfit: finalTp,
+      stopLoss: finalSl,
+      advisorTp1: matchingPlan?.tp1,
+      advisorTp2: matchingPlan?.tp2,
+      advisorTp3: matchingPlan?.tp3,
+      advisorTpStep: matchingPlan ? advisorTpLevel : undefined,
+      advisorTargetSource: matchingPlan?.source,
+      advisorHorizon: matchingPlan?.horizon,
     });
 
     if (submitted === false) {
@@ -527,7 +636,15 @@ export default function ManualTrading({
       type: 'success',
     });
 
-    // Execute direct MARKET order placement
+    const quickPlan =
+      useAdvisorTargets && isPlanPriceValidForSide(advisorPlan, side, currentPrice)
+        ? advisorPlan
+        : null;
+    const quickPlanTp = quickPlan
+      ? (advisorTpLevel === 3 ? quickPlan.tp3 : advisorTpLevel === 2 ? quickPlan.tp2 : quickPlan.tp1)
+      : undefined;
+
+    // Execute direct MARKET order placement synced with Advisor targets
     const submitted = await onSubmitOrder({
       symbol: activePair.symbol,
       type: 'MARKET',
@@ -536,6 +653,14 @@ export default function ManualTrading({
       amount: computedAmount,
       total: totalValue,
       leverage: leverage,
+      takeProfit: quickPlanTp,
+      stopLoss: quickPlan?.stopLoss,
+      advisorTp1: quickPlan?.tp1,
+      advisorTp2: quickPlan?.tp2,
+      advisorTp3: quickPlan?.tp3,
+      advisorTpStep: quickPlan ? advisorTpLevel : undefined,
+      advisorTargetSource: quickPlan?.source,
+      advisorHorizon: quickPlan?.horizon,
     });
 
     if (submitted === false) {
@@ -691,6 +816,73 @@ export default function ManualTrading({
                 step="0.0001"
                 className="w-full bg-slate-950 text-slate-100 font-mono text-sm px-3 py-2 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-600"
               />
+            </div>
+
+            {/* Advisor Targets Sync Control */}
+            <div className="bg-indigo-950/25 border border-indigo-500/30 rounded-lg p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={useAdvisorTargets}
+                    onChange={(e) => setUseAdvisorTargets(e.target.checked)}
+                    className="accent-indigo-500"
+                  />
+                  <Target className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <span>{lang === 'ar' ? 'اعتماد أهداف المستشار تلقائياً' : 'Auto-Use Advisor Targets'}</span>
+                </label>
+                {advisorPlan && (
+                  <button
+                    type="button"
+                    onClick={() => applyAdvisorPlanToForm(advisorPlan, advisorTpLevel)}
+                    className="text-[9px] font-bold px-2 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/30 cursor-pointer"
+                  >
+                    {lang === 'ar' ? 'تطبيق الآن' : 'Apply'}
+                  </button>
+                )}
+              </div>
+
+              {advisorPlan ? (
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] font-mono">
+                    <span className="text-slate-400">
+                      SL: <span className="text-rose-400 font-bold">${formatAdvisorPrice(advisorPlan.stopLoss, activePair.currentPrice)}</span>
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {([1, 2, 3] as const).map((lvl) => {
+                        const tpVal = lvl === 3 ? advisorPlan.tp3 : lvl === 2 ? advisorPlan.tp2 : advisorPlan.tp1;
+                        return (
+                          <button
+                            key={lvl}
+                            type="button"
+                            onClick={() => setAdvisorTpLevel(lvl)}
+                            className={`px-1.5 py-0.5 rounded border text-[9px] cursor-pointer transition ${
+                              advisorTpLevel === lvl
+                                ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200 font-bold'
+                                : 'bg-slate-950/60 border-slate-800 text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            TP{lvl}: ${formatAdvisorPrice(tpVal, activePair.currentPrice)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  {advisorPlan.side !== orderSide && (
+                    <p className="text-[9px] text-amber-400">
+                      {lang === 'ar'
+                        ? `⚠️ اتجاه أهداف المستشار المحفوظة (${advisorPlan.side === 'BUY' ? 'شراء' : 'بيع'}) مختلف عن الاتجاه الحالي؛ سيعتمد أهداف بوابة المستشار عند التنفيذ.`
+                        : `⚠️ Saved plan direction (${advisorPlan.side}) differs from current side; live Advisor gate targets will be applied on submit.`}
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <p className="text-[9px] text-slate-400">
+                  {lang === 'ar'
+                    ? 'عند التنفيذ سيتم جلب أهداف الدخول/الربح/الوقف من بوابة المستشار تلقائياً، أو حلّل العملة من تبويب المستشار لحفظ أهدافها هنا.'
+                    : 'No saved plan yet — targets will be fetched automatically from the Advisor gate on execution.'}
+                </p>
+              )}
             </div>
 
             {/* Take Profit & Stop Loss Fields */}

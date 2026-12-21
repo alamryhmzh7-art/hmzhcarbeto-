@@ -7,7 +7,7 @@ import {
   EmailAuthProvider,
 } from "firebase/auth";
 import { doc, getDoc, updateDoc } from "firebase/firestore";
-import { ApiConnection } from "../types";
+import { ApiConnection, SupportedExchange } from "../types";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 import {
   User,
@@ -90,7 +90,7 @@ export default function UserProfile({
   const [showNewPassword, setShowNewPassword] = useState<boolean>(false);
 
   // Section 3: API Keys State
-  const [selectedExchange, setSelectedExchange] = useState<'Binance' | 'Bybit' | 'OKX'>(
+  const [selectedExchange, setSelectedExchange] = useState<SupportedExchange>(
     apiConnection?.exchange || 'Binance'
   );
   const [binanceKey, setBinanceKey] = useState<string>("");
@@ -671,12 +671,15 @@ export default function UserProfile({
                 </label>
                 <select
                   value={selectedExchange}
-                  onChange={(e) => setSelectedExchange(e.target.value as any)}
+                  onChange={(e) => setSelectedExchange(e.target.value as SupportedExchange)}
                   className="w-full bg-slate-950 border border-slate-800 px-4 py-3 rounded-xl text-slate-100 focus:outline-none focus:border-indigo-500 text-sm font-bold"
                 >
                   <option value="Binance">Binance (بينانس)</option>
                   <option value="Bybit">Bybit (باي بيت)</option>
-                  <option value="OKX">OKX (أو كي إكس)</option>
+                  <option value="OKX">OKX (أو كيه إكس)</option>
+                  <option value="KuCoin">KuCoin (كوكوين)</option>
+                  <option value="Gate.io">Gate.io (جيت آي أو)</option>
+                  <option value="Bitget">Bitget (بيت جيت)</option>
                 </select>
               </div>
 

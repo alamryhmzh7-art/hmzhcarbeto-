@@ -80,6 +80,7 @@ export default function SecurityManager({
   const [exchange, setExchange] = useState<ApiConnection['exchange']>(connection.exchange);
   const [apiKey, setApiKey] = useState<string>(connection.apiKey);
   const [apiSecret, setApiSecret] = useState<string>(connection.apiSecret);
+  const [passphrase, setPassphrase] = useState<string>(connection.passphrase || '');
   const [useTestnet, setUseTestnet] = useState<boolean>(connection.useTestnet === true);
   const [ipWhitelisting, setIpWhitelisting] = useState<boolean>(connection.ipWhitelisting);
   const [withdrawalDisabled, setWithdrawalDisabled] = useState<boolean>(connection.withdrawalDisabled);
@@ -376,6 +377,7 @@ export default function SecurityManager({
         body: JSON.stringify({
           apiKey: trimmedKey,
           apiSecret: trimmedSecret,
+          passphrase: passphrase.trim() || undefined,
           useTestnet,
           exchange,
           forceRefresh: true,
@@ -412,6 +414,7 @@ export default function SecurityManager({
           exchange,
           apiKey: trimmedKey,
           apiSecret: trimmedSecret,
+          passphrase: passphrase.trim() || undefined,
           ipWhitelisting,
           withdrawalDisabled,
           readOnly,
@@ -1042,7 +1045,10 @@ export default function SecurityManager({
                       >
                         <option value="Binance">Binance (بينانس)</option>
                         <option value="Bybit">Bybit (باي بيت)</option>
-                        <option value="OKX">OKX (أو كي إكس)</option>
+                        <option value="OKX">OKX (أو كيه إكس)</option>
+                        <option value="KuCoin">KuCoin (كوكوين)</option>
+                        <option value="Gate.io">Gate.io (جيت آي أو)</option>
+                        <option value="Bitget">Bitget (بيت جيت)</option>
                       </select>
                     </div>
 
@@ -1083,6 +1089,21 @@ export default function SecurityManager({
                         className="w-full bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-indigo-500"
                       />
                     </div>
+
+                    {(exchange === 'OKX' || exchange === 'KuCoin' || exchange === 'Bitget') && (
+                      <div>
+                        <label className="text-[10px] text-slate-400 block mb-1">
+                          {lang === 'ar' ? 'كلمة مرور الـ API (Passphrase)' : 'API Passphrase'}
+                        </label>
+                        <input
+                          type="password"
+                          value={passphrase}
+                          onChange={(e) => setPassphrase(e.target.value)}
+                          placeholder="Passphrase"
+                          className="w-full bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-indigo-500"
+                        />
+                      </div>
+                    )}
 
                     {feedback && (
                       <div className="text-xs leading-relaxed p-3 rounded-lg border bg-slate-950 border-slate-800 text-indigo-300">

@@ -21,13 +21,25 @@ import {
   Info,
   Cpu,
   History,
+  Target,
 } from "lucide-react";
+import { emitSettingsDirty } from "../utils/cloudSyncBus";
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
-import { MarketPair, ApiConnection, FuturesPosition, TradingBot } from "../types";
+import { MarketPair, ApiConnection, FuturesPosition, TradingBot, AdvisorTargetPlan } from "../types";
 import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
+import {
+  ADVISOR_TARGET_UPDATED_EVENT,
+  formatAdvisorPrice,
+  getAdvisorTarget,
+  getFuturesPositionTargets,
+  isPlanPriceValidForSide,
+  removeFuturesPositionTargets,
+  saveAdvisorTarget,
+  saveFuturesPositionTargets,
+} from "../utils/advisorTargets";
 import TradingHorizonControl from "./TradingHorizonControl";
 
 interface FuturesTradingProps {
@@ -374,6 +386,7 @@ export default function FuturesTrading({
 
         const result = await response.json();
         if (result.success) {
+          removeFuturesPositionTargets(target.symbol, target.side);
           lastCloseTimeRef.current[target.symbol.toUpperCase()] = Date.now();
           const estFee = target.amount * (target.entryPrice + (target.currentPrice || target.entryPrice)) * 0.0005;
           const netProfit = parseFloat(((target.unrealizedPnl || 0) - estFee).toFixed(2));
@@ -430,6 +443,7 @@ export default function FuturesTrading({
       if (onUpdatePortfolioRef.current) {
         onUpdatePortfolioRef.current(Math.max(0, (target.margin || 0) + netProfit), 0);
       }
+      removeFuturesPositionTargets(target.symbol, target.side);
       setPositions((prev) => prev.filter((p) => p.id !== id));
       if (onTriggerToastRef.current) {
         onTriggerToastRef.current({
@@ -568,6 +582,53 @@ export default function FuturesTrading({
   const [takeProfit, setTakeProfit] = useState<string>(() => {
     try { return localStorage.getItem("almoharif_futures_manual_tp") || ""; } catch { return ""; }
   });
+  const [useAdvisorTargets, setUseAdvisorTargets] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem("almoharif_futures_use_advisor_targets");
+      return saved === null ? true : saved === "true";
+    } catch { return true; }
+  });
+  const [advisorTpLevel, setAdvisorTpLevel] = useState<1 | 2 | 3>(() => {
+    try {
+      const saved = Number(localStorage.getItem("almoharif_futures_advisor_tp_level"));
+      return saved === 2 ? 2 : saved === 3 ? 3 : 1;
+    } catch { return 1; }
+  });
+  const [advisorPlanForPair, setAdvisorPlanForPair] = useState<AdvisorTargetPlan | null>(() =>
+    getAdvisorTarget(activePair.symbol)
+  );
+
+  useEffect(() => {
+    try { localStorage.setItem("almoharif_futures_use_advisor_targets", String(useAdvisorTargets)); } catch { /* ignore */ }
+    emitSettingsDirty();
+  }, [useAdvisorTargets]);
+
+  useEffect(() => {
+    try { localStorage.setItem("almoharif_futures_advisor_tp_level", String(advisorTpLevel)); } catch { /* ignore */ }
+    emitSettingsDirty();
+  }, [advisorTpLevel]);
+
+  useEffect(() => {
+    const syncPlan = () => setAdvisorPlanForPair(getAdvisorTarget(activePair.symbol));
+    syncPlan();
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, syncPlan);
+    return () => window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, syncPlan);
+  }, [activePair.symbol]);
+
+  const applyAdvisorPlanToFuturesForm = (plan: AdvisorTargetPlan | null, tpLevel: 1 | 2 | 3) => {
+    if (!plan) return;
+    const ref = activePair.currentPrice > 0 ? activePair.currentPrice : plan.entryMid;
+    const chosenTp = tpLevel === 3 ? plan.tp3 : tpLevel === 2 ? plan.tp2 : plan.tp1;
+    if (plan.stopLoss > 0) setStopLoss(formatAdvisorPrice(plan.stopLoss, ref));
+    if (chosenTp > 0) setTakeProfit(formatAdvisorPrice(chosenTp, ref));
+  };
+
+  useEffect(() => {
+    const expectedSide: "BUY" | "SELL" = positionSide === "LONG" ? "BUY" : "SELL";
+    if (useAdvisorTargets && advisorPlanForPair && advisorPlanForPair.side === expectedSide) {
+      applyAdvisorPlanToFuturesForm(advisorPlanForPair, advisorTpLevel);
+    }
+  }, [useAdvisorTargets, advisorPlanForPair, positionSide, advisorTpLevel]);
   const [trailingStopEnabled, setTrailingStopEnabled] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem("almoharif_futures_manual_trail_sl_en");
@@ -680,7 +741,7 @@ export default function FuturesTrading({
     localStorage.setItem("almoharif_futures_manual_trail_sl_off", trailingStopOffset);
     localStorage.setItem("almoharif_futures_manual_trail_tp_en", JSON.stringify(trailingTakeProfitEnabled));
     localStorage.setItem("almoharif_futures_manual_trail_tp_off", trailingTakeProfitOffset);
-    window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+    emitSettingsDirty();
   }, [positionSide, marginType, leverage, orderAmountUsdt, orderType, autoStopLoss5Percent, aiTrailingStopEnabled, stopLoss, takeProfit, trailingStopEnabled, trailingStopOffset, trailingTakeProfitEnabled, trailingTakeProfitOffset]);
 
   // Algorithmic Automatic Bot Configuration
@@ -691,6 +752,7 @@ export default function FuturesTrading({
 
   useEffect(() => {
     localStorage.setItem("almoharif_futures_algo_execution_mode", algoExecutionMode);
+    emitSettingsDirty();
   }, [algoExecutionMode]);
 
   const [isAlgoActive, setIsAlgoActive] = useState<boolean>(() => {
@@ -830,6 +892,7 @@ export default function FuturesTrading({
       "almoharif_futures_algo_smart_mode",
       JSON.stringify(isSmartMode),
     );
+    emitSettingsDirty();
   }, [
     isAlgoActive,
     algoSide,
@@ -844,6 +907,76 @@ export default function FuturesTrading({
     isSmartMode,
   ]);
 
+  // Apply real-time remote cloud config changes (App <-> Web sync) immediately
+  useEffect(() => {
+    const onCloudApplied = () => {
+      try {
+        const readJson = (k: string) => {
+          const raw = localStorage.getItem(k);
+          return raw !== null ? JSON.parse(raw) : undefined;
+        };
+        const mSide = readJson("almoharif_futures_manual_side");
+        if (mSide === "LONG" || mSide === "SHORT") setPositionSide(mSide);
+        const mMargin = readJson("almoharif_futures_manual_margin");
+        if (mMargin === "ISOLATED" || mMargin === "CROSS") setMarginType(mMargin);
+        const mLev = Number(readJson("almoharif_futures_manual_leverage"));
+        if (Number.isFinite(mLev) && mLev >= 1) setLeverage(Math.min(125, Math.round(mLev)));
+        const mAmt = readJson("almoharif_futures_manual_amount");
+        if (typeof mAmt === "string") setOrderAmountUsdt(mAmt);
+        const mType = readJson("almoharif_futures_manual_ordertype");
+        if (mType === "MARKET" || mType === "LIMIT") setOrderType(mType);
+        const mSl5 = readJson("almoharif_futures_auto_sl_5");
+        if (typeof mSl5 === "boolean") setAutoStopLoss5Percent(mSl5);
+        const mAiTr = readJson("almoharif_futures_ai_trailing");
+        if (typeof mAiTr === "boolean") setAiTrailingStopEnabled(mAiTr);
+        const rawSl = localStorage.getItem("almoharif_futures_manual_sl");
+        if (rawSl !== null) setStopLoss(rawSl);
+        const rawTp = localStorage.getItem("almoharif_futures_manual_tp");
+        if (rawTp !== null) setTakeProfit(rawTp);
+        const trSlEn = readJson("almoharif_futures_manual_trail_sl_en");
+        if (typeof trSlEn === "boolean") setTrailingStopEnabled(trSlEn);
+        const trSlOff = localStorage.getItem("almoharif_futures_manual_trail_sl_off");
+        if (trSlOff !== null) setTrailingStopOffset(trSlOff);
+        const trTpEn = readJson("almoharif_futures_manual_trail_tp_en");
+        if (typeof trTpEn === "boolean") setTrailingTakeProfitEnabled(trTpEn);
+        const trTpOff = localStorage.getItem("almoharif_futures_manual_trail_tp_off");
+        if (trTpOff !== null) setTrailingTakeProfitOffset(trTpOff);
+        const useAdv = localStorage.getItem("almoharif_futures_use_advisor_targets");
+        if (useAdv !== null) setUseAdvisorTargets(useAdv === "true");
+        const tpLvl = Number(localStorage.getItem("almoharif_futures_advisor_tp_level"));
+        if (tpLvl === 1 || tpLvl === 2 || tpLvl === 3) setAdvisorTpLevel(tpLvl);
+
+        const aExec = localStorage.getItem("almoharif_futures_algo_execution_mode");
+        if (aExec === "SMART_AUTO" || aExec === "MANUAL_CONFIG") setAlgoExecutionMode(aExec);
+        const aAct = readJson("almoharif_futures_algo_active");
+        if (typeof aAct === "boolean") setIsAlgoActive(aAct);
+        const aSide = readJson("almoharif_futures_algo_side");
+        if (aSide === "LONG" || aSide === "SHORT" || aSide === "NEUTRAL") setAlgoSide(aSide);
+        const aLev = Number(readJson("almoharif_futures_algo_lev"));
+        if (Number.isFinite(aLev) && aLev >= 1) setAlgoLeverage(Math.min(125, Math.round(aLev)));
+        const aTp = Number(readJson("almoharif_futures_algo_tp"));
+        if (Number.isFinite(aTp) && aTp > 0) setAlgoTakeProfit(aTp);
+        const aSl = Number(readJson("almoharif_futures_algo_sl"));
+        if (Number.isFinite(aSl)) setAlgoStopLoss(aSl);
+        const aType = readJson("almoharif_futures_algo_type");
+        if (aType === "GRID" || aType === "DCA") setAlgoType(aType);
+        const aInv = readJson("almoharif_futures_algo_inv");
+        if (typeof aInv === "string") setAlgoInvestment(aInv);
+        const aMax = Number(readJson("almoharif_futures_algo_max_trades"));
+        if (Number.isFinite(aMax) && aMax >= 1) setAlgoMaxConcurrentTrades(Math.min(3, Math.round(aMax)));
+        const aSearch = readJson("almoharif_futures_algo_auto_search");
+        if (typeof aSearch === "boolean") setAlgoAutoSearchPair(aSearch);
+        const aRisk = readJson("almoharif_futures_algo_smart_risk_v2");
+        if (typeof aRisk === "boolean") setSmartRiskPilot(aRisk);
+        const aSmart = readJson("almoharif_futures_algo_smart_mode");
+        if (typeof aSmart === "boolean") setIsSmartMode(aSmart);
+        setAdvisorPlanForPair(getAdvisorTarget(activePair.symbol));
+      } catch { /* ignore */ }
+    };
+    window.addEventListener("almoharif:cloud-config-applied", onCloudApplied);
+    return () => window.removeEventListener("almoharif:cloud-config-applied", onCloudApplied);
+  }, [activePair.symbol]);
+
 
   // Handle Auto Stop Loss (Smart Protection Shield) & Manual Stop Loss Price (Live + Sandbox)
   useEffect(() => {
@@ -855,7 +988,83 @@ export default function FuturesTrading({
         const isLivePos = p.id.startsWith("pos-live-");
         if (isLiveTrading ? !isLivePos : isLivePos) return;
 
-        // 0) Explicit Stop Loss price trigger (executes immediately without delay)
+        // 0) AI Advisor stepped targets (TP1 -> lock SL at breakeven & target TP2 -> lock SL at TP1 & target TP3 -> close at TP3)
+        const advTarget = getFuturesPositionTargets(p.symbol, p.side);
+        if (advTarget && p.currentPrice > 0) {
+          const isLongPos = p.side === "LONG";
+          const hitAdvSl = advTarget.stopLoss > 0 && (
+            (isLongPos && p.currentPrice <= advTarget.stopLoss) ||
+            (!isLongPos && p.currentPrice >= advTarget.stopLoss)
+          );
+          if (hitAdvSl) {
+            if (closingLockRef.current[p.id]) return;
+            closingLockRef.current[p.id] = true;
+            removeFuturesPositionTargets(p.symbol, p.side);
+            handleClosePositionRef.current(p.id);
+            return;
+          }
+
+          if (advTarget.step === 1 && advTarget.tp1 > 0 && (
+            (isLongPos && p.currentPrice >= advTarget.tp1) ||
+            (!isLongPos && p.currentPrice <= advTarget.tp1)
+          )) {
+            const nextSl = isLongPos
+              ? Math.max(advTarget.stopLoss || 0, p.entryPrice || advTarget.entryPrice)
+              : (advTarget.stopLoss > 0 ? Math.min(advTarget.stopLoss, p.entryPrice || advTarget.entryPrice) : (p.entryPrice || advTarget.entryPrice));
+            saveFuturesPositionTargets({ ...advTarget, step: 2, stopLoss: nextSl, updatedAt: Date.now() });
+            setPositions((prev) => prev.map((pos) => pos.id === p.id ? { ...pos, stopLoss: nextSl, takeProfit: advTarget.tp2 } : pos));
+            onTriggerToast?.({
+              id: `fut-adv-tp1-${Date.now()}-${p.id}`,
+              symbol: p.symbol,
+              timestamp: Date.now(),
+              isMilestone: true,
+              aiExplanationAr: `🎯 [أهداف المستشار - العقود الآجلة TP1] وصل سعر ${p.symbol} إلى $${formatAdvisorPrice(p.currentPrice, p.entryPrice)} — تم تأمين وقف الخسارة عند الدخول ($${formatAdvisorPrice(nextSl, p.entryPrice)}) والهدف التالي TP2 ($${formatAdvisorPrice(advTarget.tp2, p.entryPrice)}).`,
+              aiExplanationEn: `🎯 [Advisor Futures TP1 Hit] ${p.symbol} reached $${formatAdvisorPrice(p.currentPrice, p.entryPrice)} — SL moved to entry ($${formatAdvisorPrice(nextSl, p.entryPrice)}), next target TP2 ($${formatAdvisorPrice(advTarget.tp2, p.entryPrice)}).`,
+            });
+            return;
+          }
+
+          if (advTarget.step === 2 && advTarget.tp2 > 0 && (
+            (isLongPos && p.currentPrice >= advTarget.tp2) ||
+            (!isLongPos && p.currentPrice <= advTarget.tp2)
+          )) {
+            const lockedSl = isLongPos
+              ? Math.max(advTarget.stopLoss || 0, advTarget.tp1)
+              : (advTarget.stopLoss > 0 ? Math.min(advTarget.stopLoss, advTarget.tp1) : advTarget.tp1);
+            saveFuturesPositionTargets({ ...advTarget, step: 3, stopLoss: lockedSl, updatedAt: Date.now() });
+            setPositions((prev) => prev.map((pos) => pos.id === p.id ? { ...pos, stopLoss: lockedSl, takeProfit: advTarget.tp3 } : pos));
+            onTriggerToast?.({
+              id: `fut-adv-tp2-${Date.now()}-${p.id}`,
+              symbol: p.symbol,
+              timestamp: Date.now(),
+              isMilestone: true,
+              aiExplanationAr: `🎯 [أهداف المستشار - العقود الآجلة TP2] وصل سعر ${p.symbol} إلى $${formatAdvisorPrice(p.currentPrice, p.entryPrice)} — تم حجز ربح TP1 كوقف خسارة ($${formatAdvisorPrice(lockedSl, p.entryPrice)}) والهدف الأخير TP3 ($${formatAdvisorPrice(advTarget.tp3, p.entryPrice)}).`,
+              aiExplanationEn: `🎯 [Advisor Futures TP2 Hit] ${p.symbol} reached $${formatAdvisorPrice(p.currentPrice, p.entryPrice)} — SL locked at TP1 ($${formatAdvisorPrice(lockedSl, p.entryPrice)}), final target TP3 ($${formatAdvisorPrice(advTarget.tp3, p.entryPrice)}).`,
+            });
+            return;
+          }
+
+          if (advTarget.step === 3 && advTarget.tp3 > 0 && (
+            (isLongPos && p.currentPrice >= advTarget.tp3) ||
+            (!isLongPos && p.currentPrice <= advTarget.tp3)
+          )) {
+            if (closingLockRef.current[p.id]) return;
+            closingLockRef.current[p.id] = true;
+            removeFuturesPositionTargets(p.symbol, p.side);
+            onTriggerToast?.({
+              id: `fut-adv-tp3-${Date.now()}-${p.id}`,
+              symbol: p.symbol,
+              timestamp: Date.now(),
+              isMilestone: true,
+              aiExplanationAr: `🏆 [تحقيق الهدف النهائي للمستشار TP3] تم إغلاق ${p.symbol} (${p.side}) بالكامل عند $${formatAdvisorPrice(p.currentPrice, p.entryPrice)}!`,
+              aiExplanationEn: `🏆 [Advisor Final Target TP3 Hit] Closing ${p.symbol} (${p.side}) at $${formatAdvisorPrice(p.currentPrice, p.entryPrice)}!`,
+            });
+            handleClosePositionRef.current(p.id);
+            return;
+          }
+        }
+
+        // 0b) Explicit Stop Loss price trigger (executes immediately without delay)
         if (typeof p.stopLoss === "number" && Number.isFinite(p.stopLoss) && p.stopLoss > 0 && p.currentPrice > 0) {
           const hitExplicitSl =
             (p.side === "LONG" && p.currentPrice <= p.stopLoss) ||
@@ -863,6 +1072,7 @@ export default function FuturesTrading({
           if (hitExplicitSl) {
             if (closingLockRef.current[p.id]) return;
             closingLockRef.current[p.id] = true;
+            removeFuturesPositionTargets(p.symbol, p.side);
             console.log(`[Explicit SL Trigger] ${p.symbol} hit SL $${p.stopLoss} (Current: $${p.currentPrice})`);
             handleClosePositionRef.current(p.id);
             return;
@@ -1088,6 +1298,7 @@ export default function FuturesTrading({
       leverage,
       price: orderType === "LIMIT" ? (parseFloat(limitPrice) || activePair.currentPrice) : activePair.currentPrice,
       useTestnet: apiConnection?.useTestnet === true,
+      tradingHorizon: activeHorizonProfile.id,
     });
     if (!advisorVerdict.approved) {
       if (onTriggerToast) {
@@ -1102,6 +1313,16 @@ export default function FuturesTrading({
       }
       return;
     }
+
+    const manualEntryRef = orderType === "LIMIT" && parseFloat(limitPrice) > 0 ? parseFloat(limitPrice) : activePair.currentPrice;
+    const savedManualPlan = getAdvisorTarget(activePair.symbol, sideForAdvisor);
+    const resolvedManualAdvisorPlan = useAdvisorTargets
+      ? (isPlanPriceValidForSide(savedManualPlan, sideForAdvisor, manualEntryRef)
+          ? savedManualPlan
+          : isPlanPriceValidForSide(advisorVerdict.advisorPlan, sideForAdvisor, manualEntryRef)
+            ? advisorVerdict.advisorPlan || null
+            : null)
+      : null;
 
     // Live Binance API execution path
     if (
@@ -1159,9 +1380,11 @@ export default function FuturesTrading({
         const autoSlOffset = Math.min(0.04, 0.12 / Math.max(1, leverage));
         const effectiveSlPrice = !isNaN(parsedManualSl) && parsedManualSl > 0
           ? parsedManualSl
-          : autoStopLoss5Percent && entryRefPrice > 0
-            ? parseFloat((positionSide === "LONG" ? entryRefPrice * (1 - autoSlOffset) : entryRefPrice * (1 + autoSlOffset)).toFixed(entryRefPrice < 1 ? 4 : 2))
-            : undefined;
+          : resolvedManualAdvisorPlan?.stopLoss
+            ? resolvedManualAdvisorPlan.stopLoss
+            : autoStopLoss5Percent && entryRefPrice > 0
+              ? parseFloat((positionSide === "LONG" ? entryRefPrice * (1 - autoSlOffset) : entryRefPrice * (1 + autoSlOffset)).toFixed(entryRefPrice < 1 ? 4 : 2))
+              : undefined;
 
         const response = await fetch("/api/gateway/futures/execute", {
           method: "POST",
@@ -1181,7 +1404,7 @@ export default function FuturesTrading({
             positionSide: positionSide, // Support Hedge Mode
             source: "MANUAL",
             stopLoss: effectiveSlPrice,
-            autoStopLoss: autoStopLoss5Percent,
+            autoStopLoss: autoStopLoss5Percent || Boolean(resolvedManualAdvisorPlan),
           }),
         });
 
@@ -1197,14 +1420,36 @@ export default function FuturesTrading({
 
         const result = await response.json();
         if (result.success) {
+          if (resolvedManualAdvisorPlan) {
+            saveFuturesPositionTargets({
+              symbol: activePair.symbol,
+              cleanSymbol,
+              side: positionSide,
+              entryPrice: entryRefPrice,
+              stopLoss: effectiveSlPrice || resolvedManualAdvisorPlan.stopLoss,
+              tp1: resolvedManualAdvisorPlan.tp1,
+              tp2: resolvedManualAdvisorPlan.tp2,
+              tp3: resolvedManualAdvisorPlan.tp3,
+              step: advisorTpLevel,
+              source: resolvedManualAdvisorPlan.source,
+              horizon: resolvedManualAdvisorPlan.horizon,
+              updatedAt: Date.now(),
+            });
+          }
           if (onTriggerToast) {
             const slInfo = result.stopLossAppliedPrice || effectiveSlPrice;
+            const advLineAr = resolvedManualAdvisorPlan
+              ? ` | أهداف المستشار: TP1 $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp1, entryRefPrice)} / TP2 $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp2, entryRefPrice)} / TP3 $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp3, entryRefPrice)}`
+              : '';
+            const advLineEn = resolvedManualAdvisorPlan
+              ? ` | Advisor TPs: $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp1, entryRefPrice)} / $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp2, entryRefPrice)} / $${formatAdvisorPrice(resolvedManualAdvisorPlan.tp3, entryRefPrice)}`
+              : '';
             onTriggerToast({
               id: Date.now().toString(),
               symbol: activePair.symbol,
               timestamp: Date.now(),
-              aiExplanationAr: `🚀 [بينانس عقود آجلة حقيقية] تم فتح أمر ${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"}! الكمية: ${targetQty} | الرافعة: ${leverage}x${slInfo ? ` | وقف الخسارة الآلي: $${slInfo}` : ''}.`,
-              aiExplanationEn: `🚀 [Binance Live Futures] Opened ${positionSide} order! Qty: ${targetQty}, Leverage: ${leverage}x${slInfo ? `, Protective SL: $${slInfo}` : ''}.`,
+              aiExplanationAr: `🚀 [بينانس عقود آجلة حقيقية] تم فتح أمر ${positionSide === "LONG" ? "شراء/صعود" : "بيع/هبوط"}! الكمية: ${targetQty} | الرافعة: ${leverage}x${slInfo ? ` | وقف الخسارة الآلي: $${slInfo}` : ''}${advLineAr}.`,
+              aiExplanationEn: `🚀 [Binance Live Futures] Opened ${positionSide} order! Qty: ${targetQty}, Leverage: ${leverage}x${slInfo ? `, Protective SL: $${slInfo}` : ''}${advLineEn}.`,
             });
           }
         } else {
@@ -1278,12 +1523,37 @@ export default function FuturesTrading({
 
     const parsedEntry = orderType === "LIMIT" && parseFloat(limitPrice) > 0 ? parseFloat(limitPrice) : currentSpotPrice;
     const parsedSl = parseFloat(stopLoss);
+    const parsedTp = parseFloat(takeProfit);
     const autoSlOffset = Math.min(0.04, 0.12 / Math.max(1, leverage));
     const resolvedStopLoss = !isNaN(parsedSl) && parsedSl > 0
       ? parsedSl
-      : autoStopLoss5Percent
-        ? parseFloat((positionSide === "LONG" ? parsedEntry * (1 - autoSlOffset) : parsedEntry * (1 + autoSlOffset)).toFixed(parsedEntry < 1 ? 4 : 2))
+      : resolvedManualAdvisorPlan?.stopLoss
+        ? resolvedManualAdvisorPlan.stopLoss
+        : autoStopLoss5Percent
+          ? parseFloat((positionSide === "LONG" ? parsedEntry * (1 - autoSlOffset) : parsedEntry * (1 + autoSlOffset)).toFixed(parsedEntry < 1 ? 4 : 2))
+          : undefined;
+    const resolvedTakeProfit = !isNaN(parsedTp) && parsedTp > 0
+      ? parsedTp
+      : resolvedManualAdvisorPlan
+        ? (advisorTpLevel === 3 ? resolvedManualAdvisorPlan.tp3 : advisorTpLevel === 2 ? resolvedManualAdvisorPlan.tp2 : resolvedManualAdvisorPlan.tp1)
         : undefined;
+
+    if (resolvedManualAdvisorPlan) {
+      saveFuturesPositionTargets({
+        symbol: activePair.symbol,
+        cleanSymbol: activePair.symbol.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+        side: positionSide,
+        entryPrice: parsedEntry,
+        stopLoss: resolvedStopLoss || resolvedManualAdvisorPlan.stopLoss,
+        tp1: resolvedManualAdvisorPlan.tp1,
+        tp2: resolvedManualAdvisorPlan.tp2,
+        tp3: resolvedManualAdvisorPlan.tp3,
+        step: advisorTpLevel,
+        source: resolvedManualAdvisorPlan.source,
+        horizon: resolvedManualAdvisorPlan.horizon,
+        updatedAt: Date.now(),
+      });
+    }
 
     const newPosition: FuturesPosition = {
       id: `pos-${Date.now()}`,
@@ -1299,6 +1569,7 @@ export default function FuturesTrading({
       unrealizedPnl: 0,
       unrealizedPnlPercent: 0,
       stopLoss: resolvedStopLoss,
+      takeProfit: resolvedTakeProfit,
       trailingStopEnabled: trailingStopEnabled,
       trailingStopOffset: trailingStopOffset
         ? parseFloat(trailingStopOffset)
@@ -1447,7 +1718,7 @@ export default function FuturesTrading({
         }
       }
 
-      const plan = computeHorizonTradePlan({
+      const computedPlan = computeHorizonTradePlan({
         horizon: hProfile.id,
         direction,
         currentPrice: priceToUse,
@@ -1456,6 +1727,54 @@ export default function FuturesTrading({
         overrides: activeHorizonOverrides,
         confirmationStatus: "CONFIRMED",
       });
+
+      // Prefer saved AI Advisor plan drawn by the analyst for this symbol & direction
+      const expectedSide: "BUY" | "SELL" = direction === "LONG" ? "BUY" : "SELL";
+      const savedQuickPlan = getAdvisorTarget(activePair.symbol, expectedSide);
+      const useSavedQuickPlan = isPlanPriceValidForSide(savedQuickPlan, expectedSide, priceToUse);
+      const plan = useSavedQuickPlan && savedQuickPlan
+        ? {
+            ...computedPlan,
+            stopLoss: {
+              ...computedPlan.stopLoss,
+              price: savedQuickPlan.stopLoss,
+              pct: savedQuickPlan.slPct ?? parseFloat(((Math.abs(priceToUse - savedQuickPlan.stopLoss) / priceToUse) * 100).toFixed(2)),
+            },
+            targets: [
+              { ...computedPlan.targets[0], price: savedQuickPlan.tp1, pct: savedQuickPlan.tp1Pct ?? parseFloat(((Math.abs(savedQuickPlan.tp1 - priceToUse) / priceToUse) * 100).toFixed(2)) },
+              { ...computedPlan.targets[1], price: savedQuickPlan.tp2, pct: savedQuickPlan.tp2Pct ?? parseFloat(((Math.abs(savedQuickPlan.tp2 - priceToUse) / priceToUse) * 100).toFixed(2)) },
+              { ...computedPlan.targets[2], price: savedQuickPlan.tp3, pct: savedQuickPlan.tp3Pct ?? parseFloat(((Math.abs(savedQuickPlan.tp3 - priceToUse) / priceToUse) * 100).toFixed(2)) },
+            ] as typeof computedPlan.targets,
+          }
+        : computedPlan;
+
+      if (!useSavedQuickPlan) {
+        saveAdvisorTarget({
+          symbol: activePair.symbol,
+          cleanSymbol: activePair.symbol.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+          direction,
+          side: expectedSide,
+          horizon: hProfile.id,
+          horizonLabelAr: hProfile.shortLabelAr,
+          horizonLabelEn: hProfile.labelEn,
+          entryMin: plan.entryMin,
+          entryMax: plan.entryMax,
+          entryMid: priceToUse,
+          tp1: plan.targets[0].price,
+          tp2: plan.targets[1].price,
+          tp3: plan.targets[2].price,
+          tp1Pct: plan.targets[0].pct,
+          tp2Pct: plan.targets[1].pct,
+          tp3Pct: plan.targets[2].pct,
+          stopLoss: plan.stopLoss.price,
+          slPct: plan.stopLoss.pct,
+          support: plan.support,
+          resistance: plan.resistance,
+          confirmationStatus: "CONFIRMED",
+          source: "SMART_ADVISOR_GATE",
+          updatedAt: Date.now(),
+        });
+      }
 
       const isLiveMode = Boolean(isLiveTrading && apiConnection?.isConnected && apiConnection?.apiKey && apiConnection?.apiSecret);
       const totalFuturesBalance = isLiveMode
@@ -1571,6 +1890,20 @@ export default function FuturesTrading({
           }
 
           lastTradeOpenTimeRef.current = Date.now();
+          saveFuturesPositionTargets({
+            symbol: activePair.symbol,
+            cleanSymbol: normSym,
+            side: direction,
+            entryPrice: priceToUse,
+            stopLoss: plan.stopLoss.price,
+            tp1: plan.targets[0].price,
+            tp2: plan.targets[1].price,
+            tp3: plan.targets[2].price,
+            step: 1,
+            source: useSavedQuickPlan && savedQuickPlan ? savedQuickPlan.source : "SMART_ADVISOR_GATE",
+            horizon: hProfile.id,
+            updatedAt: Date.now(),
+          });
           setAlgoTradedSymbols((prev) => (prev.includes(activePair.symbol.toUpperCase()) ? prev : [...prev, activePair.symbol.toUpperCase()]));
           setTimeout(() => fetchRealFuturesData(true), 1200);
 
@@ -1628,6 +1961,20 @@ export default function FuturesTrading({
         };
 
         setPositions((prev) => [newPosition, ...prev]);
+        saveFuturesPositionTargets({
+          symbol: activePair.symbol,
+          cleanSymbol: normSym,
+          side: direction,
+          entryPrice: priceToUse,
+          stopLoss: plan.stopLoss.price,
+          tp1: plan.targets[0].price,
+          tp2: plan.targets[1].price,
+          tp3: plan.targets[2].price,
+          step: 1,
+          source: useSavedQuickPlan && savedQuickPlan ? savedQuickPlan.source : "SMART_ADVISOR_GATE",
+          horizon: hProfile.id,
+          updatedAt: Date.now(),
+        });
         setAlgoTradedSymbols((prev) => (prev.includes(activePair.symbol.toUpperCase()) ? prev : [...prev, activePair.symbol.toUpperCase()]));
         lastTradeOpenTimeRef.current = Date.now();
 
@@ -2349,6 +2696,7 @@ export default function FuturesTrading({
               leverage: currentLev,
               price: priceToUse,
               useTestnet: apiConnection?.useTestnet === true,
+              tradingHorizon: activeHorizonProfile.id,
             });
             if (!algoVerdict.approved) {
               lastCloseTimeRef.current[targetPair.symbol.toUpperCase()] = Date.now();
@@ -2369,6 +2717,14 @@ export default function FuturesTrading({
               }
               return;
             }
+
+            const algoSavedPlan = getAdvisorTarget(targetPair.symbol, algoAdvisorSide);
+            const algoResolvedPlan = isPlanPriceValidForSide(algoSavedPlan, algoAdvisorSide, priceToUse)
+              ? algoSavedPlan
+              : isPlanPriceValidForSide(algoVerdict.advisorPlan, algoAdvisorSide, priceToUse)
+                ? algoVerdict.advisorPlan || null
+                : null;
+            const algoEffectiveSl = algoResolvedPlan?.stopLoss ?? decision.stopLossRef;
 
             const lockKey = `${targetPair.symbol}-${tradeSide}`;
             if (executionLockRef.current[lockKey]) return;
@@ -2397,7 +2753,7 @@ export default function FuturesTrading({
                   marginType: "ISOLATED", // Include marginType
                   positionSide: tradeSide, // Support Hedge Mode
                   source: "ALGO_BOT",
-                  stopLoss: decision.stopLossRef,
+                  stopLoss: algoEffectiveSl,
                   autoStopLoss: true,
                 }),
               });
@@ -2406,6 +2762,22 @@ export default function FuturesTrading({
                 const resData = await response.json();
                 if (resData.success) {
                   lastTradeOpenTimeRef.current = Date.now();
+                  if (algoResolvedPlan) {
+                    saveFuturesPositionTargets({
+                      symbol: targetPair.symbol,
+                      cleanSymbol,
+                      side: tradeSide,
+                      entryPrice: priceToUse,
+                      stopLoss: algoEffectiveSl || algoResolvedPlan.stopLoss,
+                      tp1: algoResolvedPlan.tp1,
+                      tp2: algoResolvedPlan.tp2,
+                      tp3: algoResolvedPlan.tp3,
+                      step: 1,
+                      source: algoResolvedPlan.source,
+                      horizon: algoResolvedPlan.horizon,
+                      updatedAt: Date.now(),
+                    });
+                  }
                   setAlgoTradedSymbols((prev) => {
                     const sym = targetPair.symbol.toUpperCase();
                     if (!prev.includes(sym)) {
@@ -3279,6 +3651,61 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                           <ShieldCheck className="w-3 h-3" />
                           {lang === 'ar' ? 'درع تلقائي 5%' : 'Auto Shield 5%'}
                         </button>
+                      </div>
+
+                      {/* AI Advisor Targets Sync Control (Manual Futures) */}
+                      <div className="bg-indigo-950/25 border border-indigo-500/30 rounded-lg p-2 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={useAdvisorTargets}
+                              onChange={(e) => setUseAdvisorTargets(e.target.checked)}
+                              className="accent-indigo-500"
+                            />
+                            <Target className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                            <span>{lang === "ar" ? "أهداف المستشار تلقائياً (SL + TP1/2/3)" : "Auto Advisor Targets (SL + TP1/2/3)"}</span>
+                          </label>
+                          {advisorPlanForPair && (
+                            <button
+                              type="button"
+                              onClick={() => applyAdvisorPlanToFuturesForm(advisorPlanForPair, advisorTpLevel)}
+                              className="text-[9px] font-bold px-2 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/30 cursor-pointer"
+                            >
+                              {lang === "ar" ? "تطبيق" : "Apply"}
+                            </button>
+                          )}
+                        </div>
+                        {advisorPlanForPair ? (
+                          <div className="flex flex-wrap items-center justify-between gap-1 text-[9px] font-mono">
+                            <span className="text-rose-400 font-bold">SL: ${formatAdvisorPrice(advisorPlanForPair.stopLoss, activePair.currentPrice)}</span>
+                            <div className="flex items-center gap-1">
+                              {([1, 2, 3] as const).map((lvl) => {
+                                const val = lvl === 3 ? advisorPlanForPair.tp3 : lvl === 2 ? advisorPlanForPair.tp2 : advisorPlanForPair.tp1;
+                                return (
+                                  <button
+                                    key={lvl}
+                                    type="button"
+                                    onClick={() => setAdvisorTpLevel(lvl)}
+                                    className={`px-1.5 py-0.5 rounded border cursor-pointer ${
+                                      advisorTpLevel === lvl
+                                        ? "bg-emerald-600/30 border-emerald-400 text-emerald-200 font-bold"
+                                        : "bg-slate-950/60 border-slate-800 text-slate-400"
+                                    }`}
+                                  >
+                                    TP{lvl}: ${formatAdvisorPrice(val, activePair.currentPrice)}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="block text-[9px] text-slate-400">
+                            {lang === "ar"
+                              ? "سيتم سحب أهداف المستشار تلقائياً عند فتح الصفقة (اليدوية أو التلقائية)."
+                              : "Advisor TP/SL plan is pulled automatically on every Manual or Auto entry."}
+                          </span>
+                        )}
                       </div>
 
                       {!autoStopLoss5Percent ? (

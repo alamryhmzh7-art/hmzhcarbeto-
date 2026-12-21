@@ -788,6 +788,87 @@ export async function handleNativeApiRequest(
       return jsonResponse(formatted);
     }
 
+    // 5b. Full Live Binance USDT Coin Catalog (Spot & Futures)
+    if (pathname === '/api/gateway/binance-coins') {
+      const cacheKey = 'almoharif_binance_coins_cache_v1';
+      const force = urlObj.searchParams.get('refresh') === '1';
+      if (!force) {
+        const cached = loadJsonStorage<{ timestamp: number; coins: any[] } | null>(cacheKey, null);
+        if (cached && Array.isArray(cached.coins) && cached.coins.length > 50 && Date.now() - cached.timestamp < 10 * 60 * 1000) {
+          return jsonResponse({ coins: cached.coins, cached: true, updatedAt: cached.timestamp });
+        }
+      }
+
+      const excludedBases = new Set(['USDC', 'FDUSD', 'TUSD', 'USDP', 'EUR', 'DAI', 'AEUR', 'USD1', 'BUSD']);
+      const leveragedSuffix = /(UP|DOWN|BULL|BEAR)$/;
+      let rawTickers: any[] = [];
+      for (const base of [
+        'https://data-api.binance.vision',
+        'https://api.binance.com',
+        'https://api.binance.us',
+      ]) {
+        try {
+          const r = await nativeHttp(`${base}/api/v3/ticker/24hr`, { method: 'GET' });
+          if (r.ok && Array.isArray(r.data) && r.data.length > 50) {
+            rawTickers = r.data;
+            break;
+          }
+        } catch {
+          // continue
+        }
+      }
+
+      const futuresSet = new Set<string>();
+      try {
+        const fr = await nativeHttp('https://fapi.binance.com/fapi/v1/exchangeInfo', { method: 'GET' });
+        if (fr.ok && Array.isArray(fr.data?.symbols)) {
+          for (const s of fr.data.symbols) {
+            if (s?.quoteAsset === 'USDT' && s?.contractType === 'PERPETUAL' && s?.status === 'TRADING') {
+              futuresSet.add(String(s.symbol).toUpperCase());
+            }
+          }
+        }
+      } catch {
+        // ignore futures lookup failures on mobile
+      }
+
+      const coins = rawTickers
+        .filter((t: any) => {
+          const sym = String(t?.symbol || '').toUpperCase();
+          if (!sym.endsWith('USDT') || sym.length <= 4) return false;
+          const base = sym.slice(0, -4);
+          if (excludedBases.has(base)) return false;
+          if (leveragedSuffix.test(base) && base.length > 4) return false;
+          const price = parseFloat(t.lastPrice);
+          const qVol = parseFloat(t.quoteVolume);
+          return Number.isFinite(price) && price > 0 && Number.isFinite(qVol) && qVol > 0;
+        })
+        .map((t: any) => {
+          const sym = String(t.symbol).toUpperCase();
+          const base = sym.slice(0, -4);
+          return {
+            symbol: `${base}/USDT`,
+            rawSymbol: sym,
+            baseAsset: base,
+            quoteAsset: 'USDT',
+            currentPrice: parseFloat(t.lastPrice) || 0,
+            change24h: parseFloat(t.priceChangePercent) || 0,
+            high24h: parseFloat(t.highPrice) || 0,
+            low24h: parseFloat(t.lowPrice) || 0,
+            volume24h: parseFloat(t.quoteVolume) || 0,
+            isFutures: futuresSet.has(sym),
+          };
+        })
+        .sort((a: any, b: any) => b.volume24h - a.volume24h);
+
+      if (coins.length > 0) {
+        const payload = { timestamp: Date.now(), coins };
+        saveJsonStorage(cacheKey, payload);
+        return jsonResponse({ coins, cached: false, updatedAt: payload.timestamp });
+      }
+      return jsonResponse({ coins: [], error: 'Unable to load Binance coins' }, 503);
+    }
+
     // 6. Klines
     if (pathname === '/api/gateway/klines') {
       const symbol = urlObj.searchParams.get('symbol') || 'BTCUSDT';
@@ -1812,7 +1893,33 @@ export async function handleNativeApiRequest(
 * **Stop Loss (SL):** \`$${fmtP(coinPlan.stopLoss.price)}\` (${coinPlan.stopLoss.pct}%)
 * **Why (Brief):** RSI 15m **${rsi15}** | RSI 1h **${rsi1h}** | Support \`$${fmtP(support)}\` | Resistance \`$${fmtP(resistance)}\` | Score **${decision.score}/100**.${syncBanner}`;
 
-      return jsonResponse({ reply, resolvedSymbol: targetSymbol, nativeQuant: true });
+      const advisorPlan = {
+        symbol: targetSymbol,
+        cleanSymbol: cleanPair,
+        direction: planDir,
+        side: (planDir === 'LONG' ? 'BUY' : 'SELL') as 'BUY' | 'SELL',
+        horizon: hProfile.id,
+        horizonLabelAr: hProfile.shortLabelAr,
+        horizonLabelEn: hProfile.labelEn,
+        entryMin: coinPlan.entryMin,
+        entryMax: coinPlan.entryMax,
+        entryMid: Number(((coinPlan.entryMin + coinPlan.entryMax) / 2).toPrecision(6)),
+        tp1: coinPlan.targets[0].price,
+        tp2: coinPlan.targets[1].price,
+        tp3: coinPlan.targets[2].price,
+        tp1Pct: coinPlan.targets[0].pct,
+        tp2Pct: coinPlan.targets[1].pct,
+        tp3Pct: coinPlan.targets[2].pct,
+        stopLoss: coinPlan.stopLoss.price,
+        slPct: coinPlan.stopLoss.pct,
+        support,
+        resistance,
+        confirmationStatus: coinPlan.confirmationStatus,
+        source: 'GEMINI_ANALYSIS' as const,
+        updatedAt: Date.now(),
+      };
+
+      return jsonResponse({ reply, resolvedSymbol: targetSymbol, nativeQuant: true, advisorPlan });
     }
 
     // 18. Sentiment Gauge (/api/gemini/sentiment) — Exact match for MarketGauge.tsx & server.ts

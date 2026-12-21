@@ -11,9 +11,16 @@ import {
   TrendingUp, TrendingDown, Award, Zap, Activity, BarChart3, HelpCircle,
   ShieldCheck, ShieldAlert, CheckCircle2, XCircle, Copy, Check
 } from 'lucide-react';
-import { MarketPair, TradingBot } from '../types';
+import { MarketPair, TradingBot, AdvisorTargetPlan } from '../types';
 import { SmartAdvisorVerdict } from '../utils/smartAdvisor';
 import { nativeApiFetch } from '../utils/nativeExchangeGateway';
+import {
+  ADVISOR_TARGET_UPDATED_EVENT,
+  formatAdvisorPrice,
+  getAdvisorTarget,
+  removeAdvisorTarget,
+  saveAdvisorTarget,
+} from '../utils/advisorTargets';
 import {
   TradingHorizon,
   HorizonOverridesMap,
@@ -84,6 +91,13 @@ export default function AIAnalyst({
   const [volOrderSymbols, setVolOrderSymbols] = useState<string[]>([]);
   const lastVolOrderRefreshRef = useRef<number>(0);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const [savedTargetsVersion, setSavedTargetsVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const onTargetUpdate = () => setSavedTargetsVersion((v) => v + 1);
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdate);
+    return () => window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdate);
+  }, []);
 
   const handleCopyMessage = (id: string, text: string) => {
     navigator.clipboard?.writeText(text).then(() => {
@@ -307,6 +321,10 @@ export default function AIAnalyst({
 
       if (!response.ok) {
         throw new Error(data.error || 'Server error during API proxy request');
+      }
+
+      if (data?.advisorPlan && data.advisorPlan.tp1 > 0 && data.advisorPlan.stopLoss > 0) {
+        saveAdvisorTarget(data.advisorPlan as AdvisorTargetPlan);
       }
 
       // Append Assistant Message
@@ -664,6 +682,53 @@ export default function AIAnalyst({
               ))}
             </div>
           </div>
+
+          {(() => {
+            void savedTargetsVersion;
+            const currentPlan = inspectedPair?.symbol ? getAdvisorTarget(inspectedPair.symbol) : null;
+            if (!currentPlan) return null;
+            return (
+              <div className="bg-emerald-950/20 border border-emerald-500/30 rounded-lg p-3 space-y-2 text-[10px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-emerald-300 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    {lang === 'ar'
+                      ? `أهداف المستشار المفعّلة (${currentPlan.symbol})`
+                      : `Synced Advisor Targets (${currentPlan.symbol})`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => removeAdvisorTarget(currentPlan.symbol)}
+                    className="text-[9px] text-slate-400 hover:text-rose-400 cursor-pointer"
+                  >
+                    {lang === 'ar' ? 'مسح' : 'Clear'}
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5 font-mono text-[10px]">
+                  <div className="bg-slate-950/60 rounded p-1.5 border border-slate-800/60">
+                    <span className="text-slate-500 block text-[9px]">{lang === 'ar' ? 'الاتجاه' : 'Direction'}</span>
+                    <span className={currentPlan.side === 'BUY' ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
+                      {currentPlan.side === 'BUY' ? 'LONG / BUY' : 'SHORT / SELL'}
+                    </span>
+                  </div>
+                  <div className="bg-slate-950/60 rounded p-1.5 border border-slate-800/60">
+                    <span className="text-slate-500 block text-[9px]">{lang === 'ar' ? 'وقف الخسارة (SL)' : 'Stop Loss'}</span>
+                    <span className="text-rose-400 font-bold">${formatAdvisorPrice(currentPlan.stopLoss, currentPlan.entryMid)}</span>
+                  </div>
+                  <div className="bg-slate-950/60 rounded p-1.5 border border-slate-800/60 col-span-2 flex flex-wrap items-center justify-between gap-1">
+                    <span className="text-emerald-400">TP1: ${formatAdvisorPrice(currentPlan.tp1, currentPlan.entryMid)}</span>
+                    <span className="text-emerald-300">TP2: ${formatAdvisorPrice(currentPlan.tp2, currentPlan.entryMid)}</span>
+                    <span className="text-teal-300">TP3: ${formatAdvisorPrice(currentPlan.tp3, currentPlan.entryMid)}</span>
+                  </div>
+                </div>
+                <span className="block text-[9px] text-emerald-300/80">
+                  {lang === 'ar'
+                    ? '✓ مرتبط تلقائياً بتداول البوتات والتداول الفوري (Spot).'
+                    : '✓ Automatically synced to Bot & Spot trading.'}
+                </span>
+              </div>
+            );
+          })()}
 
           <div className="border-t border-slate-850 pt-3 text-[10px] text-slate-500 leading-normal bg-slate-950/40 p-2.5 rounded-lg border border-slate-850">
             <div className="flex items-start gap-1.5 ">

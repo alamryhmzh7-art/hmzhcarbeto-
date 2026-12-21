@@ -5,6 +5,7 @@
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { nativeApiFetch } from '../utils/nativeExchangeGateway';
+import { emitSettingsDirty } from '../utils/cloudSyncBus';
 import { 
   ResponsiveContainer, 
   AreaChart, 
@@ -36,9 +37,20 @@ import {
   Globe,
   Database,
   Wifi,
-  WifiOff
+  WifiOff,
+  Brain,
+  Zap,
+  TrendingUp,
+  TrendingDown,
+  Copy,
+  Check
 } from 'lucide-react';
 import { MarketPair } from '../types';
+import {
+  getAdvisorTarget,
+  ADVISOR_TARGET_UPDATED_EVENT,
+  formatAdvisorPrice,
+} from '../utils/advisorTargets';
 
 const WHALE_CHART_MARGIN = { top: 10, right: 10, left: -20, bottom: 5 };
 const WHALE_CHART_INIT_DIM = { width: 520, height: 240 };
@@ -49,6 +61,8 @@ interface WhaleTrackerProps {
   lang: 'ar' | 'en';
   pairs: MarketPair[];
   isVisible?: boolean;
+  tradingHorizon?: string;
+  whaleTradingEnabled?: boolean;
   onWhaleSignal?: (signal: {
     symbol: string;
     type: 'INFLOW' | 'OUTFLOW' | 'TRANSFER' | 'CONTRACT';
@@ -57,6 +71,7 @@ interface WhaleTrackerProps {
     classification_ar: string;
     classification_en: string;
   }) => void;
+  onOpenCoinTab?: (symbol: string, targetTab: 'ai' | 'spot' | 'futures') => void;
 }
 
 interface WhaleTransaction {
@@ -74,11 +89,28 @@ interface WhaleTransaction {
   classification_ar: string;
 }
 
-export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSignal }: WhaleTrackerProps) {
+export default function WhaleTracker({
+  lang,
+  pairs,
+  isVisible = true,
+  tradingHorizon,
+  whaleTradingEnabled = false,
+  onWhaleSignal,
+  onOpenCoinTab,
+}: WhaleTrackerProps) {
   const onWhaleSignalRef = React.useRef(onWhaleSignal);
   React.useEffect(() => {
     onWhaleSignalRef.current = onWhaleSignal;
   }, [onWhaleSignal]);
+
+  const [advisorTargetsTick, setAdvisorTargetsTick] = useState(0);
+  const [copiedTxId, setCopiedTxId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onTargetUpdate = () => setAdvisorTargetsTick((n) => n + 1);
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdate);
+    return () => window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdate);
+  }, []);
 
   const loadWhalePrefs = () => {
     try {
@@ -120,10 +152,34 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
         'almoharif_whale_tracker_prefs',
         JSON.stringify({ soundEnabled, minUSDValue, selectedAsset, activeSubTab }),
       );
+      emitSettingsDirty();
     } catch {
       // ignore
     }
   }, [soundEnabled, minUSDValue, selectedAsset, activeSubTab]);
+
+  // Apply remote cloud config changes (App <-> Web sync) immediately
+  useEffect(() => {
+    const onCloudApplied = () => {
+      try {
+        const p = loadWhalePrefs();
+        if (typeof p.soundEnabled === 'boolean') setSoundEnabled(p.soundEnabled);
+        if (Number.isFinite(Number(p.minUSDValue)) && Number(p.minUSDValue) > 0) {
+          const val = Number(p.minUSDValue);
+          setMinUSDValue(val);
+          setTempMinUSDValue(val);
+        }
+        if (typeof p.selectedAsset === 'string' && p.selectedAsset) setSelectedAsset(p.selectedAsset);
+        if (p.activeSubTab === 'feed' || p.activeSubTab === 'charts' || p.activeSubTab === 'walls' || p.activeSubTab === 'ai') {
+          setActiveSubTab(p.activeSubTab);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('almoharif:cloud-config-applied', onCloudApplied);
+    return () => window.removeEventListener('almoharif:cloud-config-applied', onCloudApplied);
+  }, []);
 
   // AI analysis states
   const [aiLoading, setAiLoading] = useState<boolean>(false);
@@ -635,6 +691,98 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
     });
   }, [transactions, selectedAsset, minUSDValue]);
 
+  const formatUsdCompact = (val: number) => {
+    const abs = Math.abs(val);
+    if (abs >= 1e9) return `$${(abs / 1e9).toFixed(2)}B`;
+    if (abs >= 1e6) return `$${(abs / 1e6).toFixed(2)}M`;
+    if (abs >= 1e3) return `$${(abs / 1e3).toFixed(0)}K`;
+    return `$${abs.toFixed(0)}`;
+  };
+
+  // Real live KPI flow metrics computed from current whale feed window
+  const whaleFlowStats = useMemo(() => {
+    let outflowUsd = 0;
+    let inflowUsd = 0;
+    let outflowCount = 0;
+    let inflowCount = 0;
+    for (const tx of filteredTransactions) {
+      if (tx.type === 'OUTFLOW') {
+        outflowUsd += tx.usdValue;
+        outflowCount += 1;
+      } else if (tx.type === 'INFLOW') {
+        inflowUsd += tx.usdValue;
+        inflowCount += 1;
+      }
+    }
+    const netUsd = outflowUsd - inflowUsd;
+    const ratio = inflowUsd > 0 ? outflowUsd / inflowUsd : outflowUsd > 0 ? 9.99 : 1.0;
+    let bias: 'STRONG_BUY' | 'BUY' | 'NEUTRAL' | 'SELL' | 'STRONG_SELL' = 'NEUTRAL';
+    if (ratio >= 1.7 && outflowUsd > 0) bias = 'STRONG_BUY';
+    else if (ratio >= 1.2 && outflowUsd > 0) bias = 'BUY';
+    else if (ratio <= 0.58 && inflowUsd > 0) bias = 'STRONG_SELL';
+    else if (ratio <= 0.82 && inflowUsd > 0) bias = 'SELL';
+    return {
+      outflowUsd,
+      inflowUsd,
+      netUsd,
+      ratio,
+      outflowCount,
+      inflowCount,
+      bias,
+      totalCount: filteredTransactions.length,
+    };
+  }, [filteredTransactions]);
+
+  // Smart per-coin whale confluence paired with saved AI Advisor plans
+  const assetConfluenceList = useMemo(() => {
+    const map = new Map<string, { asset: string; outflowUsd: number; inflowUsd: number; count: number; lastTs: number }>();
+    for (const tx of filteredTransactions) {
+      const asset = String(tx.symbol || '').toUpperCase();
+      if (!asset || asset === 'USDT' || asset === 'USDC') continue;
+      const cur = map.get(asset) || { asset, outflowUsd: 0, inflowUsd: 0, count: 0, lastTs: 0 };
+      if (tx.type === 'OUTFLOW') cur.outflowUsd += tx.usdValue;
+      else if (tx.type === 'INFLOW') cur.inflowUsd += tx.usdValue;
+      cur.count += 1;
+      if (tx.timestampMs > cur.lastTs) cur.lastTs = tx.timestampMs;
+      map.set(asset, cur);
+    }
+
+    return Array.from(map.values())
+      .map((row) => {
+        const net = row.outflowUsd - row.inflowUsd;
+        const total = row.outflowUsd + row.inflowUsd;
+        const dominance = total > 0 ? Math.abs(net) / total : 0;
+        const bias: 'ACCUMULATING' | 'DISTRIBUTING' | 'NEUTRAL' =
+          net > total * 0.15 ? 'ACCUMULATING' : net < -total * 0.15 ? 'DISTRIBUTING' : 'NEUTRAL';
+        const score = Math.min(98, Math.max(45, Math.round(50 + dominance * 45 + Math.min(row.count, 5) * 1.5)));
+        const pairSymbol = `${row.asset}/USDT`;
+        const matchedPair = pairs.find((p) => p.baseAsset.toUpperCase() === row.asset) || null;
+        const advisorPlan = getAdvisorTarget(pairSymbol);
+        const advisorMatches =
+          Boolean(advisorPlan) &&
+          ((bias === 'ACCUMULATING' && advisorPlan?.side === 'BUY') ||
+            (bias === 'DISTRIBUTING' && advisorPlan?.side === 'SELL'));
+        const advisorConflicts =
+          Boolean(advisorPlan) &&
+          ((bias === 'ACCUMULATING' && advisorPlan?.side === 'SELL') ||
+            (bias === 'DISTRIBUTING' && advisorPlan?.side === 'BUY'));
+        return {
+          ...row,
+          pairSymbol,
+          matchedPair,
+          net,
+          total,
+          bias,
+          score,
+          advisorPlan,
+          advisorMatches,
+          advisorConflicts,
+        };
+      })
+      .sort((a, b) => b.total - a.total)
+      .slice(0, 6);
+  }, [filteredTransactions, pairs, advisorTargetsTick]);
+
   // Pre-seed chart data representing Whale Net-Inflow & Outflow (in millions) for 15 days
   const chartData30Days = useMemo(() => {
     return [
@@ -681,7 +829,16 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
           'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-          active_positions: filteredTransactions.slice(0, 5)
+          active_positions: filteredTransactions.slice(0, 8),
+          summary: whaleFlowStats,
+          confluence: assetConfluenceList.map((c) => ({
+            symbol: c.pairSymbol,
+            bias: c.bias,
+            netUsd: c.net,
+            score: c.score,
+            advisorSide: c.advisorPlan?.side || null,
+          })),
+          tradingHorizon,
         })
       });
 
@@ -913,12 +1070,19 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
         {activeSubTab === 'feed' && (
           <div className="flex flex-col gap-4">
             
-            {/* Short Live Statistics Alert */}
+            {/* Live Computed Whale Flow KPI Cards */}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <div className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-900/30 flex items-center justify-between">
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold uppercase">{lang === 'ar' ? 'عمليات سحب الحوت (صعودي)' : 'Whale Withdrawals (Bullish)'}</span>
-                  <span className="text-lg font-black text-emerald-400 antialiased font-mono mt-1 block">+$85.24M USDT</span>
+                  <span className="text-[10px] text-slate-400 block font-bold uppercase">
+                    {lang === 'ar' ? 'سحب الحيتان (تجميع صعودي)' : 'Whale Withdrawals (Bullish)'}
+                  </span>
+                  <span className="text-lg font-black text-emerald-400 antialiased font-mono mt-1 block">
+                    +{formatUsdCompact(whaleFlowStats.outflowUsd)}
+                  </span>
+                  <span className="text-[10px] text-emerald-300/70 font-mono">
+                    {lang === 'ar' ? `${whaleFlowStats.outflowCount} عملية سحب` : `${whaleFlowStats.outflowCount} outflows`}
+                  </span>
                 </div>
                 <div className="p-1.5 rounded bg-emerald-950 text-emerald-400">
                   <ArrowDownLeft className="w-5 h-5 text-emerald-400" />
@@ -927,27 +1091,205 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
 
               <div className="p-3 rounded-lg bg-rose-950/20 border border-rose-900/30 flex items-center justify-between">
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold uppercase">{lang === 'ar' ? 'إيداعات المنصة (هبوطي)' : 'Exchange Inflows (Bearish)'}</span>
-                  <span className="text-lg font-black text-rose-455 antialiased font-mono text-rose-400 mt-1 block">-$38.15M USDT</span>
+                  <span className="text-[10px] text-slate-400 block font-bold uppercase">
+                    {lang === 'ar' ? 'إيداعات المنصات (ضغط بيعي)' : 'Exchange Inflows (Bearish)'}
+                  </span>
+                  <span className="text-lg font-black antialiased font-mono text-rose-400 mt-1 block">
+                    -{formatUsdCompact(whaleFlowStats.inflowUsd)}
+                  </span>
+                  <span className="text-[10px] text-rose-300/70 font-mono">
+                    {lang === 'ar' ? `${whaleFlowStats.inflowCount} عملية إيداع` : `${whaleFlowStats.inflowCount} inflows`}
+                  </span>
                 </div>
                 <div className="p-1.5 rounded bg-rose-950 text-rose-400">
                   <ArrowUpRight className="w-5 h-5 text-rose-400" />
                 </div>
               </div>
 
-              <div className="p-3 rounded-lg bg-slate-950/40 border border-slate-850 flex items-center justify-between col-span-1">
+              <div className="p-3 rounded-lg bg-slate-950/40 border border-slate-800 flex items-center justify-between col-span-1">
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold uppercase">{lang === 'ar' ? 'زخم تجميع الـ 24 ساعة' : 'Whale Index Factor'}</span>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <span className="text-lg font-black text-indigo-400 antialiased font-mono">2.23x</span>
-                    <span className="text-[9px] text-emerald-400 px-1 py-0.2 rounded bg-emerald-950 font-bold border border-emerald-900/40 font-mono">STRONG BUY</span>
+                  <span className="text-[10px] text-slate-400 block font-bold uppercase">
+                    {lang === 'ar' ? 'صافي الضغط وزخم الحيتان' : 'Live Net Pressure & Ratio'}
+                  </span>
+                  <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                    <span className="text-lg font-black text-indigo-400 antialiased font-mono">
+                      {whaleFlowStats.ratio.toFixed(2)}x
+                    </span>
+                    <span
+                      className={`text-[9px] px-1.5 py-0.5 rounded font-bold border font-mono ${
+                        whaleFlowStats.bias === 'STRONG_BUY' || whaleFlowStats.bias === 'BUY'
+                          ? 'text-emerald-400 bg-emerald-950 border-emerald-900/50'
+                          : whaleFlowStats.bias === 'STRONG_SELL' || whaleFlowStats.bias === 'SELL'
+                            ? 'text-rose-400 bg-rose-950 border-rose-900/50'
+                            : 'text-amber-300 bg-amber-950/60 border-amber-900/50'
+                      }`}
+                    >
+                      {whaleFlowStats.bias === 'STRONG_BUY'
+                        ? lang === 'ar' ? 'تجميع قوي' : 'STRONG BUY'
+                        : whaleFlowStats.bias === 'BUY'
+                          ? lang === 'ar' ? 'تجميع' : 'BUY'
+                          : whaleFlowStats.bias === 'STRONG_SELL'
+                            ? lang === 'ar' ? 'تصريف قوي' : 'STRONG SELL'
+                            : whaleFlowStats.bias === 'SELL'
+                              ? lang === 'ar' ? 'تصريف' : 'SELL'
+                              : lang === 'ar' ? 'محايد' : 'NEUTRAL'}
+                    </span>
                   </div>
+                  <span className={`text-[10px] font-mono ${whaleFlowStats.netUsd >= 0 ? 'text-emerald-400/80' : 'text-rose-400/80'}`}>
+                    {lang === 'ar' ? 'الصافي:' : 'Net:'} {whaleFlowStats.netUsd >= 0 ? '+' : '-'}{formatUsdCompact(whaleFlowStats.netUsd)}
+                    {whaleTradingEnabled ? (lang === 'ar' ? ' · ربط تلقائي نشط' : ' · Auto-Link ON') : ''}
+                  </span>
                 </div>
-                <div className="p-1.5 rounded bg-slate-900 text-indigo-450 text-indigo-400">
+                <div className="p-1.5 rounded bg-slate-900 text-indigo-400">
                   <Flame className="w-5 h-5 animate-pulse text-amber-500" />
                 </div>
               </div>
             </div>
+
+            {/* Smart Whale ↔ AI Advisor Confluence Matrix */}
+            {assetConfluenceList.length > 0 && (
+              <div className="rounded-xl bg-slate-950/60 border border-indigo-500/20 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <Brain className="w-4 h-4 text-indigo-400" />
+                    <span className="text-xs font-black text-white">
+                      {lang === 'ar'
+                        ? 'مصفوفة تطابق الحيتان مع خطط المستشار والتداول'
+                        : 'Smart Whale ↔ Advisor Confluence Matrix'}
+                    </span>
+                  </div>
+                  <span className="text-[10px] text-slate-400">
+                    {lang === 'ar'
+                      ? 'اضغط لتحليل العملة أو فتح صفقة فورية / آجلة مباشرة'
+                      : 'Click to analyze or jump directly to Spot / Futures'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+                  {assetConfluenceList.map((row) => {
+                    const isAccum = row.bias === 'ACCUMULATING';
+                    const isDist = row.bias === 'DISTRIBUTING';
+                    const refPrice = row.matchedPair?.currentPrice || row.advisorPlan?.entryMid || 0;
+                    return (
+                      <div
+                        key={row.asset}
+                        className={`p-3 rounded-lg border flex flex-col gap-2 transition ${
+                          row.advisorMatches
+                            ? 'bg-emerald-950/20 border-emerald-500/35'
+                            : row.advisorConflicts
+                              ? 'bg-amber-950/20 border-amber-500/30'
+                              : 'bg-slate-900/60 border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono font-black text-xs text-white">{row.pairSymbol}</span>
+                            <span
+                              className={`text-[9px] font-bold px-1.5 py-0.5 rounded inline-flex items-center gap-0.5 ${
+                                isAccum
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : isDist
+                                    ? 'bg-rose-500/15 text-rose-400'
+                                    : 'bg-slate-800 text-slate-300'
+                              }`}
+                            >
+                              {isAccum ? (
+                                <TrendingUp className="w-2.5 h-2.5" />
+                              ) : isDist ? (
+                                <TrendingDown className="w-2.5 h-2.5" />
+                              ) : null}
+                              {isAccum
+                                ? lang === 'ar' ? 'تجميع' : 'Accum'
+                                : isDist
+                                  ? lang === 'ar' ? 'تصريف' : 'Distrib'
+                                  : lang === 'ar' ? 'متوازن' : 'Neutral'}
+                            </span>
+                          </div>
+                          <span className="text-[10px] font-mono font-bold text-indigo-300">
+                            {row.score}%
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                          <span>
+                            {lang === 'ar' ? 'صافي التدفق:' : 'Net:'}{' '}
+                            <strong className={row.net >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                              {row.net >= 0 ? '+' : '-'}{formatUsdCompact(row.net)}
+                            </strong>
+                          </span>
+                          <span>
+                            {row.count} {lang === 'ar' ? 'حركات' : 'txs'}
+                          </span>
+                        </div>
+
+                        {row.advisorPlan ? (
+                          <div className="text-[10px] px-2 py-1 rounded bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                            <span
+                              className={`font-bold ${
+                                row.advisorMatches
+                                  ? 'text-emerald-400'
+                                  : row.advisorConflicts
+                                    ? 'text-amber-400'
+                                    : 'text-slate-300'
+                              }`}
+                            >
+                              {row.advisorMatches
+                                ? lang === 'ar'
+                                  ? `✅ تطابق (${row.advisorPlan.side === 'BUY' ? 'شراء' : 'بيع'})`
+                                  : `✅ Confirmed (${row.advisorPlan.side})`
+                                : row.advisorConflicts
+                                  ? lang === 'ar'
+                                    ? `⚠️ تضارب مع المستشار (${row.advisorPlan.side === 'BUY' ? 'شراء' : 'بيع'})`
+                                    : `⚠️ Conflicts Advisor (${row.advisorPlan.side})`
+                                  : lang === 'ar'
+                                    ? `المستشار: ${row.advisorPlan.side === 'BUY' ? 'شراء' : 'بيع'}`
+                                    : `Advisor: ${row.advisorPlan.side}`}
+                            </span>
+                            <span className="font-mono text-slate-300">
+                              TP1 {formatAdvisorPrice(row.advisorPlan.tp1, refPrice)} · SL {formatAdvisorPrice(row.advisorPlan.stopLoss, refPrice)}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="text-[10px] text-slate-500">
+                            {lang === 'ar'
+                              ? 'لا توجد خطة مستشار محفوظة بعد — اضغط "المستشار" لتحليلها'
+                              : 'No saved Advisor plan yet — click Analyze'}
+                          </div>
+                        )}
+
+                        {onOpenCoinTab && (
+                          <div className="flex items-center gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              onClick={() => onOpenCoinTab(row.pairSymbol, 'ai')}
+                              className="flex-1 py-1 px-2 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
+                            >
+                              <Brain className="w-3 h-3" />
+                              <span>{lang === 'ar' ? 'المستشار' : 'Advisor'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenCoinTab(row.pairSymbol, 'spot')}
+                              className="flex-1 py-1 px-2 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold cursor-pointer transition"
+                            >
+                              {lang === 'ar' ? 'فوري' : 'Spot'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onOpenCoinTab(row.pairSymbol, 'futures')}
+                              className="flex-1 py-1 px-2 rounded bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-200 text-[10px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
+                            >
+                              <Zap className="w-3 h-3" />
+                              <span>{lang === 'ar' ? 'آجلة' : 'Futures'}</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* List panel */}
             <div className="space-y-3.5 max-h-[500px] overflow-y-auto pr-1">
@@ -1025,28 +1367,56 @@ export default function WhaleTracker({ lang, pairs, isVisible = true, onWhaleSig
 
                       </div>
 
-                      {/* On-chain address hash + Explanation Details Box */}
+                      {/* On-chain address hash + Explanation + One-Click Actions */}
                       <div className="mt-3.5 pt-3.5 border-t border-slate-900/70 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                         <div className="text-xs text-slate-300 leading-relaxed max-w-2xl flex items-center gap-2">
                           <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0 animate-pulse" />
                           <span>{lang === 'ar' ? tx.classification_ar : tx.classification_en}</span>
                         </div>
 
-                        {/* Tx Hash Link */}
-                        <a 
-                          href="#"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            alert(lang === 'ar' 
-                              ? `رقم العملية الشبكية:\n${tx.txHash}\nهذه العملية مدعومة وتفاعلية بالرادار.`
-                              : `On-chain Transaction ID Address:\n${tx.txHash}\nVerified successfully on mainnet gateway.`
-                            );
-                          }}
-                          className="flex items-center gap-1 font-mono text-[10px] text-slate-500 hover:text-indigo-400 transition shrink-0 bg-slate-950/20 hover:bg-slate-950 px-2 py-1 rounded"
-                        >
-                          <span className="max-w-[120px] truncate">{tx.txHash}</span>
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                          {onOpenCoinTab && tx.symbol !== 'USDT' && tx.symbol !== 'USDC' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onOpenCoinTab(`${tx.symbol}/USDT`, 'ai')}
+                                className="px-2 py-1 rounded bg-indigo-600/20 hover:bg-indigo-600/35 border border-indigo-500/40 text-indigo-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer transition"
+                              >
+                                <Brain className="w-3 h-3" />
+                                <span>{lang === 'ar' ? 'تحليل' : 'Analyze'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenCoinTab(`${tx.symbol}/USDT`, 'spot')}
+                                className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-[10px] font-bold cursor-pointer transition"
+                              >
+                                {lang === 'ar' ? 'فوري' : 'Spot'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenCoinTab(`${tx.symbol}/USDT`, 'futures')}
+                                className="px-2 py-1 rounded bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/40 text-amber-200 text-[10px] font-bold cursor-pointer transition"
+                              >
+                                {lang === 'ar' ? 'آجلة' : 'Futures'}
+                              </button>
+                            </>
+                          )}
+
+                          {/* Non-blocking Tx Hash copy button */}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              try { navigator.clipboard?.writeText(tx.txHash); } catch { /* ignore */ }
+                              setCopiedTxId(tx.id);
+                              setTimeout(() => setCopiedTxId((cur) => (cur === tx.id ? null : cur)), 1800);
+                            }}
+                            className="flex items-center gap-1 font-mono text-[10px] text-slate-500 hover:text-indigo-400 transition shrink-0 bg-slate-950/20 hover:bg-slate-950 px-2 py-1 rounded cursor-pointer"
+                            title={tx.txHash}
+                          >
+                            <span className="max-w-[90px] truncate">{copiedTxId === tx.id ? (lang === 'ar' ? 'تم النسخ' : 'Copied') : tx.txHash}</span>
+                            {copiedTxId === tx.id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                          </button>
+                        </div>
                       </div>
 
                     </div>

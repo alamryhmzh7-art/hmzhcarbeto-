@@ -1,3 +1,6 @@
+import { AdvisorTargetPlan } from '../types';
+import { saveAdvisorTarget } from './advisorTargets';
+
 export interface SmartAdvisorVerdict {
   id: string;
   timestamp: number;
@@ -18,6 +21,7 @@ export interface SmartAdvisorVerdict {
   btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS';
   reasonAr: string;
   reasonEn: string;
+  advisorPlan?: AdvisorTargetPlan;
 }
 
 export interface ConsultAdvisorParams {
@@ -31,6 +35,7 @@ export interface ConsultAdvisorParams {
   reduceOnly?: boolean;
   isClosing?: boolean;
   positionSide?: string;
+  tradingHorizon?: string;
 }
 
 export async function consultSmartTradeAdvisor(
@@ -69,7 +74,11 @@ export async function consultSmartTradeAdvisor(
 
     const data = await resp.json().catch(() => ({}));
     if (data?.verdict) {
-      return data.verdict as SmartAdvisorVerdict;
+      const verdict = data.verdict as SmartAdvisorVerdict;
+      if (verdict.approved && verdict.advisorPlan) {
+        saveAdvisorTarget(verdict.advisorPlan);
+      }
+      return verdict;
     }
 
     return {

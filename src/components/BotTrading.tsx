@@ -7,9 +7,15 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import BotTradesHistory from './BotTradesHistory';
 import { PostMortemAnalysis } from './PostMortemAnalysis';
 import { BotTradingErrorBoundary } from './BotTradingErrorBoundary';
-import { MarketPair, TradingBot, BotType, GridBotConfig, DcaBotConfig } from '../types';
+import { MarketPair, TradingBot, BotType, GridBotConfig, DcaBotConfig, AdvisorTargetPlan } from '../types';
 import { ARABIC_DICT, INITIAL_PAIRS } from '../utils/marketData';
-import { Play, Pause, Trash2, Cpu, Sparkles, TrendingUp, DollarSign, Layers, Wallet, Percent, ShieldAlert, AlertTriangle, TrendingDown, BarChart3, Sliders, Search, Activity, Zap, CheckCircle2, Compass, Crosshair, Award, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Play, Pause, Trash2, Cpu, Sparkles, TrendingUp, DollarSign, Layers, Wallet, Percent, ShieldAlert, AlertTriangle, TrendingDown, BarChart3, Sliders, Search, Activity, Zap, CheckCircle2, Compass, Crosshair, Award, ChevronLeft, ChevronRight, Target } from 'lucide-react';
+import {
+  ADVISOR_TARGET_UPDATED_EVENT,
+  formatAdvisorPrice,
+  getAdvisorTarget,
+} from '../utils/advisorTargets';
+import { emitSettingsDirty } from '../utils/cloudSyncBus';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Cell, CartesianGrid } from 'recharts';
 
 const WEEKLY_BAR_MARGIN = { top: 10, right: 10, left: -25, bottom: 0 };
@@ -563,6 +569,39 @@ export default function BotTrading({
       ? savedBuilderPrefs.takeProfitPercent
       : '7.5'
   );
+  const [useAdvisorTargets, setUseAdvisorTargets] = useState<boolean>(() =>
+    typeof savedBuilderPrefs.useAdvisorTargets === 'boolean' ? savedBuilderPrefs.useAdvisorTargets : true
+  );
+  const [advisorPlanForPair, setAdvisorPlanForPair] = useState<AdvisorTargetPlan | null>(() =>
+    getAdvisorTarget(activePair.symbol)
+  );
+
+  useEffect(() => {
+    const syncPlan = () => setAdvisorPlanForPair(getAdvisorTarget(activePair.symbol));
+    syncPlan();
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, syncPlan);
+    return () => window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, syncPlan);
+  }, [activePair.symbol]);
+
+  const handleApplyAdvisorToBotForm = useCallback((plan: AdvisorTargetPlan | null) => {
+    if (!plan) return;
+    const refPrice = activePair.currentPrice > 0 ? activePair.currentPrice : plan.entryMid;
+    if (!(refPrice > 0)) return;
+    const slPct = plan.slPct && plan.slPct > 0
+      ? plan.slPct
+      : Math.max(0.5, (Math.abs(refPrice - plan.stopLoss) / refPrice) * 100);
+    const tpPct = plan.tp1Pct && plan.tp1Pct > 0
+      ? plan.tp1Pct
+      : Math.max(1.0, (Math.abs(plan.tp1 - refPrice) / refPrice) * 100);
+    setStopLossPercent(slPct.toFixed(2));
+    setTakeProfitPercent(tpPct.toFixed(2));
+    if (selectedBotType === 'GRID') {
+      const low = plan.support && plan.support > 0 ? plan.support : Math.min(plan.stopLoss, refPrice * 0.94);
+      const high = plan.resistance && plan.resistance > low ? plan.resistance : Math.max(plan.tp2, refPrice * 1.06);
+      setLowerPrice(formatAdvisorPrice(low, refPrice));
+      setUpperPrice(formatAdvisorPrice(high, refPrice));
+    }
+  }, [activePair.currentPrice, selectedBotType]);
 
   // Persist all Bot Builder & Radar preferences continuously
   useEffect(() => {
@@ -597,8 +636,9 @@ export default function BotTrading({
         trailingTakeProfit,
         stopLossPercent,
         takeProfitPercent,
+        useAdvisorTargets,
       }));
-      window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+      emitSettingsDirty();
     } catch { /* ignore storage quota errors */ }
   }, [
     rightPanelTab, scannerFilter, autoPilotVolatile, selectedBotType, isSmartMode,
@@ -606,8 +646,52 @@ export default function BotTrading({
     lowerPrice, upperPrice, gridLines, gridInvestment, baseOrderSize, safetyOrderSize,
     priceDeviation, maxSafetyOrders, dcaInterval, dcaInvestment, rsiOversold, rsiOverbought,
     rsiPeriod, rsiTradeAmount, sensitivity, trailingStopLoss, trailingTakeProfit,
-    stopLossPercent, takeProfitPercent
+    stopLossPercent, takeProfitPercent, useAdvisorTargets
   ]);
+
+  // Apply remote cloud config changes (App <-> Web sync) immediately
+  useEffect(() => {
+    const onCloudApplied = () => {
+      try {
+        const raw = localStorage.getItem('almoharif_bot_builder_settings_v1');
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        if (!p || typeof p !== 'object') return;
+        if (p.rightPanelTab === 'bots' || p.rightPanelTab === 'scanner' || p.rightPanelTab === 'falcon') setRightPanelTab(p.rightPanelTab);
+        if (p.scannerFilter === 'ALL' || p.scannerFilter === 'STRONG') setScannerFilter(p.scannerFilter);
+        if (typeof p.autoPilotVolatile === 'boolean') setAutoPilotVolatile(p.autoPilotVolatile);
+        if (p.selectedBotType === 'GRID' || p.selectedBotType === 'DCA' || p.selectedBotType === 'RSI') setSelectedBotType(p.selectedBotType);
+        if (typeof p.isSmartMode === 'boolean') setIsSmartMode(p.isSmartMode);
+        if (p.targetScope) setTargetScope(p.targetScope);
+        if (typeof p.reboundFocusEnabled === 'boolean') setReboundFocusEnabled(p.reboundFocusEnabled);
+        if (Array.isArray(p.reboundTimeframes)) setReboundTimeframes(p.reboundTimeframes);
+        if (typeof p.minTradeAmount === 'string') setMinTradeAmount(p.minTradeAmount);
+        if (typeof p.autoRebalance === 'boolean') setAutoRebalance(p.autoRebalance);
+        if (typeof p.lowerPrice === 'string') setLowerPrice(p.lowerPrice);
+        if (typeof p.upperPrice === 'string') setUpperPrice(p.upperPrice);
+        if (typeof p.gridLines === 'string') setGridLines(p.gridLines);
+        if (typeof p.gridInvestment === 'string') setGridInvestment(p.gridInvestment);
+        if (typeof p.baseOrderSize === 'string') setBaseOrderSize(p.baseOrderSize);
+        if (typeof p.safetyOrderSize === 'string') setSafetyOrderSize(p.safetyOrderSize);
+        if (typeof p.priceDeviation === 'string') setPriceDeviation(p.priceDeviation);
+        if (typeof p.maxSafetyOrders === 'string') setMaxSafetyOrders(p.maxSafetyOrders);
+        if (typeof p.dcaInterval === 'string') setDcaInterval(p.dcaInterval);
+        if (typeof p.dcaInvestment === 'string') setDcaInvestment(p.dcaInvestment);
+        if (typeof p.rsiOversold === 'string') setRsiOversold(p.rsiOversold);
+        if (typeof p.rsiOverbought === 'string') setRsiOverbought(p.rsiOverbought);
+        if (typeof p.rsiPeriod === 'string') setRsiPeriod(p.rsiPeriod);
+        if (typeof p.rsiTradeAmount === 'string') setRsiTradeAmount(p.rsiTradeAmount);
+        if (p.sensitivity === 'LOW' || p.sensitivity === 'MEDIUM' || p.sensitivity === 'HIGH') setSensitivity(p.sensitivity);
+        if (typeof p.trailingStopLoss === 'boolean') setTrailingStopLoss(p.trailingStopLoss);
+        if (typeof p.trailingTakeProfit === 'boolean') setTrailingTakeProfit(p.trailingTakeProfit);
+        if (typeof p.stopLossPercent === 'string') setStopLossPercent(p.stopLossPercent);
+        if (typeof p.takeProfitPercent === 'string') setTakeProfitPercent(p.takeProfitPercent);
+        if (typeof p.useAdvisorTargets === 'boolean') setUseAdvisorTargets(p.useAdvisorTargets);
+      } catch { /* ignore */ }
+    };
+    window.addEventListener('almoharif:cloud-config-applied', onCloudApplied);
+    return () => window.removeEventListener('almoharif:cloud-config-applied', onCloudApplied);
+  }, []);
 
   // Sync grid bounds ONLY when user actively swaps to a different pair after mount
   const prevPairSymbolRef = useRef<string>(activePair.symbol);
@@ -841,7 +925,8 @@ export default function BotTrading({
         reboundFocusEnabled,
         reboundTimeframes,
         minTradeAmount: Math.max(1.0, parseFloat(minTradeAmount) || 1.0),
-        autoRebalance
+        autoRebalance,
+        useAdvisorTargets
       });
     } else if (selectedBotType === 'DCA') {
       const parsedBase = parseFloat(baseOrderSize);
@@ -875,7 +960,8 @@ export default function BotTrading({
         reboundFocusEnabled,
         reboundTimeframes,
         minTradeAmount: Math.max(1.0, parseFloat(minTradeAmount) || 1.0),
-        autoRebalance
+        autoRebalance,
+        useAdvisorTargets
       });
     } else if (selectedBotType === 'RSI') {
       const parsedOversold = parseFloat(rsiOversold);
@@ -906,7 +992,8 @@ export default function BotTrading({
         reboundFocusEnabled,
         reboundTimeframes,
         minTradeAmount: Math.max(1.0, parseFloat(minTradeAmount) || 1.0),
-        autoRebalance
+        autoRebalance,
+        useAdvisorTargets
       });
     }
   };
@@ -1904,6 +1991,45 @@ export default function BotTrading({
                     placeholder="e.g. 10"
                     className="w-full bg-slate-950 text-emerald-200 font-mono text-xs px-2 py-1.5 border border-emerald-900/30 rounded focus:outline-none focus:border-emerald-500"
                   />
+                </div>
+
+                {/* Sync Bot Targets with AI Advisor */}
+                <div className="col-span-2 bg-indigo-950/25 border border-indigo-500/30 rounded-lg p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={useAdvisorTargets}
+                        onChange={(e) => setUseAdvisorTargets(e.target.checked)}
+                        className="accent-indigo-500 rounded"
+                      />
+                      <Target className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>{lang === 'ar' ? 'تشغيل البوت على أهداف المستشار' : 'Trade on Advisor Targets'}</span>
+                    </label>
+                    {advisorPlanForPair && (
+                      <button
+                        type="button"
+                        onClick={() => handleApplyAdvisorToBotForm(advisorPlanForPair)}
+                        className="text-[9px] font-bold px-2 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/30 cursor-pointer"
+                      >
+                        {lang === 'ar' ? 'تعبئة الأهداف' : 'Fill Targets'}
+                      </button>
+                    )}
+                  </div>
+                  {advisorPlanForPair ? (
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[9.5px] font-mono text-slate-300">
+                      <span className="text-rose-400">SL: ${formatAdvisorPrice(advisorPlanForPair.stopLoss, activePair.currentPrice)}</span>
+                      <span className="text-emerald-400">TP1: ${formatAdvisorPrice(advisorPlanForPair.tp1, activePair.currentPrice)}</span>
+                      <span className="text-emerald-300">TP2: ${formatAdvisorPrice(advisorPlanForPair.tp2, activePair.currentPrice)}</span>
+                      <span className="text-teal-300">TP3: ${formatAdvisorPrice(advisorPlanForPair.tp3, activePair.currentPrice)}</span>
+                    </div>
+                  ) : (
+                    <span className="block text-[9px] text-slate-400">
+                      {lang === 'ar'
+                        ? 'عند فتح كل صفقة للبوت سيتم جلب وتطبيق أهداف TP1/TP2/TP3 وSL المرسومة من المستشار تلقائياً.'
+                        : 'Each bot trade automatically pulls & enforces Advisor TP1/TP2/TP3 & SL levels.'}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

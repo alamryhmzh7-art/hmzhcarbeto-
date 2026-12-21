@@ -4,6 +4,7 @@
  */
 
 import { EngineKlineBar } from './types';
+import { emitSettingsDirty } from '../utils/cloudSyncBus';
 
 export type TradingHorizon = 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
 
@@ -686,7 +687,7 @@ export function saveStoredTradingHorizon(horizon: TradingHorizon): void {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(TRADING_HORIZON_STORAGE_KEY, horizon);
       window.dispatchEvent(new CustomEvent('almoharif:horizon-changed', { detail: { horizon } }));
-      window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+      emitSettingsDirty();
     }
   } catch {
     // ignore storage quota errors
@@ -709,7 +710,7 @@ export function saveStoredHorizonOverrides(overrides: HorizonOverridesMap): void
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(TRADING_HORIZON_OVERRIDES_KEY, JSON.stringify(overrides));
       window.dispatchEvent(new CustomEvent('almoharif:horizon-changed', { detail: { overrides } }));
-      window.dispatchEvent(new CustomEvent('almoharif:settings-dirty'));
+      emitSettingsDirty();
     }
   } catch {
     // ignore storage quota errors

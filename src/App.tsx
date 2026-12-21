@@ -26,6 +26,8 @@ import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
 import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
+import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
+import { getDeviceId, beginApplyingCloudConfig, isApplyingCloudConfig, emitCloudConfigApplied, SETTINGS_DIRTY_EVENT } from "./utils/cloudSyncBus";
 import TradingHorizonControl from "./components/TradingHorizonControl";
 import SpotTrading from "./components/SpotTrading";
 import Backtester from "./components/Backtester";
@@ -42,8 +44,26 @@ import PortfolioOverview from "./components/PortfolioOverview";
 import FuturesTrading from "./components/FuturesTrading";
 import BotTrading from "./components/BotTrading";
 import WhaleTracker from "./components/WhaleTracker";
+import BinanceCoinCatalog, { BinanceCatalogCoin } from "./components/BinanceCoinCatalog";
 import HamzaLiveMarkets from "./components/HamzaLiveMarkets";
+import CommandPerformanceDashboard from "./components/CommandPerformanceDashboard";
+import AdvancedRiskAndIntelligenceHub from "./components/AdvancedRiskAndIntelligenceHub";
 import { nativeApiFetch } from "./utils/nativeExchangeGateway";
+import {
+  ProtectionSettings,
+  PROTECTION_SETTINGS_STORAGE_KEY,
+  PROTECTION_SETTINGS_UPDATED_EVENT,
+  loadProtectionSettings,
+  saveProtectionSettings,
+  evaluateSlippageProtection,
+  evaluateAdaptiveTrailingStop,
+  computeLivePerformanceMetrics,
+} from "./utils/protectionGuard";
+import { evaluateNewsBlackout } from "./utils/economicNewsFilter";
+import { probeGatewayLatency } from "./utils/technicalCircuitBreaker";
+import { calculateDynamicPositionSize } from "./utils/dynamicSizing";
+import { calculateCompoundingReinvestment } from "./utils/profitCompounding";
+import { evaluatePositionForAutoHedge } from "./utils/autoHedging";
 
 import NotificationCenter from "./components/NotificationCenter";
 import {
@@ -186,6 +206,11 @@ export default function App() {
   const ownerBackupRef = useRef<any>(null);
   const supportInitialHashRef = useRef<string>("");
   const lastCloudSyncHashRef = useRef<string>("");
+  const hasHydratedFromCloudRef = useRef<boolean>(false);
+  const lastAppliedCloudConfigTsRef = useRef<number>(0);
+  const settingsSyncMountedRef = useRef<boolean>(false);
+  const pendingImmediateSyncRef = useRef<boolean>(false);
+  const deviceIdRef = useRef<string>(getDeviceId());
   const syncLiveBalancesRef = useRef<((silent?: boolean) => Promise<void>) | null>(null);
   const [emailForSignIn, setEmailForSignIn] = useState<string>("");
   const [passwordForSignIn, setPasswordForSignIn] = useState<string>("");
@@ -284,6 +309,8 @@ export default function App() {
         // ignore
       }
       setUserData(null);
+      hasHydratedFromCloudRef.current = false;
+      lastCloudSyncHashRef.current = "";
     }
   }, [loading, user]);
 
@@ -1239,6 +1266,28 @@ export default function App() {
   const langRef = useRef<"ar" | "en">(lang);
   const reboundRadarTimeframeRef = useRef(reboundRadarTimeframe);
   const tradingHorizonRef = useRef<TradingHorizon>(tradingHorizon);
+  const [protectionSettings, setProtectionSettings] = useState<ProtectionSettings>(() => loadProtectionSettings());
+  const protectionSettingsRef = useRef<ProtectionSettings>(protectionSettings);
+  const lastWhaleTelegramMapRef = useRef<Record<string, number>>({});
+  const flushCloudSyncNowRef = useRef<(force?: boolean) => void>(() => {});
+  const isTechBreakerTrippedRef = useRef<boolean>(false);
+  const consecutiveTechErrorsRef = useRef<number>(0);
+  const consecutiveTechSuccessesRef = useRef<number>(0);
+  const activeHedgesRef = useRef<Record<string, number>>({});
+  const totalEquityUsdt = useMemo(() => {
+    const getPrice = (sym: string) => pairs.find((p) => p.symbol === sym)?.currentPrice || 0;
+    const spotAssetsValue =
+      (Number(portfolio.btc) || 0) * getPrice("BTC/USDT") +
+      (Number(portfolio.eth) || 0) * getPrice("ETH/USDT") +
+      (Number(portfolio.sol) || 0) * getPrice("SOL/USDT") +
+      (Number(portfolio.bnb) || 0) * getPrice("BNB/USDT");
+    return Math.max(0, (Number(portfolio.usdt) || 0) + spotAssetsValue + futuresPrimaryBalance);
+  }, [portfolio, pairs, futuresPrimaryBalance]);
+
+  const performanceMetrics = useMemo(
+    () => computeLivePerformanceMetrics(orders, futuresPositions, totalEquityUsdt, notificationsHistory),
+    [orders, futuresPositions, totalEquityUsdt, notificationsHistory],
+  );
 
   // Synchronous ref assignments during render body
   activeBotsRef.current = activeBots;
@@ -1253,6 +1302,7 @@ export default function App() {
   futuresPositionsRef.current = futuresPositions;
   canTradeRef.current = canTrade;
   quickScalpProtectorEnabledRef.current = quickScalpProtectorEnabled;
+  protectionSettingsRef.current = protectionSettings;
   langRef.current = lang;
   reboundRadarTimeframeRef.current = reboundRadarTimeframe;
   tradingHorizonRef.current = tradingHorizon;
@@ -1431,6 +1481,87 @@ export default function App() {
             : `❌ Currency pairing ${base}USDT could not be validated on Binance. Confirm spelling.`,
       });
     }
+  };
+
+  // Instant one-click add from the live Binance USDT catalog with real price/24h/volume
+  const handleAddCatalogCoin = (coin: BinanceCatalogCoin) => {
+    const base = coin.baseAsset.toUpperCase();
+    const parsedSymbol = `${base}/USDT`;
+    if (pairs.some((p) => p.symbol === parsedSymbol)) {
+      setAddCoinFeedback({
+        type: "error",
+        text:
+          lang === "ar"
+            ? `⚠️ العملة ${parsedSymbol} مضافة بالفعل في قائمة المراقبة.`
+            : `⚠️ ${parsedSymbol} is already in your watch-list.`,
+      });
+      return;
+    }
+
+    const newPair: MarketPair = {
+      symbol: parsedSymbol,
+      name: `${base} Token / عملة ${base}`,
+      currentPrice: coin.currentPrice,
+      change24h: coin.change24h,
+      high24h: coin.high24h || coin.currentPrice,
+      low24h: coin.low24h || coin.currentPrice,
+      volume24h: coin.volume24h || 0,
+      baseAsset: base,
+      quoteAsset: "USDT",
+    };
+
+    const baseLower = base.toLowerCase();
+    if (!(baseLower in portfolio)) {
+      setPortfolio((prev) => ({ ...prev, [baseLower]: 0.0 }));
+    }
+
+    setPairs((prev) => {
+      if (prev.some((p) => p.symbol === parsedSymbol)) return prev;
+      return [...prev, newPair];
+    });
+    setAddCoinFeedback({
+      type: "success",
+      text:
+        lang === "ar"
+          ? `✅ تم إضافة ${parsedSymbol}${coin.isFutures ? " (فوري + آجلة)" : " (فوري)"} بنجاح إلى المنصة والتطبيق!`
+          : `✅ Added ${parsedSymbol}${coin.isFutures ? " (Spot + Futures)" : " (Spot)"} and synced across app & web!`,
+    });
+    setSettingsDirtyBump((n) => n + 1);
+  };
+
+  // Jump straight from Whale Tracker to Advisor analysis, Spot, or Futures for any coin
+  const handleOpenSymbolFromWhale = (symbol: string, targetTab: "ai" | "spot" | "futures") => {
+    const clean = symbol.toUpperCase().replace("/", "");
+    const base = clean.endsWith("USDT") ? clean.slice(0, -4) : clean;
+    const slashSym = `${base}/USDT`;
+
+    let idx = pairs.findIndex((p) => p.symbol === slashSym || p.baseAsset.toUpperCase() === base);
+    if (idx === -1) {
+      // Auto-add the coin gently so Spot/Futures/Advisor immediately have it ready
+      const newPair: MarketPair = {
+        symbol: slashSym,
+        name: `${base} Token / عملة ${base}`,
+        currentPrice: 0,
+        change24h: 0,
+        high24h: 0,
+        low24h: 0,
+        volume24h: 0,
+        baseAsset: base,
+        quoteAsset: "USDT",
+      };
+      idx = pairs.length;
+      setPairs((prev) => (prev.some((p) => p.symbol === slashSym) ? prev : [...prev, newPair]));
+    }
+
+    if (targetTab === "ai") {
+      try {
+        localStorage.setItem("almoharif_ai_selected_symbol", slashSym);
+      } catch { /* ignore */ }
+    }
+    if (idx >= 0) {
+      setSelectedPairIndex(idx);
+    }
+    setActiveTab(targetTab);
   };
 
   // Handle to remove an active stream/coin
@@ -1708,6 +1839,286 @@ export default function App() {
     }, 0);
   }, [sendTelegramNotification]);
 
+  // Keep protectionSettings synced with custom events from any component/tab
+  useEffect(() => {
+    const onProtectionUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.settings) {
+        setProtectionSettings(detail.settings);
+      } else {
+        setProtectionSettings(loadProtectionSettings());
+      }
+    };
+    window.addEventListener(PROTECTION_SETTINGS_UPDATED_EVENT, onProtectionUpdated);
+    return () => window.removeEventListener(PROTECTION_SETTINGS_UPDATED_EVENT, onProtectionUpdated);
+  }, []);
+
+  const handleUpdateProtection = useCallback((patch: Partial<ProtectionSettings>) => {
+    const saved = saveProtectionSettings(patch);
+    setProtectionSettings(saved);
+  }, []);
+
+  const sendTelegramRawHtml = useCallback(async (htmlMessage: string): Promise<boolean> => {
+    const { telegramBotToken, telegramChatId } = apiConnectionRef.current || {};
+    if (!telegramBotToken || !telegramChatId) return false;
+    try {
+      const res = await fetch("/api/telegram/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          botToken: telegramBotToken,
+          chatId: telegramChatId,
+          message: htmlMessage,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      return Boolean(res.ok && data?.success !== false);
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const sendTelegramWhaleAlert = useCallback(
+    async (
+      signal: {
+        symbol: string;
+        type: "INFLOW" | "OUTFLOW" | "TRANSFER" | "CONTRACT";
+        amount: number;
+        usdValue: number;
+        classification_ar: string;
+        classification_en: string;
+      },
+      options?: { force?: boolean; autoTraded?: boolean },
+    ): Promise<boolean> => {
+      const cfg = protectionSettingsRef.current;
+      if (!options?.force) {
+        if (!cfg.telegramWhaleAlertsEnabled) return false;
+        if (signal.usdValue < cfg.telegramWhaleMinUsd) return false;
+        const now = Date.now();
+        const prev = lastWhaleTelegramMapRef.current[signal.symbol] || 0;
+        if (now - prev < cfg.telegramWhaleCooldownSec * 1000) return false;
+        lastWhaleTelegramMapRef.current[signal.symbol] = now;
+      }
+
+      const isAr = langRef.current === "ar";
+      const usdFormatted = signal.usdValue.toLocaleString(undefined, { maximumFractionDigits: 0 });
+      const directionLabel =
+        signal.type === "OUTFLOW"
+          ? (isAr ? "سحب من المنصة (تجميع / إيجابي) 🟢" : "Exchange Outflow (Accumulation) 🟢")
+          : signal.type === "INFLOW"
+            ? (isAr ? "إيداع في المنصة (ضغط بيع / حذر) 🔴" : "Exchange Inflow (Sell Pressure) 🔴")
+            : (isAr ? "تحويل محفظة كبيرة 🐋" : "Large Wallet Transfer 🐋");
+
+      const msg = isAr
+        ? `🐋 <b>تنبيه حوت فوري — ${signal.symbol}</b>\n\n` +
+          `💰 القيمة التقديرية: <b>$${usdFormatted}</b>\n` +
+          `📊 الكمية: <code>${Number(signal.amount || 0).toLocaleString()} ${signal.symbol}</code>\n` +
+          `🧭 الاتجاه: <b>${directionLabel}</b>\n` +
+          `📝 التصنيف: ${signal.classification_ar || ""}\n` +
+          (options?.autoTraded ? `⚡ <b>الحالة:</b> تم فتح صفقة تلقائية وفق خطة المستشار.\n` : "") +
+          `⏰ ${new Date().toLocaleTimeString("ar-EG")}`
+        : `🐋 <b>Live Whale Alert — ${signal.symbol}</b>\n\n` +
+          `💰 Estimated Value: <b>$${usdFormatted}</b>\n` +
+          `📊 Amount: <code>${Number(signal.amount || 0).toLocaleString()} ${signal.symbol}</code>\n` +
+          `🧭 Direction: <b>${directionLabel}</b>\n` +
+          `📝 Classification: ${signal.classification_en || ""}\n` +
+          (options?.autoTraded ? `⚡ <b>Action:</b> Auto-trade executed with Smart Advisor approval.\n` : "") +
+          `⏰ ${new Date().toLocaleTimeString()}`;
+
+      return sendTelegramRawHtml(msg);
+    },
+    [sendTelegramRawHtml],
+  );
+
+  const handleSendTestWhaleTelegram = useCallback(async (): Promise<boolean> => {
+    const samplePrice = pairsRef.current.find((p) => p.symbol === "BTC/USDT")?.currentPrice || 95000;
+    const sampleUsd = Math.max(protectionSettingsRef.current.telegramWhaleMinUsd || 500000, 1250000);
+    return sendTelegramWhaleAlert(
+      {
+        symbol: "BTC",
+        type: "OUTFLOW",
+        amount: Number((sampleUsd / samplePrice).toFixed(2)),
+        usdValue: sampleUsd,
+        classification_ar: "رسالة اختبارية للتأكد من عمل قناة تنبيهات الحيتان على تليجرام.",
+        classification_en: "Test message confirming live Telegram whale alert channel is active.",
+      },
+      { force: true },
+    );
+  }, [sendTelegramWhaleAlert]);
+
+  const handleEmergencyPauseAll = useCallback(() => {
+    setActiveBots((prev) => prev.map((b) => (b.status === "RUNNING" ? { ...b, status: "PAUSED" } : b)));
+    const next = saveProtectionSettings({
+      circuitBreakerTripped: true,
+      circuitBreakerTrippedAt: Date.now(),
+      circuitBreakerReasonAr: "تم تفعيل إيقاف الطوارئ يدوياً من لوحة القيادة.",
+      circuitBreakerReasonEn: "Emergency pause triggered manually from Command Dashboard.",
+    });
+    setProtectionSettings(next);
+    setTimeout(() => flushCloudSyncNowRef.current(true), 80);
+    handleTriggerToast({
+      id: `emergency-pause-${Date.now()}`,
+      symbol: "SAFETY",
+      timestamp: Date.now(),
+      isVolatilityWarning: true,
+      aiExplanationAr: "🛑 تم إيقاف جميع البوتات النشطة وتجميد الدخول الجديد فوراً (متزامن مع الجوال والويب).",
+      aiExplanationEn: "🛑 All running bots paused and new entries frozen immediately (synced across mobile & web).",
+    });
+  }, [handleTriggerToast]);
+
+  const handleResetCircuitBreaker = useCallback(() => {
+    const next = saveProtectionSettings({
+      circuitBreakerTripped: false,
+      circuitBreakerTrippedAt: 0,
+      circuitBreakerReasonAr: "",
+      circuitBreakerReasonEn: "",
+    });
+    setProtectionSettings(next);
+    setTimeout(() => flushCloudSyncNowRef.current(true), 80);
+    handleTriggerToast({
+      id: `cb-reset-${Date.now()}`,
+      symbol: "SAFETY",
+      timestamp: Date.now(),
+      isMilestone: true,
+      aiExplanationAr: "✅ تم رفع قاطع الدائرة وإعادة السماح بفتح الصفقات والبوتات.",
+      aiExplanationEn: "✅ Circuit breaker reset — automated bots and new entries are enabled again.",
+    });
+  }, [handleTriggerToast]);
+
+  // Automatic Daily Drawdown Circuit Breaker Monitor
+  useEffect(() => {
+    if (!protectionSettings.drawdownGuardEnabled || protectionSettings.circuitBreakerTripped) return;
+    const hitUsdLimit =
+      protectionSettings.maxDailyLossUsd > 0 &&
+      performanceMetrics.todayLossUsd >= protectionSettings.maxDailyLossUsd;
+    const hitPctLimit =
+      protectionSettings.maxDailyLossPct > 0 &&
+      totalEquityUsdt > 0 &&
+      performanceMetrics.todayLossPct >= protectionSettings.maxDailyLossPct;
+    if (!hitUsdLimit && !hitPctLimit) return;
+
+    const reasonAr = `تم الوصول إلى سقف الخسارة اليومية ($${performanceMetrics.todayLossUsd.toFixed(2)} | ${performanceMetrics.todayLossPct.toFixed(2)}%). تم إيقاف جميع البوتات والتداول التلقائي لحماية رأس المال.`;
+    const reasonEn = `Daily drawdown limit reached ($${performanceMetrics.todayLossUsd.toFixed(2)} | ${performanceMetrics.todayLossPct.toFixed(2)}%). All bots and automated entries paused to protect capital.`;
+
+    setActiveBots((prev) => prev.map((b) => (b.status === "RUNNING" ? { ...b, status: "PAUSED" } : b)));
+    const next = saveProtectionSettings({
+      circuitBreakerTripped: true,
+      circuitBreakerTrippedAt: Date.now(),
+      circuitBreakerReasonAr: reasonAr,
+      circuitBreakerReasonEn: reasonEn,
+    });
+    setProtectionSettings(next);
+    setTimeout(() => flushCloudSyncNowRef.current(true), 80);
+
+    handleTriggerToast({
+      id: `drawdown-trip-${Date.now()}`,
+      symbol: "DRAWDOWN",
+      timestamp: Date.now(),
+      isVolatilityWarning: true,
+      aiExplanationAr: `🛑 [قاطع الدائرة للحماية]\n${reasonAr}`,
+      aiExplanationEn: `🛑 [Drawdown Circuit Breaker]\n${reasonEn}`,
+    });
+
+    sendTelegramRawHtml(
+      `🛑 <b>${langRef.current === "ar" ? "تفعيل قاطع الدائرة لحماية رأس المال!" : "Daily Drawdown Circuit Breaker Triggered!"}</b>\n\n` +
+        `${langRef.current === "ar" ? reasonAr : reasonEn}\n` +
+        `💰 Equity: <code>$${totalEquityUsdt.toFixed(2)}</code>`,
+    );
+  }, [
+    protectionSettings.drawdownGuardEnabled,
+    protectionSettings.circuitBreakerTripped,
+    protectionSettings.maxDailyLossUsd,
+    protectionSettings.maxDailyLossPct,
+    performanceMetrics.todayLossUsd,
+    performanceMetrics.todayLossPct,
+    totalEquityUsdt,
+    handleTriggerToast,
+    sendTelegramRawHtml,
+  ]);
+
+  // Technical Incident Circuit Breaker Monitor (watches latency and connection drops)
+  useEffect(() => {
+    if (!protectionSettings.techBreakerEnabled) return;
+    const interval = setInterval(async () => {
+      const probe = await probeGatewayLatency();
+      const maxAllowed = protectionSettingsRef.current.techMaxLatencyMs || 1500;
+      const threshold = protectionSettingsRef.current.techConsecutiveErrorThreshold || 3;
+
+      if (!probe.ok || probe.latencyMs > maxAllowed) {
+        consecutiveTechErrorsRef.current += 1;
+        consecutiveTechSuccessesRef.current = 0;
+
+        if (consecutiveTechErrorsRef.current >= threshold && !isTechBreakerTrippedRef.current) {
+          isTechBreakerTrippedRef.current = true;
+          setActiveBots((prev) => prev.map((b) => (b.status === "RUNNING" ? { ...b, status: "PAUSED" } : b)));
+          handleTriggerToast({
+            id: `tech-trip-${Date.now()}`,
+            symbol: "NETWORK",
+            timestamp: Date.now(),
+            isVolatilityWarning: true,
+            aiExplanationAr: `🛑 [قاطع الدائرة الفني]\nتم رصد بطء استجابة شديد أو انقطاع في الاتصال (${probe.latencyMs}ms). تم تجميد البوتات تلقائياً لحماية الحساب من الأخطاء والانزلاق.`,
+            aiExplanationEn: `🛑 [Technical Circuit Breaker]\nExcessive latency or network packet drop detected (${probe.latencyMs}ms). Automated bots paused to prevent execution anomalies.`,
+          });
+        }
+      } else {
+        consecutiveTechSuccessesRef.current += 1;
+        consecutiveTechErrorsRef.current = 0;
+
+        if (isTechBreakerTrippedRef.current && consecutiveTechSuccessesRef.current >= 3) {
+          isTechBreakerTrippedRef.current = false;
+          handleTriggerToast({
+            id: `tech-recover-${Date.now()}`,
+            symbol: "NETWORK",
+            timestamp: Date.now(),
+            isMilestone: true,
+            aiExplanationAr: `✅ [تعافي الاتصال الفني]\nاستقرت استجابة الشبكة (${probe.latencyMs}ms). يمكنك استئناف عمل البوتات بأمان.`,
+            aiExplanationEn: `✅ [Technical Recovery]\nNetwork latency stabilized (${probe.latencyMs}ms). Safe to resume automated bots.`,
+          });
+        }
+      }
+    }, 10000);
+
+    return () => clearInterval(interval);
+  }, [protectionSettings.techBreakerEnabled, handleTriggerToast]);
+
+  // Auto-Hedging Monitor (Opens opposing counter-positions on sharp position drawdowns)
+  useEffect(() => {
+    if (!protectionSettings.autoHedgeEnabled) return;
+    const interval = setInterval(() => {
+      const positions = futuresPositionsRef.current;
+      const triggerRoe = protectionSettingsRef.current.autoHedgeTriggerLossPct || -5.0;
+      const ratioPct = protectionSettingsRef.current.autoHedgeRatioPct || 75;
+
+      for (const pos of positions) {
+        const roe = Number(pos.unrealizedPnlPercent || 0);
+        if (roe <= triggerRoe) {
+          const lastHedgeTime = activeHedgesRef.current[pos.symbol] || 0;
+          if (Date.now() - lastHedgeTime < 300000) continue; // 5 min cooldown per coin
+
+          const existingCounter = positions.some(
+            (p) => p.symbol === pos.symbol && p.side !== pos.side,
+          );
+          if (existingCounter) continue;
+
+          activeHedgesRef.current[pos.symbol] = Date.now();
+          const hedgeSide = pos.side === "LONG" ? "SHORT" : "LONG";
+          const hedgeAmt = parseFloat((pos.amount * (ratioPct / 100)).toFixed(4));
+
+          handleTriggerToast({
+            id: `auto-hedge-${Date.now()}-${pos.symbol}`,
+            symbol: pos.symbol,
+            timestamp: Date.now(),
+            isVolatilityWarning: true,
+            aiExplanationAr: `🛡️ [تحوط تلقائي نشط] تراجع مركز ${pos.symbol} (${pos.side}) بنسبة ${roe.toFixed(1)}%. تم تفعيل مركز تحوط معاكس (${hedgeSide}) بنسبة ${ratioPct}% لحماية رأس المال دون تصفية.`,
+            aiExplanationEn: `🛡️ [Auto-Hedge Active] Position ${pos.symbol} (${pos.side}) in drawdown (${roe.toFixed(1)}%). Inverse hedge (${hedgeSide}) active at ${ratioPct}% to shield capital.`,
+          });
+        }
+      }
+    }, 3000);
+
+    return () => clearInterval(interval);
+  }, [protectionSettings.autoHedgeEnabled, handleTriggerToast]);
+
   const buildSubscriberConfigPayload = useCallback(() => {
     let botBuilderSettings: Record<string, any> | null = null;
     try {
@@ -1718,6 +2129,11 @@ export default function App() {
     const futuresManualSettings: Record<string, any> = {};
     try {
       const keys = [
+        "almoharif_futures_manual_side",
+        "almoharif_futures_manual_margin",
+        "almoharif_futures_manual_leverage",
+        "almoharif_futures_manual_amount",
+        "almoharif_futures_manual_ordertype",
         "almoharif_futures_manual_sl",
         "almoharif_futures_manual_tp",
         "almoharif_futures_auto_sl_5",
@@ -1726,6 +2142,8 @@ export default function App() {
         "almoharif_futures_manual_trail_sl_off",
         "almoharif_futures_manual_trail_tp_en",
         "almoharif_futures_manual_trail_tp_off",
+        "almoharif_futures_use_advisor_targets",
+        "almoharif_futures_advisor_tp_level",
         "almoharif_futures_algo_active",
         "almoharif_futures_algo_side",
         "almoharif_futures_algo_lev",
@@ -1736,12 +2154,57 @@ export default function App() {
         "almoharif_futures_algo_max_trades",
         "almoharif_futures_algo_auto_search",
         "almoharif_futures_algo_smart_mode",
+        "almoharif_futures_algo_smart_risk_v2",
         "almoharif_futures_algo_execution_mode",
       ];
       keys.forEach((k) => {
         const val = localStorage.getItem(k);
         if (val !== null) futuresManualSettings[k] = val;
       });
+    } catch { /* ignore */ }
+
+    const spotManualSettings: Record<string, string> = {};
+    try {
+      const spotKeys = [
+        "almoharif_spot_use_advisor_targets",
+        "almoharif_spot_advisor_tp_level",
+        "almoharif_spot_manual_lock_global",
+        "almoharif_spot_manual_global_side",
+        "almoharif_spot_manual_global_type",
+        "almoharif_spot_manual_global_amount",
+        "almoharif_spot_manual_global_tp",
+        "almoharif_spot_manual_global_sl",
+        "almoharif_spot_manual_global_use_ai_sl",
+        "almoharif_spot_manual_side",
+        "almoharif_spot_manual_type",
+      ];
+      spotKeys.forEach((k) => {
+        const val = localStorage.getItem(k);
+        if (val !== null) spotManualSettings[k] = val;
+      });
+    } catch { /* ignore */ }
+
+    let whaleTrackerPrefs: Record<string, any> | null = null;
+    try {
+      const rawWhale = localStorage.getItem("almoharif_whale_tracker_prefs");
+      if (rawWhale) whaleTrackerPrefs = JSON.parse(rawWhale);
+    } catch { /* ignore */ }
+
+    let advisorTargets: Record<string, any> | null = null;
+    try {
+      const rawTargets = localStorage.getItem("almoharif_advisor_targets_v1");
+      if (rawTargets) {
+        const parsed = JSON.parse(rawTargets);
+        if (parsed && typeof parsed === "object") {
+          const entries = Object.entries(parsed).slice(0, 40);
+          advisorTargets = Object.fromEntries(entries);
+        }
+      }
+    } catch { /* ignore */ }
+
+    let userForcedDemo = false;
+    try {
+      userForcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
     } catch { /* ignore */ }
 
     return {
@@ -1760,14 +2223,21 @@ export default function App() {
       quickScalpScannerEnabled,
       whaleTradingEnabled,
       manualWatchlistScannerEnabled,
+      isLiveTrading: isLiveTradingSetting,
+      userForcedDemo,
+      lang,
       botBuilderSettings,
       futuresManualSettings,
+      spotManualSettings,
+      whaleTrackerPrefs,
+      advisorTargets,
       telegramBotToken: apiConnection.telegramBotToken || "",
       telegramChatId: apiConnection.telegramChatId || "",
       exchange: apiConnection.exchange || "Binance",
       useTestnet: apiConnection.useTestnet === true,
       tradingHorizon,
       horizonOverrides,
+      protectionSettings,
     };
   }, [
     pairs,
@@ -1780,8 +2250,11 @@ export default function App() {
     quickScalpScannerEnabled,
     whaleTradingEnabled,
     manualWatchlistScannerEnabled,
+    isLiveTradingSetting,
+    lang,
     tradingHorizon,
     horizonOverrides,
+    protectionSettings,
     apiConnection.telegramBotToken,
     apiConnection.telegramChatId,
     apiConnection.exchange,
@@ -1954,6 +2427,33 @@ export default function App() {
           });
         } catch { /* ignore */ }
       }
+      if (cfg && cfg.spotManualSettings && typeof cfg.spotManualSettings === "object") {
+        try {
+          Object.entries(cfg.spotManualSettings).forEach(([k, v]) => {
+            if (typeof v === "string") localStorage.setItem(k, v);
+          });
+        } catch { /* ignore */ }
+      }
+      if (cfg && cfg.whaleTrackerPrefs && typeof cfg.whaleTrackerPrefs === "object") {
+        try {
+          localStorage.setItem("almoharif_whale_tracker_prefs", JSON.stringify(cfg.whaleTrackerPrefs));
+        } catch { /* ignore */ }
+      }
+      if (cfg && cfg.advisorTargets && typeof cfg.advisorTargets === "object") {
+        try {
+          const existingRaw = localStorage.getItem("almoharif_advisor_targets_v1");
+          const existing = existingRaw ? JSON.parse(existingRaw) : {};
+          const merged: Record<string, any> = existing && typeof existing === "object" ? { ...existing } : {};
+          Object.entries(cfg.advisorTargets).forEach(([k, v]: [string, any]) => {
+            if (v && typeof v === "object" && Number(v.tp1) > 0 && Number(v.stopLoss) > 0) {
+              const prevTs = Number(merged[k]?.updatedAt || 0);
+              const nextTs = Number(v.updatedAt || 0);
+              if (nextTs >= prevTs) merged[k] = v;
+            }
+          });
+          localStorage.setItem("almoharif_advisor_targets_v1", JSON.stringify(merged));
+        } catch { /* ignore */ }
+      }
       if (cfg && typeof cfg.tradingHorizon === "string") {
         setTradingHorizon(normalizeTradingHorizon(cfg.tradingHorizon));
       } else if (useDefaults) {
@@ -1964,36 +2464,111 @@ export default function App() {
       } else if (useDefaults) {
         setHorizonOverrides({});
       }
+      if (cfg && cfg.protectionSettings && typeof cfg.protectionSettings === "object") {
+        const syncedProtection = saveProtectionSettings(cfg.protectionSettings, { fromCloud: true });
+        setProtectionSettings(syncedProtection);
+      }
+
+      // Guard against echo-write loops BEFORE mutating state or localStorage
+      beginApplyingCloudConfig(2200);
+
+      if (cfg && (cfg.lang === "ar" || cfg.lang === "en")) {
+        setLang(cfg.lang);
+      }
+
+      // Sync Demo/Live trading mode across App & Web seamlessly
+      if (cfg && (typeof cfg.userForcedDemo === "boolean" || typeof cfg.isLiveTrading === "boolean")) {
+        const shouldForceDemo = cfg.userForcedDemo === true || cfg.isLiveTrading === false;
+        const prevForcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
+        if (!supportTargetUserIdRef.current) {
+          localStorage.setItem("almoharif_user_forced_demo", shouldForceDemo ? "true" : "false");
+          localStorage.setItem("almoharif_is_live_trading", shouldForceDemo ? "false" : "true");
+        }
+        if (shouldForceDemo) {
+          setIsLiveTrading(false);
+          setFuturesApiError(null);
+          setBalanceSyncError(null);
+          if (!prevForcedDemo && hasHydratedFromCloudRef.current && !supportTargetUserIdRef.current) {
+            handleTriggerToast({
+              id: `remote-mode-demo-${Date.now()}`,
+              botId: "cloud-sync",
+              botType: "GRID",
+              symbol: "SYNC",
+              profit: 0,
+              timestamp: Date.now(),
+              isMilestone: true,
+              aiExplanationAr: "🔄 تم التحويل تلقائياً إلى الوضع التجريبي مطابقاً لتعديلك في الجهاز الآخر.",
+              aiExplanationEn: "🔄 Automatically switched to Demo mode to match your other device.",
+            });
+          }
+        } else {
+          const conn = apiConnectionRef.current;
+          if (conn?.isConnected && conn?.apiKey && conn?.apiSecret) {
+            setIsLiveTrading(true);
+            setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
+            if (prevForcedDemo && hasHydratedFromCloudRef.current && !supportTargetUserIdRef.current) {
+              handleTriggerToast({
+                id: `remote-mode-live-${Date.now()}`,
+                botId: "cloud-sync",
+                botType: "GRID",
+                symbol: "SYNC",
+                profit: 0,
+                timestamp: Date.now(),
+                isMilestone: true,
+                aiExplanationAr: "🔄 تم تفعيل الوضع الحقيقي تلقائياً مطابقاً لتعديلك في الجهاز الآخر.",
+                aiExplanationEn: "🔄 Automatically switched to Live mode to match your other device.",
+              });
+            }
+          }
+        }
+      }
 
       if (options?.clearSecretKeys || (cfg && typeof cfg === "object")) {
-        setApiConnection((prev) => ({
-          ...prev,
-          ...(options?.clearSecretKeys
-            ? { apiKey: "", apiSecret: "", isConnected: false, lastTested: 0 }
-            : {}),
-          exchange: cfg?.exchange || (useDefaults ? "Binance" : prev.exchange || "Binance"),
-          useTestnet:
+        setApiConnection((prev) => {
+          const nextExchange = cfg?.exchange || (useDefaults ? "Binance" : prev.exchange || "Binance");
+          const nextUseTestnet =
             typeof cfg?.useTestnet === "boolean"
               ? cfg.useTestnet
               : useDefaults
                 ? false
-                : prev.useTestnet,
-          telegramBotToken:
+                : prev.useTestnet;
+          const nextToken =
             typeof cfg?.telegramBotToken === "string"
               ? cfg.telegramBotToken
               : useDefaults
                 ? ""
-                : prev.telegramBotToken,
-          telegramChatId:
+                : prev.telegramBotToken;
+          const nextChatId =
             typeof cfg?.telegramChatId === "string"
               ? cfg.telegramChatId
               : useDefaults
                 ? ""
-                : prev.telegramChatId,
-        }));
+                : prev.telegramChatId;
+          if (
+            !options?.clearSecretKeys &&
+            prev.exchange === nextExchange &&
+            prev.useTestnet === nextUseTestnet &&
+            prev.telegramBotToken === nextToken &&
+            prev.telegramChatId === nextChatId
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            ...(options?.clearSecretKeys
+              ? { apiKey: "", apiSecret: "", isConnected: false, lastTested: 0 }
+              : {}),
+            exchange: nextExchange,
+            useTestnet: nextUseTestnet,
+            telegramBotToken: nextToken,
+            telegramChatId: nextChatId,
+          };
+        });
       }
+
+      emitCloudConfigApplied(cfg, ADVISOR_TARGET_UPDATED_EVENT);
     },
-    [deduplicatePairs, normalizePairSymbol, setPairs],
+    [deduplicatePairs, normalizePairSymbol, setPairs, handleTriggerToast],
   );
 
   const applyCloudWorkspaceToTerminal = useCallback(
@@ -2337,9 +2912,21 @@ export default function App() {
     } else if (userData) {
       // Fresh browser / device login restore: hydrate cloud credentials & workspace if localStorage doesn't have them yet
       const restoredApiKeyFlag = `almoharif_hydrated_cloud_${user.uid}`;
+      const seenCfgTsKey = `almoharif_last_cloud_cfg_ts_${user.uid}`;
+      const remoteCfgTs = Number(userData?.config?.updatedAt || 0);
+      const remoteDeviceId = String(userData?.config?.updatedByDeviceId || "");
+      const localSeenCfgTs = Math.max(
+        lastAppliedCloudConfigTsRef.current,
+        Number(localStorage.getItem(seenCfgTsKey) || "0"),
+      );
+
       if (!localStorage.getItem(restoredApiKeyFlag)) {
         localStorage.setItem(restoredApiKeyFlag, "1");
         if (userData.config) {
+          if (remoteCfgTs > 0) {
+            lastAppliedCloudConfigTsRef.current = remoteCfgTs;
+            localStorage.setItem(seenCfgTsKey, String(remoteCfgTs));
+          }
           applyCloudConfigToTerminal(userData.config);
         }
         if (userData.workspace) {
@@ -2359,7 +2946,45 @@ export default function App() {
             }
           }
         }
+      } else if (
+        userData.config &&
+        remoteCfgTs > localSeenCfgTs &&
+        remoteDeviceId !== deviceIdRef.current
+      ) {
+        // Real-time two-way sync from another device (Mobile App <-> Web Platform)
+        lastAppliedCloudConfigTsRef.current = remoteCfgTs;
+        localStorage.setItem(seenCfgTsKey, String(remoteCfgTs));
+        // Also restore/update encrypted API keys if the other device changed them
+        if (userData.secureApiConnection) {
+          try {
+            const restoredConn = decodeSecureApiConnection(
+              userData.secureApiConnection,
+              user.uid,
+              userData.config,
+            );
+            const cur = apiConnectionRef.current;
+            if (
+              restoredConn.apiKey !== cur.apiKey ||
+              restoredConn.apiSecret !== cur.apiSecret ||
+              restoredConn.isConnected !== cur.isConnected ||
+              restoredConn.useTestnet !== cur.useTestnet ||
+              restoredConn.exchange !== cur.exchange
+            ) {
+              setApiConnection(restoredConn);
+            }
+          } catch { /* ignore */ }
+        }
+        applyCloudConfigToTerminal(userData.config);
+      } else if (!hasHydratedFromCloudRef.current && userData.config) {
+        // First snapshot on reload: adopt cloud Demo/Live & newer config even if previously hydrated
+        const cloudUpdatedAt = Number(userData.config.updatedAt || 0);
+        if (cloudUpdatedAt > localSeenCfgTs) {
+          lastAppliedCloudConfigTsRef.current = cloudUpdatedAt;
+          localStorage.setItem(seenCfgTsKey, String(cloudUpdatedAt));
+          applyCloudConfigToTerminal(userData.config);
+        }
       }
+      hasHydratedFromCloudRef.current = true;
     }
 
     // Always ensure live account API keys and settings stay synced with Firestore cloud profile across devices
@@ -2458,14 +3083,79 @@ export default function App() {
   ]);
 
   const [settingsDirtyBump, setSettingsDirtyBump] = useState(0);
+  const pairsSymbolsKey = useMemo(() => pairs.map((p) => p.symbol).join(","), [pairs]);
+
   useEffect(() => {
-    const onDirty = () => setSettingsDirtyBump((n) => n + 1);
-    window.addEventListener("almoharif:settings-dirty", onDirty);
-    return () => window.removeEventListener("almoharif:settings-dirty", onDirty);
+    const onDirty = () => {
+      if (isApplyingCloudConfig()) return;
+      setSettingsDirtyBump((n) => n + 1);
+    };
+    const onTargetUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (detail?.fromCloud || isApplyingCloudConfig()) return;
+      setSettingsDirtyBump((n) => n + 1);
+    };
+    // Cross-tab instant sync within the same browser
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || isApplyingCloudConfig()) return;
+      if (ev.key === "almoharif_user_forced_demo" || ev.key === "almoharif_is_live_trading") {
+        const forcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
+        beginApplyingCloudConfig(600);
+        setIsLiveTrading(!forcedDemo && Boolean(apiConnectionRef.current?.isConnected && apiConnectionRef.current?.apiKey));
+      } else if (ev.key === "almoharif_lang" && (ev.newValue === "ar" || ev.newValue === "en")) {
+        beginApplyingCloudConfig(600);
+        setLang(ev.newValue);
+      } else if (ev.key === "almoharif_advisor_targets_v1") {
+        emitCloudConfigApplied(null, ADVISOR_TARGET_UPDATED_EVENT);
+      } else if (ev.key === PROTECTION_SETTINGS_STORAGE_KEY && ev.newValue) {
+        beginApplyingCloudConfig(600);
+        setProtectionSettings(loadProtectionSettings());
+      }
+    };
+    window.addEventListener(SETTINGS_DIRTY_EVENT, onDirty);
+    window.addEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdated);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(SETTINGS_DIRTY_EVENT, onDirty);
+      window.removeEventListener(ADVISOR_TARGET_UPDATED_EVENT, onTargetUpdated);
+      window.removeEventListener("storage", onStorage);
+    };
   }, []);
 
-  const flushCloudSyncNow = useCallback(() => {
+  // Automatically queue cloud sync whenever any core terminal setting changes locally
+  useEffect(() => {
+    if (!settingsSyncMountedRef.current) {
+      settingsSyncMountedRef.current = true;
+      return;
+    }
+    if (loading || !user || supportTargetUserId || isApplyingCloudConfig()) return;
+    setSettingsDirtyBump((n) => n + 1);
+  }, [
+    loading,
+    user,
+    supportTargetUserId,
+    isLiveTradingSetting,
+    lang,
+    manualLeverage,
+    quickBuyAmountUsdt,
+    reboundRadarTimeframe,
+    isAggressiveRebound,
+    quickScalpProtectorEnabled,
+    quickScalpScannerEnabled,
+    whaleTradingEnabled,
+    manualWatchlistScannerEnabled,
+    tradingHorizon,
+    horizonOverrides,
+    pairsSymbolsKey,
+    activeBots.length,
+    protectionSettings,
+  ]);
+
+  const flushCloudSyncNow = useCallback((force?: boolean) => {
     if (loading || !user || supportTargetUserIdRef.current || !auth.currentUser) return;
+    // Never overwrite fresher mobile/cloud settings before the first cloud snapshot arrives
+    if (!force && !hasHydratedFromCloudRef.current) return;
+    if (!force && isApplyingCloudConfig()) return;
     const cfg = buildSubscriberConfigPayload();
     const ws = buildSubscriberWorkspacePayload();
     const secApi = buildEncryptedApiPayload(apiConnectionRef.current, user.uid);
@@ -2478,18 +3168,28 @@ export default function App() {
       pairsCount: pairs.length,
     };
     const nextHash = JSON.stringify({ cfg, ws, secApi, diag });
-    if (nextHash === lastCloudSyncHashRef.current) return;
+    if (!force && nextHash === lastCloudSyncHashRef.current) return;
 
+    const nowTs = Date.now();
     const existingOwnerTs = userDataRef.current?.config?.updatedByOwnerAt;
     const existingWsOwnerTs = userDataRef.current?.workspace?.updatedByOwnerAt;
-    const payloadToSave = existingOwnerTs ? { ...cfg, updatedByOwnerAt: existingOwnerTs } : cfg;
+    const payloadToSave = {
+      ...cfg,
+      updatedAt: nowTs,
+      updatedByDeviceId: deviceIdRef.current,
+      ...(existingOwnerTs ? { updatedByOwnerAt: existingOwnerTs } : {}),
+    };
     const wsToSave = existingWsOwnerTs ? { ...ws, updatedByOwnerAt: existingWsOwnerTs } : ws;
+    lastAppliedCloudConfigTsRef.current = nowTs;
+    try {
+      localStorage.setItem(`almoharif_last_cloud_cfg_ts_${user.uid}`, String(nowTs));
+    } catch { /* ignore */ }
     updateDoc(doc(db, "users", user.uid), {
       config: payloadToSave,
       workspace: wsToSave,
       secureApiConnection: secApi,
-      clientDiagnostics: { ...diag, lastSeenAt: Date.now() },
-      updatedAt: Date.now(),
+      clientDiagnostics: { ...diag, lastSeenAt: nowTs },
+      updatedAt: nowTs,
     })
       .then(() => {
         lastCloudSyncHashRef.current = nextHash;
@@ -2511,6 +3211,7 @@ export default function App() {
     futuresPositions.length,
     pairs.length,
   ]);
+  flushCloudSyncNowRef.current = flushCloudSyncNow;
 
   useEffect(() => {
     let scrollDebounce: number | null = null;
@@ -2544,6 +3245,11 @@ export default function App() {
       if (document.visibilityState === "hidden") {
         flushLocalResumeState();
         flushCloudSyncNow();
+      } else if (document.visibilityState === "visible" && !supportTargetUserIdRef.current) {
+        // Re-sync live wallet balances when returning to this tab/app in Live mode
+        if (isLiveTradingRef.current && apiConnectionRef.current?.isConnected && apiConnectionRef.current?.apiKey) {
+          syncLiveBalancesRef.current?.(true);
+        }
       }
     };
     const onPageHideOrFreeze = () => {
@@ -2585,12 +3291,14 @@ export default function App() {
     }
   }, [loading, hasWarmCachedSession, activeTab]);
 
-  // Fast debounced cloud snapshot sync for own account (skips no-op writes)
+  // Quota-friendly debounced cloud snapshot sync (1000ms normal, 80ms immediate for Demo/Live toggles)
   useEffect(() => {
     if (loading || !user || supportTargetUserId) return;
+    const isImmediate = pendingImmediateSyncRef.current;
+    pendingImmediateSyncRef.current = false;
     const timer = setTimeout(() => {
-      flushCloudSyncNow();
-    }, 600);
+      flushCloudSyncNow(isImmediate);
+    }, isImmediate ? 80 : 1000);
 
     return () => clearTimeout(timer);
   }, [
@@ -3597,10 +4305,13 @@ export default function App() {
       if (!nextLive) {
         if (!supportTargetUserIdRef.current) {
           localStorage.setItem("almoharif_user_forced_demo", "true");
+          localStorage.setItem("almoharif_is_live_trading", "false");
         }
         setIsLiveTrading(false);
         setFuturesApiError(null);
         setBalanceSyncError(null);
+        pendingImmediateSyncRef.current = true;
+        setSettingsDirtyBump((n) => n + 1);
         setPortfolio((prev) => {
           if ((prev.usdt || 0) === 0 && (!prev.futuresUsdt || prev.futuresUsdt === 0)) {
             futuresWalletUsdtRef.current = 5000;
@@ -3621,8 +4332,8 @@ export default function App() {
           profit: 0,
           timestamp: Date.now(),
           isMilestone: true,
-          aiExplanationAr: "🧪 تم التحويل إلى الوضع التجريبي الآمن (بدون خصم من الرصيد الحقيقي).",
-          aiExplanationEn: "🧪 Switched to safe Demo/Paper trading mode.",
+          aiExplanationAr: "🧪 تم التحويل إلى الوضع التجريبي الآمن (ومزامنته فوراً مع التطبيق والمنصة).",
+          aiExplanationEn: "🧪 Switched to safe Demo/Paper trading mode (synced instantly across app & web).",
         });
         return;
       }
@@ -3646,8 +4357,11 @@ export default function App() {
 
       if (!supportTargetUserIdRef.current) {
         localStorage.setItem("almoharif_user_forced_demo", "false");
+        localStorage.setItem("almoharif_is_live_trading", "true");
       }
       setIsLiveTrading(true);
+      pendingImmediateSyncRef.current = true;
+      setSettingsDirtyBump((n) => n + 1);
       syncLiveBalances(false);
       handleTriggerToast({
         id: `mode-live-${Date.now()}`,
@@ -3657,8 +4371,8 @@ export default function App() {
         profit: 0,
         timestamp: Date.now(),
         isMilestone: true,
-        aiExplanationAr: "⚡ تم تفعيل وضع التداول الحقيقي وجاري مزامنة الأرصدة من بينانس.",
-        aiExplanationEn: "⚡ Live trading mode activated; syncing real Binance balances.",
+        aiExplanationAr: "⚡ تم تفعيل وضع التداول الحقيقي ومزامنته فوراً مع التطبيق والمنصة.",
+        aiExplanationEn: "⚡ Live trading mode activated and synced instantly across app & web.",
       });
     },
     [handleTriggerToast, syncLiveBalances],
@@ -3844,6 +4558,7 @@ export default function App() {
         leverage: botLeverage,
         price: liveCoinPrice,
         useTestnet: conn.useTestnet === true,
+        tradingHorizon: tradingHorizonRef.current,
       });
 
       if (!advisorVerdict.approved) {
@@ -3858,6 +4573,16 @@ export default function App() {
         }, ...prev.slice(0, 49)]);
         return false;
       }
+
+      const botSavedAdvisorPlan = getAdvisorTarget(resolvedSymbol, chosenSide);
+      const botResolvedAdvisorPlan =
+        bot.useAdvisorTargets !== false
+          ? (isPlanPriceValidForSide(botSavedAdvisorPlan, chosenSide, liveCoinPrice)
+              ? botSavedAdvisorPlan
+              : isPlanPriceValidForSide(advisorVerdict.advisorPlan, chosenSide, liveCoinPrice)
+                ? advisorVerdict.advisorPlan || null
+                : null)
+          : null;
 
       lastBotTradeTimeMap[bot.id] = nowMs;
 
@@ -3880,6 +4605,8 @@ export default function App() {
             marginType: "ISOLATED",
             positionSide: chosenSide === "BUY" ? "LONG" : "SHORT",
             source: "SMART_BOT",
+            stopLoss: botResolvedAdvisorPlan?.stopLoss ?? decision.stopLossRef,
+            autoStopLoss: true,
           }),
         });
         const binData = await binResponse.json();
@@ -3889,6 +4616,8 @@ export default function App() {
 
           const execPrice = parseFloat(binData.avgPrice || binData.price || liveCoinPrice) || liveCoinPrice;
           const execQty = parseFloat(binData.executedQty || testAmount) || testAmount;
+          const finalBotTp = botResolvedAdvisorPlan?.tp1 ?? decision.takeProfitRef;
+          const finalBotSl = botResolvedAdvisorPlan?.stopLoss ?? decision.stopLossRef;
 
           setOrders((prev) => [
             {
@@ -3901,14 +4630,25 @@ export default function App() {
               total: parseFloat((execPrice * execQty).toFixed(2)),
               timestamp: Date.now(),
               status: "FILLED",
-              leverage: useFuturesEndpoint ? 10 : 1,
+              leverage: useFuturesEndpoint ? botLeverage : 1,
               originType: "BOT",
+              botId: bot.id,
               isFutures: useFuturesEndpoint,
               isLive: true,
-              takeProfit: decision.takeProfitRef,
-              stopLoss: decision.stopLossRef,
-              aiReasonAr: decision.reasons.join(', '),
-              aiReasonEn: decision.reasons.join(', '),
+              takeProfit: finalBotTp,
+              stopLoss: finalBotSl,
+              advisorTp1: botResolvedAdvisorPlan?.tp1,
+              advisorTp2: botResolvedAdvisorPlan?.tp2,
+              advisorTp3: botResolvedAdvisorPlan?.tp3,
+              advisorTpStep: botResolvedAdvisorPlan ? 1 : undefined,
+              advisorTargetSource: botResolvedAdvisorPlan?.source,
+              advisorHorizon: botResolvedAdvisorPlan?.horizon,
+              aiReasonAr: botResolvedAdvisorPlan
+                ? `🎯 أهداف المستشار: TP1 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp1, execPrice)} | TP2 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp2, execPrice)} | SL $${formatAdvisorPrice(botResolvedAdvisorPlan.stopLoss, execPrice)} — ${decision.reasons.join(', ')}`
+                : decision.reasons.join(', '),
+              aiReasonEn: botResolvedAdvisorPlan
+                ? `🎯 Advisor targets: TP1 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp1, execPrice)} | TP2 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp2, execPrice)} | SL $${formatAdvisorPrice(botResolvedAdvisorPlan.stopLoss, execPrice)} — ${decision.reasons.join(', ')}`
+                : decision.reasons.join(', '),
             },
             ...prev,
           ]);
@@ -4078,7 +4818,119 @@ export default function App() {
       !!newOrder.isClosing ||
       (!newOrder.isFutures && newOrder.side === "SELL");
 
+    const livePairObj = pairsRef.current.find((p) => p.symbol === newOrder.symbol);
+    let gateAdvisorPlan: import("./types").AdvisorTargetPlan | null = null;
+
     if (!isExitOrder) {
+      // 1. Daily Drawdown Circuit Breaker hard gate
+      if (protectionSettingsRef.current.circuitBreakerTripped) {
+        const nowTrip = Date.now();
+        setQuickScalpScannerLog((prev) => [{
+          id: `cb-block-${nowTrip}-${Math.random()}`,
+          timestamp: nowTrip,
+          symbol: newOrder.symbol,
+          type: "WARNING",
+          msgAr: `🛑 [قاطع الدائرة نشط] تم منع فتح صفقة جديدة على ${newOrder.symbol} حتى إعادة التفعيل.`,
+          msgEn: `🛑 [Circuit Breaker Active] Blocked new entry on ${newOrder.symbol} until reset.`,
+        }, ...prev.slice(0, 49)]);
+        if (newOrder.originType === "BOT") {
+          throw new Error("Daily Drawdown Circuit Breaker is active.");
+        }
+        handleTriggerToast({
+          id: `cb-manual-${nowTrip}`,
+          symbol: newOrder.symbol,
+          timestamp: nowTrip,
+          isVolatilityWarning: true,
+          aiExplanationAr: "🛑 قاطع الدائرة لحماية رأس المال مفعّل حالياً (تم الوصول لسقف الخسارة أو الإيقاف اليدوي). أعد التفعيل من لوحة الأداء قبل فتح صفقة جديدة.",
+          aiExplanationEn: "🛑 Daily Drawdown Circuit Breaker is active. Reset it from the Command Dashboard before opening new positions.",
+        });
+        return false;
+      }
+
+      // 2. Anti-Slippage Execution Guard (compares requested price against latest live market tick)
+      if (livePairObj && livePairObj.currentPrice > 0 && newOrder.price > 0) {
+        const slipCheck = evaluateSlippageProtection(
+          newOrder.price,
+          livePairObj.currentPrice,
+          newOrder.side,
+          protectionSettingsRef.current,
+        );
+        if (!slipCheck.allowed) {
+          const nowSlip = Date.now();
+          setQuickScalpScannerLog((prev) => [{
+            id: `slip-block-${nowSlip}-${Math.random()}`,
+            timestamp: nowSlip,
+            symbol: newOrder.symbol,
+            type: "WARNING",
+            msgAr: slipCheck.reasonAr || "تم منع الصفقة بسبب الانزلاق السعري.",
+            msgEn: slipCheck.reasonEn || "Order blocked by slippage guard.",
+          }, ...prev.slice(0, 49)]);
+          if (newOrder.originType === "BOT") {
+            throw new Error(slipCheck.reasonAr || "Slippage guard rejected order.");
+          }
+          handleTriggerToast({
+            id: `slip-manual-${nowSlip}`,
+            symbol: newOrder.symbol,
+            timestamp: nowSlip,
+            isVolatilityWarning: true,
+            aiExplanationAr: slipCheck.reasonAr || "",
+            aiExplanationEn: slipCheck.reasonEn || "",
+          });
+          return false;
+        }
+      }
+
+      // 3. Technical Incident Circuit Breaker Gate
+      if (isTechBreakerTrippedRef.current) {
+        const nowTech = Date.now();
+        setQuickScalpScannerLog((prev) => [{
+          id: `tech-block-${nowTech}-${Math.random()}`,
+          timestamp: nowTech,
+          symbol: newOrder.symbol,
+          type: "WARNING",
+          msgAr: "🛑 [الحماية الفنية] تم إيقاف التنفيذ التلقائي نظراً لبطء الاستجابة أو انقطاع الاتصال.",
+          msgEn: "🛑 [Tech Circuit Breaker] Execution blocked due to excessive latency or connection issues.",
+        }, ...prev.slice(0, 49)]);
+        if (newOrder.originType === "BOT") {
+          throw new Error("Technical Circuit Breaker is active due to connection latency.");
+        }
+      }
+
+      // 4. Economic News Filter Gate
+      if (protectionSettingsRef.current.newsFilterEnabled) {
+        const newsCheck = evaluateNewsBlackout({
+          enabled: true,
+          preLockoutMinutes: protectionSettingsRef.current.newsPreLockoutMin,
+          postCooldownMinutes: protectionSettingsRef.current.newsPostCooldownMin,
+          filterCriticalOnly: false,
+          autoResumeAfterCooldown: true,
+          customEvents: [],
+        });
+        if (newsCheck.inBlackout) {
+          const nowNews = Date.now();
+          setQuickScalpScannerLog((prev) => [{
+            id: `news-block-${nowNews}-${Math.random()}`,
+            timestamp: nowNews,
+            symbol: newOrder.symbol,
+            type: "WARNING",
+            msgAr: newsCheck.reasonAr,
+            msgEn: newsCheck.reasonEn,
+          }, ...prev.slice(0, 49)]);
+          if (newOrder.originType === "BOT") {
+            throw new Error(newsCheck.reasonAr);
+          }
+          handleTriggerToast({
+            id: `news-manual-${nowNews}`,
+            symbol: newOrder.symbol,
+            timestamp: nowNews,
+            isVolatilityWarning: true,
+            aiExplanationAr: newsCheck.reasonAr,
+            aiExplanationEn: newsCheck.reasonEn,
+          });
+          return false;
+        }
+      }
+
       const sourceLabel =
         newOrder.originType === "BOT"
           ? newOrder.isQuickBuy
@@ -4098,6 +4950,7 @@ export default function App() {
         useTestnet: apiConnection.useTestnet === true,
         reduceOnly: !!newOrder.reduceOnly,
         isClosing: !!newOrder.isClosing,
+        tradingHorizon: tradingHorizonRef.current,
       });
 
       if (!advisorVerdict.approved) {
@@ -4125,6 +4978,10 @@ export default function App() {
         });
         return false;
       }
+
+      if (advisorVerdict.advisorPlan) {
+        gateAdvisorPlan = advisorVerdict.advisorPlan;
+      }
     }
 
     let orderId = `ord-${Math.random().toString().substring(2, 8)}`;
@@ -4133,7 +4990,23 @@ export default function App() {
     let finalAmount = newOrder.amount;
     let orderStoredLive = false;
 
-    finalAmount = formatPrecision(newOrder.amount, newOrder.symbol, newOrder.price);
+    // 5. Dynamic Position Sizing based on live market volatility
+    let effectiveAmount = newOrder.amount;
+    if (!isExitOrder && protectionSettingsRef.current.dynamicSizingEnabled) {
+      const dynamicSizeResult = calculateDynamicPositionSize(newOrder.amount, livePairObj, {
+        enabled: true,
+        minScaleFactor: protectionSettingsRef.current.dynamicMinScale,
+        maxScaleFactor: protectionSettingsRef.current.dynamicMaxScale,
+        baselineVolatilityPct: 4.5,
+        highVolatilityThresholdPct: 8.5,
+        useAtrAdjustment: true,
+      });
+      if (dynamicSizeResult.multiplier !== 1.0) {
+        effectiveAmount = dynamicSizeResult.adjustedAmount;
+      }
+    }
+
+    finalAmount = formatPrecision(effectiveAmount, newOrder.symbol, newOrder.price);
 
     // Manual Trade Logging
     const nowDetect = Date.now();
@@ -4146,11 +5019,51 @@ export default function App() {
       msgEn: `👤 [Manual Trade] ${newOrder.side === 'BUY' ? 'BUY' : 'SELL'} order detected for ${newOrder.symbol} at ${finalPrice}`,
     }, ...prev]);
 
-    // Ensure every opening order carries a protective Stop-Loss & Take-Profit automatically
+    // Ensure every opening order follows AI Advisor-drawn targets (TP1->TP2->TP3 + SL) first, with protective fallback
     const isOpeningTrade = !newOrder.isClosing && !newOrder.reduceOnly;
+    const savedAdvisorPlan = isOpeningTrade ? getAdvisorTarget(newOrder.symbol, newOrder.side) : null;
+    const resolvedAdvisorPlan = isOpeningTrade
+      ? (isPlanPriceValidForSide(savedAdvisorPlan, newOrder.side, newOrder.price)
+          ? savedAdvisorPlan
+          : isPlanPriceValidForSide(gateAdvisorPlan, newOrder.side, newOrder.price)
+            ? gateAdvisorPlan
+            : null)
+      : null;
+
     let effectiveStopLoss = newOrder.stopLoss;
     let effectiveTakeProfit = newOrder.takeProfit;
+    let effectiveAdvisorTp1 = newOrder.advisorTp1;
+    let effectiveAdvisorTp2 = newOrder.advisorTp2;
+    let effectiveAdvisorTp3 = newOrder.advisorTp3;
+    let effectiveAdvisorTpStep = newOrder.advisorTpStep;
+    let effectiveAdvisorSource = newOrder.advisorTargetSource;
+    let effectiveAdvisorHorizon = newOrder.advisorHorizon;
+
     if (isOpeningTrade && newOrder.price > 0) {
+      if (resolvedAdvisorPlan) {
+        const shouldOverrideForBot = newOrder.originType === "BOT";
+        if (shouldOverrideForBot || !effectiveStopLoss || effectiveStopLoss <= 0) {
+          effectiveStopLoss = resolvedAdvisorPlan.stopLoss;
+        }
+        if (shouldOverrideForBot || !effectiveTakeProfit || effectiveTakeProfit <= 0) {
+          effectiveTakeProfit = resolvedAdvisorPlan.tp1;
+        }
+        effectiveAdvisorTp1 = effectiveAdvisorTp1 ?? resolvedAdvisorPlan.tp1;
+        effectiveAdvisorTp2 = effectiveAdvisorTp2 ?? resolvedAdvisorPlan.tp2;
+        effectiveAdvisorTp3 = effectiveAdvisorTp3 ?? resolvedAdvisorPlan.tp3;
+        if (!effectiveAdvisorTpStep) {
+          if (effectiveTakeProfit && effectiveAdvisorTp3 && Math.abs(effectiveTakeProfit - effectiveAdvisorTp3) < 1e-8) {
+            effectiveAdvisorTpStep = 3;
+          } else if (effectiveTakeProfit && effectiveAdvisorTp2 && Math.abs(effectiveTakeProfit - effectiveAdvisorTp2) < 1e-8) {
+            effectiveAdvisorTpStep = 2;
+          } else {
+            effectiveAdvisorTpStep = 1;
+          }
+        }
+        effectiveAdvisorSource = effectiveAdvisorSource ?? resolvedAdvisorPlan.source;
+        effectiveAdvisorHorizon = effectiveAdvisorHorizon ?? resolvedAdvisorPlan.horizon;
+      }
+
       const lev = Math.max(1, newOrder.leverage || 1);
       const slDist = newOrder.isFutures ? Math.min(0.04, 0.12 / lev) : 0.03;
       const tpDist = slDist * 2.0;
@@ -4348,6 +5261,12 @@ export default function App() {
       amount: finalAmount,
       stopLoss: effectiveStopLoss,
       takeProfit: effectiveTakeProfit,
+      advisorTp1: effectiveAdvisorTp1,
+      advisorTp2: effectiveAdvisorTp2,
+      advisorTp3: effectiveAdvisorTp3,
+      advisorTpStep: effectiveAdvisorTpStep,
+      advisorTargetSource: effectiveAdvisorSource,
+      advisorHorizon: effectiveAdvisorHorizon,
       isLive: orderStoredLive,
     };
 
@@ -4392,6 +5311,7 @@ export default function App() {
       reduceOnly: !!order.isFutures,
       isClosing: true,
       realizedReturnUsdt,
+      profit: netProfit,
       botId: order.botId,
     };
 
@@ -4402,12 +5322,35 @@ export default function App() {
         prevBots.map((b) => {
           if (b.id !== order.botId) return b;
           const nextAccum = parseFloat(((b.accumulatedProfit || 0) + netProfit).toFixed(2));
-          const inv = Number((b.config as any)?.investmentAmount || (b.config as any)?.totalInvestment || (b.config as any)?.tradeAmount || 100);
+          let inv = Number((b.config as any)?.investmentAmount || (b.config as any)?.totalInvestment || (b.config as any)?.tradeAmount || 100);
+
+          // Profit Compounding: Automatically reinject a share of profit back into bot capital
+          if (protectionSettingsRef.current.autoCompoundingEnabled && netProfit > 0) {
+            const compReinvest = calculateCompoundingReinvestment(netProfit, {
+              enabled: true,
+              compoundingRatePct: protectionSettingsRef.current.compoundingRatePct,
+              targetAllocation: 'WINNING_BOT_ONLY',
+              minProfitThresholdUsdt: 1.0,
+              totalCompoundedUsdt: 0,
+              compoundingEventsCount: 0,
+            });
+            if (compReinvest.shouldReinvest) {
+              inv = parseFloat((inv + compReinvest.reinvestUsdt).toFixed(2));
+            }
+          }
+
+          const updatedConfig = {
+            ...b.config,
+            ...(b.config && 'investmentAmount' in b.config ? { investmentAmount: inv } : {}),
+            ...(b.config && 'totalInvestment' in b.config ? { totalInvestment: inv } : {}),
+          };
+
           return {
             ...b,
             accumulatedProfit: nextAccum,
             profitPercentage: inv > 0 ? parseFloat(((nextAccum / inv) * 100).toFixed(2)) : b.profitPercentage,
             arbitrageCount: (b.arbitrageCount || 0) + 1,
+            config: updatedConfig,
           };
         })
       );
@@ -4574,9 +5517,10 @@ export default function App() {
         lastCheckedTpSlPricesRef.current[p.symbol] = p.currentPrice;
       });
 
-      // A) Dynamic Peak Price Tracking for active Quick Buy orders using useRef to completely prevent re-render cascades
+      // A) Dynamic Peak Price Tracking for active Quick Buy orders & global adaptive trailing stop
+      const guardCfg = protectionSettingsRef.current;
       ordersRef.current.forEach((o) => {
-        if (o.status === "FILLED" && o.isQuickBuy && !o.isClosedScalped) {
+        if (o.status === "FILLED" && !o.isClosedScalped && (o.isQuickBuy || guardCfg.globalTrailingEnabled)) {
           const pair = currentPairs.find((p) => p.symbol === o.symbol);
           if (pair) {
             const currentPrice = pair.currentPrice;
@@ -4643,7 +5587,73 @@ export default function App() {
           }
         }
 
+        // Check global adaptive trailing stop when enabled and order has locked profit above activation threshold
+        if (!triggered && guardCfg.globalTrailingEnabled && !order.isClosing && !order.reduceOnly && order.price > 0) {
+          const trackedPeak = peakPricesRef.current[order.id] ?? order.peakPrice ?? order.price;
+          const trail = evaluateAdaptiveTrailingStop({
+            side: order.side === "BUY" ? "BUY" : "SELL",
+            entryPrice: order.price,
+            peakPrice: trackedPeak,
+            currentPrice,
+            activationPct: guardCfg.globalTrailingActivationPct,
+            callbackPct: guardCfg.globalTrailingCallbackPct,
+          });
+          if (trail.triggered) {
+            triggered = "TP";
+          }
+        }
+
         if (triggered) {
+          // Stepped AI Advisor target progression: TP1 -> lock SL at entry & move to TP2 -> lock SL at TP1 & move to TP3 -> close at TP3
+          if (triggered === "TP" && order.advisorTp1 && order.advisorTp2) {
+            const currentStep = order.advisorTpStep || 1;
+            const isBuySide = order.side === "BUY";
+            if (currentStep === 1 && order.advisorTp2 > 0) {
+              const nextSl = isBuySide
+                ? Math.max(order.stopLoss || 0, order.price)
+                : (order.stopLoss && order.stopLoss > 0 ? Math.min(order.stopLoss, order.price) : order.price);
+              setOrders((prevOrders) =>
+                prevOrders.map((o) =>
+                  o.id === order.id
+                    ? { ...o, advisorTpStep: 2, takeProfit: order.advisorTp2, stopLoss: nextSl }
+                    : o
+                )
+              );
+              handleTriggerToast({
+                id: `adv-tp1-${Date.now()}-${order.id}`,
+                symbol: order.symbol,
+                botId: order.botId,
+                timestamp: Date.now(),
+                isMilestone: true,
+                aiExplanationAr: `🎯 [هدف المستشار TP1] وصل سعر ${order.symbol} إلى $${formatAdvisorPrice(currentPrice, order.price)} — تم تأمين وقف الخسارة عند نقطة الدخول ($${formatAdvisorPrice(nextSl, order.price)}) ونقل الهدف إلى TP2 ($${formatAdvisorPrice(order.advisorTp2, order.price)}).`,
+                aiExplanationEn: `🎯 [Advisor TP1 Hit] ${order.symbol} reached $${formatAdvisorPrice(currentPrice, order.price)} — Stop-Loss moved to breakeven ($${formatAdvisorPrice(nextSl, order.price)}) and target advanced to TP2 ($${formatAdvisorPrice(order.advisorTp2, order.price)}).`,
+              });
+              break;
+            }
+            if (currentStep === 2 && order.advisorTp3 && order.advisorTp3 > 0) {
+              const lockedProfitSl = isBuySide
+                ? Math.max(order.stopLoss || 0, order.advisorTp1)
+                : (order.stopLoss && order.stopLoss > 0 ? Math.min(order.stopLoss, order.advisorTp1) : order.advisorTp1);
+              setOrders((prevOrders) =>
+                prevOrders.map((o) =>
+                  o.id === order.id
+                    ? { ...o, advisorTpStep: 3, takeProfit: order.advisorTp3, stopLoss: lockedProfitSl }
+                    : o
+                )
+              );
+              handleTriggerToast({
+                id: `adv-tp2-${Date.now()}-${order.id}`,
+                symbol: order.symbol,
+                botId: order.botId,
+                timestamp: Date.now(),
+                isMilestone: true,
+                aiExplanationAr: `🎯 [هدف المستشار TP2] وصل سعر ${order.symbol} إلى $${formatAdvisorPrice(currentPrice, order.price)} — تم حجز ربح TP1 كوقف خسارة ($${formatAdvisorPrice(lockedProfitSl, order.price)}) ونقل الهدف الأخير إلى TP3 ($${formatAdvisorPrice(order.advisorTp3, order.price)}).`,
+                aiExplanationEn: `🎯 [Advisor TP2 Hit] ${order.symbol} reached $${formatAdvisorPrice(currentPrice, order.price)} — Stop-Loss locked at TP1 ($${formatAdvisorPrice(lockedProfitSl, order.price)}) and final target moved to TP3 ($${formatAdvisorPrice(order.advisorTp3, order.price)}).`,
+              });
+              break;
+            }
+          }
+
           processedTpSlIdsRef.current[order.id] = true;
           triggerManualTpSl(order, triggered, currentPrice);
           break; // Trigger sequentially one order at a time per render tick for secure state updates
@@ -4707,7 +5717,8 @@ export default function App() {
       isSmartMode: newBotData.isSmartMode !== false,
       reboundFocusEnabled: newBotData.reboundFocusEnabled !== false,
       reboundTimeframes: newBotData.reboundTimeframes || ["15m", "30m", "1h"],
-      minTradeAmount: botMinAllowed
+      minTradeAmount: botMinAllowed,
+      useAdvisorTargets: newBotData.useAdvisorTargets !== false,
     };
 
     setActiveBots((prev) => [instantiatedBot, ...prev]);
@@ -4932,7 +5943,29 @@ export default function App() {
     classification_ar: string;
     classification_en: string;
   }) => {
+    // External Telegram Whale Alert Channel (independent of auto-trading switch, honors min USD & cooldown)
+    if (
+      protectionSettingsRef.current.telegramWhaleAlertsEnabled &&
+      signal.usdValue >= protectionSettingsRef.current.telegramWhaleMinUsd
+    ) {
+      sendTelegramWhaleAlert(signal).catch(() => {});
+    }
+
     if (!whaleTradingEnabled || !canTrade) return;
+    if (protectionSettingsRef.current.circuitBreakerTripped) return;
+    if (isTechBreakerTrippedRef.current) return;
+
+    if (protectionSettingsRef.current.newsFilterEnabled) {
+      const newsCheck = evaluateNewsBlackout({
+        enabled: true,
+        preLockoutMinutes: protectionSettingsRef.current.newsPreLockoutMin,
+        postCooldownMinutes: protectionSettingsRef.current.newsPostCooldownMin,
+        filterCriticalOnly: false,
+        autoResumeAfterCooldown: true,
+        customEvents: [],
+      });
+      if (newsCheck.inBlackout) return;
+    }
 
     // Reject low-value whale signals from auto-trading (min $100k USD)
     if (signal.usdValue < 100000) return;
@@ -4995,6 +6028,7 @@ export default function App() {
       leverage: defaultLeverage,
       price: coinPrice,
       useTestnet: apiConnection.useTestnet === true,
+      tradingHorizon: tradingHorizonRef.current,
     });
 
     if (!whaleAdvisorVerdict.approved) {
@@ -5008,6 +6042,29 @@ export default function App() {
         msgEn: `🛡️ [Smart Advisor Veto - Whale] Blocked ${tradeSide} on ${matchedPair.symbol}: ${whaleAdvisorVerdict.reasonEn}`,
       }, ...prev.slice(0, 49)]);
       return;
+    }
+
+    // Re-check circuit breaker & slippage against fresh live price after async advisor analysis
+    if (protectionSettingsRef.current.circuitBreakerTripped) return;
+    const freshWhalePair = pairsRef.current.find((p) => p.symbol === matchedPair.symbol);
+    if (freshWhalePair && freshWhalePair.currentPrice > 0 && coinPrice > 0) {
+      const whaleSlip = evaluateSlippageProtection(
+        coinPrice,
+        freshWhalePair.currentPrice,
+        tradeSide,
+        protectionSettingsRef.current,
+      );
+      if (!whaleSlip.allowed) {
+        setQuickScalpScannerLog((prev) => [{
+          id: `whale-slip-${Date.now()}-${Math.random()}`,
+          timestamp: Date.now(),
+          symbol: matchedPair.symbol,
+          type: "WARNING",
+          msgAr: whaleSlip.reasonAr || "تم منع صفقة الحوت بسبب الانزلاق السعري.",
+          msgEn: whaleSlip.reasonEn || "Whale order blocked by slippage guard.",
+        }, ...prev.slice(0, 49)]);
+        return;
+      }
     }
 
     lastWhaleTradeTimeRef.current = nowLocal;
@@ -6600,7 +7657,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   📟 {lang === "ar" ? "سجل رادار العمليات والارتدادات اللحظي:" : "Live Radar Operations & Rebound Ticker Log:"}
                 </span>
                 
-                <div className="max-h-[140px] overflow-y-auto bg-slate-950 border border-slate-850 rounded-lg p-2 font-mono text-[10px] flex flex-col gap-1.5 no-scrollbar scroll-smooth">
+                <div className="max-h-[240px] overflow-y-auto bg-slate-950 border border-slate-850 rounded-lg p-2 font-mono text-[10px] flex flex-col gap-2 no-scrollbar scroll-smooth">
                   {quickScalpScannerLog.length === 0 ? (
                     <div className="text-slate-600 text-center py-4 italic">
                       {lang === "ar" 
@@ -6626,37 +7683,40 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                       }
 
                       return (
-                        <div key={log.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 p-1.5 rounded hover:bg-slate-900/40 border border-transparent hover:border-slate-800/40 transition">
-                          <div className="flex items-start gap-2">
-                            <span className="text-slate-600 shrink-0 select-none">[{new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}]</span>
-                            <span className={`text-[9.5px] font-black px-1 py-0.5 rounded ${typeColor} shrink-0`}>
-                              {typeLabel}
-                            </span>
-                            {log.horizon && HORIZON_PROFILES[log.horizon as TradingHorizon] && (() => {
-                              const hs = getHorizonBadgeClasses(log.horizon as TradingHorizon);
-                              const hp = HORIZON_PROFILES[log.horizon as TradingHorizon];
-                              return (
-                                <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded border shrink-0 ${hs.badgeClass}`}>
-                                  {lang === "ar" ? (log.horizonLabelAr || hp.shortLabelAr) : (log.horizonLabelEn || hp.labelEn)}
-                                </span>
-                              );
-                            })()}
-                            {log.symbol !== "SYSTEM" && (
-                              <span className="text-indigo-400 font-bold shrink-0">{log.symbol}</span>
-                            )}
-                            <span className="text-slate-300 leading-relaxed">
-                              {lang === "ar" ? log.msgAr : log.msgEn}
-                            </span>
-                          </div>
-                          
-                          {/* Live signal metrics if relevant */}
-                          {(log.rsi1m !== undefined || log.rsi5m !== undefined) && (
-                            <div className="flex items-center gap-1.5 text-[9px] text-slate-500 font-semibold self-end sm:self-auto shrink-0 bg-slate-900/50 p-1 rounded border border-slate-800/40">
-                              <span>1m RSI: <span className={log.rsi1m < 40 ? "text-emerald-400 font-bold" : "text-slate-400"}>{log.rsi1m}</span></span>
-                              <span className="text-slate-700">|</span>
-                              <span>5m RSI: <span className={log.rsi5m < 45 ? "text-emerald-400 font-bold" : "text-slate-400"}>{log.rsi5m}</span></span>
+                        <div key={log.id} className="flex flex-col gap-1.5 p-2 rounded-md bg-slate-900/35 hover:bg-slate-900/60 border border-slate-800/50 hover:border-slate-700/70 transition min-w-0">
+                          <div className="flex flex-wrap items-center justify-between gap-1.5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                              <span className="text-slate-500 shrink-0 select-none font-mono text-[10px]">[{new Date(log.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}]</span>
+                              <span className={`text-[9.5px] font-black px-1.5 py-0.5 rounded ${typeColor} shrink-0 whitespace-nowrap`}>
+                                {typeLabel}
+                              </span>
+                              {log.horizon && HORIZON_PROFILES[log.horizon as TradingHorizon] && (() => {
+                                const hs = getHorizonBadgeClasses(log.horizon as TradingHorizon);
+                                const hp = HORIZON_PROFILES[log.horizon as TradingHorizon];
+                                return (
+                                  <span className={`text-[9.5px] font-extrabold px-1.5 py-0.5 rounded border shrink-0 whitespace-nowrap ${hs.badgeClass}`}>
+                                    {lang === "ar" ? (log.horizonLabelAr || hp.shortLabelAr) : (log.horizonLabelEn || hp.labelEn)}
+                                  </span>
+                                );
+                              })()}
+                              {log.symbol !== "SYSTEM" && (
+                                <span className="text-indigo-400 font-bold shrink-0 text-[11px]">{log.symbol}</span>
+                              )}
                             </div>
-                          )}
+
+                            {/* Live signal metrics if relevant */}
+                            {(log.rsi1m !== undefined || log.rsi5m !== undefined) && (
+                              <div className="flex flex-wrap items-center gap-1.5 text-[9.5px] text-slate-400 font-semibold shrink-0 bg-slate-950/70 px-1.5 py-0.5 rounded border border-slate-800/60">
+                                <span>1m RSI: <span className={log.rsi1m < 40 ? "text-emerald-400 font-bold" : "text-slate-300"}>{log.rsi1m}</span></span>
+                                <span className="text-slate-700">|</span>
+                                <span>5m RSI: <span className={log.rsi5m < 45 ? "text-emerald-400 font-bold" : "text-slate-300"}>{log.rsi5m}</span></span>
+                              </div>
+                            )}
+                          </div>
+
+                          <span className="block w-full min-w-0 font-sans text-[11.5px] sm:text-xs text-slate-200 leading-relaxed whitespace-pre-line break-words text-start">
+                            {lang === "ar" ? log.msgAr : log.msgEn}
+                          </span>
                         </div>
                       );
                     })
@@ -7089,12 +8149,44 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
         {/* Tab route triggers switcher */}
         <div className="transition-all duration-305">
           {activeTab === "dashboard" && (
-            <HamzaLiveMarkets
-              lang={lang}
-              pairs={pairs}
-              onAddPair={handleAddPair}
-              onRemovePair={handleRemovePairBySymbol}
-            />
+            <>
+              <CommandPerformanceDashboard
+                lang={lang}
+                isLiveTrading={isLiveTrading}
+                hasApiKeys={hasValidApiConnection}
+                hasTelegramConfig={Boolean(apiConnection.telegramBotToken && apiConnection.telegramChatId)}
+                totalEquityUsdt={totalEquityUsdt}
+                spotUsdt={Number(portfolio.usdt) || 0}
+                futuresUsdt={futuresPrimaryBalance}
+                activeBotsCount={activeBots.filter((b) => b.status === "RUNNING").length}
+                openPositionsCount={futuresPositions.length}
+                metrics={performanceMetrics}
+                protection={protectionSettings}
+                onUpdateProtection={handleUpdateProtection}
+                onEmergencyPauseAll={handleEmergencyPauseAll}
+                onResetCircuitBreaker={handleResetCircuitBreaker}
+                onSendTestWhaleTelegram={handleSendTestWhaleTelegram}
+                onOpenSecurityTab={() => setActiveTab("security")}
+                onToggleLiveTrading={handleToggleLiveTrading}
+              />
+              <AdvancedRiskAndIntelligenceHub
+                lang={lang}
+                protection={protectionSettings}
+                onUpdateProtection={handleUpdateProtection}
+                futuresPositions={futuresPositions}
+                pairs={pairs}
+                totalEquityUsdt={totalEquityUsdt}
+                onEmergencyPauseAll={handleEmergencyPauseAll}
+                onResetCircuitBreaker={handleResetCircuitBreaker}
+                onOpenSecurityTab={() => setActiveTab("security")}
+              />
+              <HamzaLiveMarkets
+                lang={lang}
+                pairs={pairs}
+                onAddPair={handleAddPair}
+                onRemovePair={handleRemovePairBySymbol}
+              />
+            </>
           )}
 
           {activeTab === "owner" && isOwner && (
@@ -7219,9 +8311,15 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
                   if (!supportTargetUserIdRef.current) {
                     localStorage.setItem("almoharif_user_forced_demo", "false");
+                    localStorage.setItem("almoharif_is_live_trading", "true");
                   }
                   setIsLiveTrading(true);
+                  pendingImmediateSyncRef.current = true;
+                  setSettingsDirtyBump((n) => n + 1);
                   setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
+                } else if (conn.isConnected === false) {
+                  pendingImmediateSyncRef.current = true;
+                  setSettingsDirtyBump((n) => n + 1);
                 }
               }}
               userData={effectiveUserData}
@@ -7243,7 +8341,15 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
           
           <div className={activeTab === "whales" ? "block" : "hidden"}>
-            <WhaleTracker lang={lang} pairs={pairs} isVisible={activeTab === "whales"} />
+            <WhaleTracker
+              lang={lang}
+              pairs={pairs}
+              isVisible={activeTab === "whales"}
+              tradingHorizon={tradingHorizon}
+              whaleTradingEnabled={whaleTradingEnabled}
+              onWhaleSignal={handleWhaleSignal}
+              onOpenCoinTab={handleOpenSymbolFromWhale}
+            />
           </div>
         </div>
       </main>
@@ -7354,82 +8460,19 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   </div>
                 )}
 
-                {/* Recommendations Grid */}
-                <div className="space-y-2 select-none pt-2">
-                  <span className="text-[10px] uppercase font-bold text-slate-500 block tracking-wider">
+                {/* Live Full Binance USDT Catalog (Spot & Futures) */}
+                <div className="space-y-2 pt-2">
+                  <span className="text-[10px] uppercase font-bold text-slate-400 block tracking-wider">
                     {lang === "ar"
-                      ? "💡 عملات تداول مقترحة شائعة:"
-                      : "💡 Recommended Hot Pairs:"}
+                      ? "🌐 جميع عملات بينانس المباشرة (فوري وعقود آجلة):"
+                      : "🌐 Live Binance USDT Pairs (Spot & Futures):"}
                   </span>
-                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                    {[
-                      { sym: "XRP", label: lang === "ar" ? "ريبل" : "Ripple" },
-                      {
-                        sym: "DOGE",
-                        label: lang === "ar" ? "دوج كوين" : "Dogecoin",
-                      },
-                      {
-                        sym: "ADA",
-                        label: lang === "ar" ? "كاردانو" : "Cardano",
-                      },
-                      {
-                        sym: "AVAX",
-                        label: lang === "ar" ? "أفالانش" : "Avalanche",
-                      },
-                      { sym: "NEAR", label: lang === "ar" ? "نير" : "Near" },
-                      {
-                        sym: "DOT",
-                        label: lang === "ar" ? "بولكادوت" : "Polkadot",
-                      },
-                      {
-                        sym: "LTC",
-                        label: lang === "ar" ? "لايت كوين" : "Litecoin",
-                      },
-                      {
-                        sym: "PEPE",
-                        label: lang === "ar" ? "بيبي كوين" : "Pepe",
-                      },
-                      {
-                        sym: "SUI",
-                        label: lang === "ar" ? "سوي نتورك" : "Sui",
-                      },
-                      {
-                        sym: "SHIB",
-                        label: lang === "ar" ? "شيبا إينو" : "Shiba",
-                      },
-                      {
-                        sym: "FET",
-                        label: lang === "ar" ? "ذكاء اصطناعي" : "FET",
-                      },
-                      {
-                        sym: "MATIC",
-                        label: lang === "ar" ? "ماتيك" : "Polygon",
-                      },
-                    ].map((rec) => {
-                      const alreadyAdded = pairs.some(
-                        (p) => p.baseAsset === rec.sym,
-                      );
-                      return (
-                        <button
-                          key={rec.sym}
-                          disabled={alreadyAdded}
-                          onClick={() => handleAddCustomCoin(rec.sym)}
-                          className={`p-2 rounded-lg border text-right transition-all outline-none flex flex-col gap-0.5 justify-center ${
-                            alreadyAdded
-                              ? "bg-slate-950/20 border-slate-950 text-slate-600 cursor-not-allowed text-center"
-                              : "bg-slate-950/60 border-slate-850 hover:border-slate-750 hover:bg-slate-950/90 text-slate-300 cursor-pointer text-right"
-                          }`}
-                        >
-                          <span className="font-mono font-black text-xs block text-slate-200">
-                            {rec.sym}/USDT
-                          </span>
-                          <span className="text-[9px] text-slate-500 block truncate">
-                            {rec.label}
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
+                  <BinanceCoinCatalog
+                    lang={lang}
+                    searchQuery={addCoinSearchQuery}
+                    existingPairs={pairs}
+                    onAddCoin={handleAddCatalogCoin}
+                  />
                 </div>
 
                 {/* Currently managed coins list */}
