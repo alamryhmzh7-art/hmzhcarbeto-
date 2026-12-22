@@ -1,5 +1,6 @@
 import { AdvisorTargetPlan } from '../types';
 import { saveAdvisorTarget } from './advisorTargets';
+import { nativeApiFetch } from './nativeExchangeGateway';
 
 export interface SmartAdvisorVerdict {
   id: string;
@@ -36,6 +37,9 @@ export interface ConsultAdvisorParams {
   isClosing?: boolean;
   positionSide?: string;
   tradingHorizon?: string;
+  reboundTimeframe?: string;
+  minReboundStrength?: number;
+  confirmedReboundStrength?: number;
 }
 
 export async function consultSmartTradeAdvisor(
@@ -66,7 +70,7 @@ export async function consultSmartTradeAdvisor(
   }
 
   try {
-    const resp = await fetch('/api/ai/advise-trade', {
+    const resp = await nativeApiFetch('/api/ai/advise-trade', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(params),

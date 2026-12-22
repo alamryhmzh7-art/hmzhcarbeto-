@@ -8,6 +8,10 @@ interface HamzaLiveMarketsProps {
   pairs?: any[];
   onAddPair: (symbol: string) => void;
   onRemovePair?: (symbol: string) => void;
+  reboundTimeframe?: string;
+  reboundMinStrength?: number;
+  tradingHorizon?: string;
+  excludeSymbols?: string[];
 }
 
 function normalizeSymbolKey(sym: string): string {
@@ -16,7 +20,16 @@ function normalizeSymbolKey(sym: string): string {
   return clean.endsWith('USDT') ? clean : `${clean}USDT`;
 }
 
-export default function HamzaLiveMarkets({ lang, pairs = [], onAddPair, onRemovePair }: HamzaLiveMarketsProps) {
+export default function HamzaLiveMarkets({
+  lang,
+  pairs = [],
+  onAddPair,
+  onRemovePair,
+  reboundTimeframe = '5m',
+  reboundMinStrength = 78,
+  tradingHorizon = 'SHORT_TERM',
+  excludeSymbols = [],
+}: HamzaLiveMarketsProps) {
   const { liveCoins, isLoading } = useLiveBinance(pairs);
   const [showTopOpportunities, setShowTopOpportunities] = useState<boolean>(true);
   const [newPair, setNewPair] = useState('');
@@ -151,7 +164,15 @@ export default function HamzaLiveMarkets({ lang, pairs = [], onAddPair, onRemove
 
       {/* Top Opportunities Module */}
       {showTopOpportunities && (
-        <TopOpportunities lang={lang} livePrices={livePricesMap} pairs={pairs} />
+        <TopOpportunities
+          lang={lang}
+          livePrices={livePricesMap}
+          pairs={pairs}
+          reboundTimeframe={reboundTimeframe}
+          reboundMinStrength={reboundMinStrength}
+          tradingHorizon={tradingHorizon}
+          excludeSymbols={excludeSymbols}
+        />
       )}
 
       {isLoading ? (

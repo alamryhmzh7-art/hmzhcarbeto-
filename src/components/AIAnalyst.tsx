@@ -455,6 +455,8 @@ export default function AIAnalyst({
           }
         }
       }
+      // Refresh Advisor Gate monitor immediately so live coin checks appear without waiting 12s
+      void fetchTradeReviews(false);
     } catch (err: any) {
       if (err.name !== 'AbortError' && err.message !== 'Failed to fetch') {
         console.warn(err);

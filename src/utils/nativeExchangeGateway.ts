@@ -1414,6 +1414,7 @@ export async function handleNativeApiRequest(
         // fallback neutral
       }
 
+      const horizonId = normalizeTradingHorizon(body.tradingHorizon);
       const preInputs: EngineInputs = {
         symbol: displaySymbol,
         currentPrice: latestPrice || 1,
@@ -1424,15 +1425,25 @@ export async function handleNativeApiRequest(
         change24h,
         rsi: rsi15m,
         btcTrend,
+        horizon: horizonId,
       };
       const derived = deriveMarketMetrics(preInputs);
-      const decision = evaluateTradeDecision({
+      const enrichedInputs: EngineInputs = {
         ...preInputs,
         rsi: derived.rsi,
         whaleActivity: derived.whaleActivity,
-      });
-      const srGuard = evaluateSupportResistanceGuard(preInputs, normalizedSide);
-      const rebound = detectFirstCandleRebound(preInputs);
+        horizon: horizonId,
+      };
+      const decision = evaluateTradeDecision(enrichedInputs);
+      const srGuard = evaluateSupportResistanceGuard(enrichedInputs, normalizedSide);
+      const rebound = detectFirstCandleRebound(enrichedInputs);
+      const enforcedMinRebound =
+        Number.isFinite(Number(body.minReboundStrength)) && Number(body.minReboundStrength) > 0
+          ? Math.max(68, Math.min(95, Number(body.minReboundStrength)))
+          : 0;
+      const isAutomatedSrc = source !== 'MANUAL' && source !== 'QUICK_BUY';
+      const dirMatch = rebound.direction === (normalizedSide === 'BUY' ? 'BULLISH' : 'BEARISH');
+      const isConfirmedRebound = rebound.isStrongConfirmed && !rebound.isFakeoutWarning && dirMatch;
 
       let approved = true;
       let reasonAr = `فحص كمي متقدم: مؤشر RSI (${rsi15m}) وهيكل الدعم متوافق مع دخول ${normalizedSide === 'BUY' ? 'شراء' : 'بيع'}.`;
@@ -1457,7 +1468,11 @@ export async function handleNativeApiRequest(
         approved = false;
         reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في تشبع بيعي (RSI 15m: ${rsi15m}, 5m: ${rsi5m}) وخطر الارتداد مرتفع.`;
         reasonEn = `Blocked defensively: Oversold RSI (15m: ${rsi15m}, 5m: ${rsi5m}) for SELL.`;
-      } else if (source !== 'MANUAL' && source !== 'QUICK_BUY' && (decision.action !== normalizedSide || decision.score < 80)) {
+      } else if (isAutomatedSrc && enforcedMinRebound > 0 && (!isConfirmedRebound || rebound.strengthPct < enforcedMinRebound)) {
+        approved = false;
+        reasonAr = `رفض المستشار الذكي (فلتر الارتداد الصارم): قوة الارتداد الحية (${rebound.strengthPct}%) أقل من الحد (${enforcedMinRebound}%) أو غير مؤكدة (${rebound.directionLabelAr}).`;
+        reasonEn = `Smart Advisor blocked (Strict Rebound Gate): live strength ${rebound.strengthPct}% < ${enforcedMinRebound}% (${rebound.directionLabelEn}).`;
+      } else if (isAutomatedSrc && !isConfirmedRebound && (decision.action !== normalizedSide || decision.score < 80)) {
         approved = false;
         reasonAr = `رفض محرك القرار الآلي: تقييم ${displaySymbol} (${decision.score}/100 | ${decision.action}) غير كافٍ للدخول الآمن.`;
         reasonEn = `Automated Quant guard blocked ${normalizedSide} on ${displaySymbol} (score ${decision.score}/100, action ${decision.action}).`;
@@ -1592,74 +1607,75 @@ export async function handleNativeApiRequest(
         for (const item of candidates.slice(0, 3)) {
           const sym = String(item.symbol || 'BTC/USDT');
           try {
-            const kRaw = await fetchPublicKlines(sym, hProfile.timeframes.primary, 50, 'futures');
-            const bars = kRaw
-              .map((k: any) => ({
-                open: parseFloat(k[1]) || 0,
-                high: parseFloat(k[2]) || 0,
-                low: parseFloat(k[3]) || 0,
-                price: parseFloat(k[4]) || 0,
-                volume: parseFloat(k[5]) || 0,
-              }))
-              .filter((b: any) => b.price > 0);
-            const closes = bars.map((b: any) => b.price);
-            const lastP = closes[closes.length - 1] || Number(item.price) || 0;
+            const [k5Raw, k15Raw, k1hRaw] = await Promise.all([
+              fetchPublicKlines(sym, '5m', 30, 'futures'),
+              fetchPublicKlines(sym, '15m', 48, 'futures'),
+              fetchPublicKlines(sym, '1h', 30, 'futures'),
+            ]);
+            const toBars = (arr: any[]) =>
+              (Array.isArray(arr) ? arr : [])
+                .map((k: any) => ({
+                  open: parseFloat(k[1]) || 0,
+                  high: parseFloat(k[2]) || 0,
+                  low: parseFloat(k[3]) || 0,
+                  price: parseFloat(k[4]) || 0,
+                  volume: parseFloat(k[5]) || 0,
+                }))
+                .filter((b: any) => b.price > 0);
+            const bars5m = toBars(k5Raw);
+            const bars15m = toBars(k15Raw);
+            const bars1h = toBars(k1hRaw);
+            const primary = bars5m.length >= 6 ? bars5m : bars15m;
+            if (primary.length < 6) continue;
+            const lastP = primary[primary.length - 1].price || Number(item.price) || 0;
             if (lastP <= 0) continue;
-            const rsiVal = closes.length >= 15 ? (calculateWilderRsi(closes, 14) ?? 50) : 50;
-            const ema9v = closes.length >= 9 ? (calculateEma(closes, 9) ?? lastP) : lastP;
-            const ema21v = closes.length >= 21 ? (calculateEma(closes, 21) ?? lastP) : lastP;
-
-            const dir: 'LONG' | 'SHORT' = rsiVal <= 44 || ema9v >= ema21v ? 'LONG' : 'SHORT';
+            const preIn: EngineInputs = {
+              symbol: sym,
+              currentPrice: lastP,
+              hist5m: primary,
+              hist15m: bars15m.length >= 6 ? bars15m : primary,
+              hist1h: bars1h,
+              volume24h: Number((item as any).volume24h) || 25000000,
+              change24h: Number(item.change24h) || 0,
+              btcTrend: 'SIDEWAYS',
+              horizon: horizonId,
+            };
+            const der = deriveMarketMetrics(preIn);
+            const enr = { ...preIn, rsi: der.rsi, whaleActivity: der.whaleActivity, horizon: horizonId };
+            const rb = detectFirstCandleRebound(enr);
+            const rbSide: 'BUY' | 'SELL' = rb.direction === 'BEARISH' ? 'SELL' : 'BUY';
+            const sr = evaluateSupportResistanceGuard(enr, rbSide);
+            const confirmed = rb.isStrongConfirmed && !rb.isFakeoutWarning && rb.signal === rbSide && sr.passed;
+            const dir: 'LONG' | 'SHORT' = rbSide === 'SELL' ? 'SHORT' : 'LONG';
             const plan = computeHorizonTradePlan({
               horizon: horizonId,
               direction: dir,
               currentPrice: lastP,
-              bars,
+              bars: bars15m.length >= 8 ? bars15m : primary,
               leverage: hProfile.risk.recommendedLeverage,
               overrides: body.horizonOverrides,
-              confirmationStatus: rsiVal < 42 || rsiVal > 58 ? 'CONFIRMED' : 'PRELIMINARY',
+              confirmationStatus: confirmed ? 'CONFIRMED' : 'PRELIMINARY',
             });
+            const volSamples = primary.slice(-11, -1).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+            const avgVol = volSamples.length >= 3 ? volSamples.reduce((s: number, v: number) => s + v, 0) / volSamples.length : 0;
+            const lastVol = primary[primary.length - 1]?.volume || 0;
+            const prevVol = primary.length >= 2 ? (primary[primary.length - 2]?.volume || 0) : 0;
+            const prevSamples = primary.slice(-12, -2).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+            const prevAvg = prevSamples.length >= 3 ? prevSamples.reduce((s: number, v: number) => s + v, 0) / prevSamples.length : avgVol;
+            const isForming = avgVol > 0 && lastVol < avgVol * 0.65;
+            const volRatio = Number((isForming ? Math.max(avgVol > 0 ? lastVol / avgVol : 1, prevAvg > 0 ? prevVol / prevAvg : 1) : (avgVol > 0 ? lastVol / avgVol : 1)).toFixed(2));
 
-            const directionLabel = dir === 'LONG' ? 'LONG (صعود)' : 'SHORT (هبوط)';
-            const confirmLabel =
-              plan.confirmationStatus === 'CONFIRMED'
-                ? (lang === 'ar' ? 'مؤكد (بعد إغلاق الشمعة)' : 'CONFIRMED (Candle closed)')
-                : (lang === 'ar' ? 'مبدئي (انتظار إغلاق الشمعة)' : 'PRELIMINARY (Awaiting close)');
-            const atrNote = plan.atrSource === 'KLINE_ATR' ? `ATR ${plan.atrPct}%` : (lang === 'ar' ? `تقديري ${plan.atrPct}%` : `Est. ${plan.atrPct}%`);
-            const avgVol = bars.slice(-11, -1).reduce((s: number, b: any) => s + b.volume, 0) / Math.max(1, Math.min(10, bars.length - 1));
-            const lastVol = bars[bars.length - 1]?.volume || 0;
-            const volRatio = avgVol > 0 ? lastVol / avgVol : 1;
-
-            const reasonList = [
-              lang === 'ar'
-                ? `قراءة RSI على فريم ${hProfile.timeframes.primary} عند ${rsiVal.toFixed(1)} (${rsiVal < 40 ? 'تشبع بيعي/ارتداد' : rsiVal > 60 ? 'تشبع شرائي/تصحيح' : 'زخم متوازن'})`
-                : `${hProfile.timeframes.primary} RSI at ${rsiVal.toFixed(1)}`,
-              lang === 'ar'
-                ? `متوسطات EMA9/EMA21: ${ema9v >= ema21v ? 'تقاطع صاعد داعم للشراء' : 'تقاطع هابط داعم للبيع'}`
-                : `EMA9/EMA21: ${ema9v >= ema21v ? 'Bullish alignment' : 'Bearish alignment'}`,
-              lang === 'ar'
-                ? `السيولة/الفوليوم: ${volRatio.toFixed(2)}× متوسط آخر 10 شمعات`
-                : `Volume: ${volRatio.toFixed(2)}x 10-candle avg`,
-              plan.support && plan.resistance
-                ? (lang === 'ar' ? `دعم مرجعي: $${plan.support} | مقاومة مرجعية: $${plan.resistance} (${atrNote})` : `S/R: $${plan.support} / $${plan.resistance} (${atrNote})`)
-                : (lang === 'ar' ? `تم حساب المستويات بناءً على التذبذب (${atrNote})` : `Levels calculated from volatility (${atrNote})`),
-            ];
-
-            const reboundAnswerAr =
-              dir === 'LONG'
-                ? (rsiVal < 44 ? 'نعم — احتمال ارتداد صعودي' : 'ترقّب — ميل صعودي يحتاج تأكيد')
-                : (rsiVal > 58 ? 'لا — ضغط هبوطي / تصحيح محتمل' : 'ترقّب — ميل هبوطي');
-            const reboundAnswerEn =
-              dir === 'LONG'
-                ? (rsiVal < 44 ? 'YES — Bullish rebound setup' : 'WAIT — Bullish bias awaiting close')
-                : (rsiVal > 58 ? 'NO — Bearish pullback likely' : 'WAIT — Bearish bias');
+            const confirmLabel = confirmed
+              ? (lang === 'ar' ? `مؤكد وقوي (${rb.strengthPct}%)` : `CONFIRMED (${rb.strengthPct}%)`)
+              : (lang === 'ar' ? `غير مؤكد / احذر الفخ (${rb.strengthPct}%)` : `UNCONFIRMED / CAUTION (${rb.strengthPct}%)`);
+            const verdictLine = lang === 'ar' ? rb.verdictAr : rb.verdictEn;
+            const adviceLine = lang === 'ar' ? rb.adviceAr : rb.adviceEn;
             cards.push(`
-### 💎 **${sym}** — ${lang === 'ar' ? reboundAnswerAr : reboundAnswerEn}
-* **ملخص سريع:** السعر \`$${plan.currentPrice}\` | الاتجاه: **${directionLabel}** | الثبات: **${confirmLabel}**
-* **هل بترتد؟ / المدى:** **${lang === 'ar' ? reboundAnswerAr : reboundAnswerEn}** | **${lang === 'ar' ? hProfile.labelAr : hProfile.labelEn}** (${hProfile.timeframes.scannerLabel})
-* **نطاق الدخول:** \`$${plan.entryMin} – $${plan.entryMax}\` | **وقف الخسارة (SL):** \`$${plan.stopLoss.price}\` (${plan.stopLoss.pct}%)
-* **الأهداف:** **TP1:** \`$${plan.targets[0].price}\` (+${plan.targets[0].pct}%) | **TP2:** \`$${plan.targets[1].price}\` (+${plan.targets[1].pct}%) | **TP3:** \`$${plan.targets[2].price}\` (+${plan.targets[2].pct}% ${lang === 'ar' ? 'تقديري' : 'est.'})
-* **السبب باختصار:** ${reasonList.slice(0, 2).join(' • ')}
+### 💎 **${sym}** — ${lang === 'ar' ? rb.directionLabelAr : rb.directionLabelEn}
+* **الحالة:** \`$${plan.currentPrice}\` | **${confirmLabel}** | RSI15: **${der.rsi.toFixed(1)}** | فوليوم: **${volRatio}x**
+* **النتيجة:** ${verdictLine}
+* **النصيحة:** ${adviceLine}
+* **نطاق الدخول:** \`$${plan.entryMin} – $${plan.entryMax}\` | **SL:** \`$${plan.stopLoss.price}\` (${plan.stopLoss.pct}%) | **TP1/TP2:** \`$${plan.targets[0].price}\` / \`$${plan.targets[1].price}\`
 ---`);
           } catch {
             // skip item on error
@@ -2175,9 +2191,12 @@ export async function handleNativeApiRequest(
       const minStrength = Math.max(68, Math.min(98, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 75)));
       const horizonId = normalizeTradingHorizon(body.horizon || urlObj.searchParams.get('horizon'));
       const hProfile = resolveEffectiveHorizonProfile(horizonId);
+      const normExSym = (s: string) =>
+        String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, '');
       const excludeSet = new Set(
         (Array.isArray(body.excludeSymbols) ? body.excludeSymbols : [])
-          .map((s: any) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''))
+          .map((s: any) => normExSym(String(s || '')))
+          .filter(Boolean)
       );
       const leverage = Math.max(1, Math.min(50, Number(body.leverage) || 8));
 
@@ -2242,14 +2261,14 @@ export async function handleNativeApiRequest(
         // sideways fallback
       }
 
-      const shortlist = rows.filter((r) => !excludeSet.has(r.rawSymbol)).slice(0, 12);
+      const shortlist = rows.filter((r) => !excludeSet.has(normExSym(r.rawSymbol))).slice(0, 12);
       const evaluated: any[] = [];
       for (const coin of shortlist) {
         try {
           const [kTf, k15, k1h] = await Promise.all([
-            fetchPublicKlines(coin.symbol, timeframe, 28, 'spot'),
-            timeframe === '15m' ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, '15m', 40, 'spot'),
-            fetchPublicKlines(coin.symbol, '1h', 26, 'spot'),
+            fetchPublicKlines(coin.symbol, timeframe, 30, 'futures'),
+            timeframe === '15m' ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, '15m', 48, 'futures'),
+            fetchPublicKlines(coin.symbol, '1h', 30, 'futures'),
           ]);
           const barsTf = mapBars(kTf);
           const bars15 = timeframe === '15m' ? barsTf : mapBars(k15);
@@ -2300,7 +2319,16 @@ export async function handleNativeApiRequest(
             decisionAction: dec.action,
             rsi15m: derived.rsi,
             rsi1h: calculateWilderRsi(bars1h.map((b) => b.price), 14) ?? derived.rsi,
-            volRatio: 1,
+            volRatio: (() => {
+              const vs = primary.slice(-11, -1).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+              const av = vs.length >= 3 ? vs.reduce((s: number, v: number) => s + v, 0) / vs.length : 0;
+              const lv = primary[primary.length - 1]?.volume || 0;
+              const pv = primary.length >= 2 ? (primary[primary.length - 2]?.volume || 0) : 0;
+              const pvs = primary.slice(-12, -2).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+              const pav = pvs.length >= 3 ? pvs.reduce((s: number, v: number) => s + v, 0) / pvs.length : av;
+              const forming = av > 0 && lv < av * 0.65;
+              return Number((forming ? Math.max(av > 0 ? lv / av : 1, pav > 0 ? pv / pav : 1) : (av > 0 ? lv / av : 1)).toFixed(2));
+            })(),
             support: rawPlan.support,
             resistance: rawPlan.resistance,
             directionLabelAr: rb.directionLabelAr,

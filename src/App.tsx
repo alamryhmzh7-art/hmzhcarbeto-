@@ -1349,7 +1349,12 @@ export default function App() {
   reboundRadarTimeframeRef.current = reboundRadarTimeframe;
   tradingHorizonRef.current = tradingHorizon;
 
-  const normalizePairSym = (sym: string) => sym.toUpperCase().replace(/\//g, "").trim();
+  const normalizePairSym = (sym: string) =>
+    sym
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, "")
+      .trim();
 
   const getActiveTradesCount = () => {
     const activeSymbols = new Set<string>();
@@ -5103,6 +5108,8 @@ export default function App() {
         reduceOnly: !!newOrder.reduceOnly,
         isClosing: !!newOrder.isClosing,
         tradingHorizon: tradingHorizonRef.current,
+        reboundTimeframe: reboundRadarTimeframeRef.current,
+        minReboundStrength: newOrder.originType === "BOT" ? reboundAutoEnterMinStrengthRef.current : undefined,
       });
 
       if (!advisorVerdict.approved) {
@@ -6527,6 +6534,7 @@ export default function App() {
     const tf = reboundRadarTimeframeRef.current;
     const minStr = reboundAutoEnterMinStrengthRef.current;
     const openSymbols = [
+      ...futuresPositionsRef.current.map((p) => p.symbol).filter(Boolean),
       ...ordersRef.current.filter((o) => !o.isClosing && !o.reduceOnly && !o.isClosedScalped).map((o) => o.symbol),
       ...Object.keys(failedCoinsCooldownRef.current).filter((s) => (failedCoinsCooldownRef.current[s] || 0) > now),
     ];
@@ -6748,6 +6756,7 @@ export default function App() {
           : "SIDEWAYS";
 
         const bestCandidate = availablePairs.reduce((best, coin) => {
+          if (hasActiveTradeOnSymbol(coin.symbol)) return best;
           let hist = priceHistory5mRef.current[coin.symbol] || [];
           if (currentTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
           if (currentTimeframe === "15m") hist = priceHistory15mRef.current[coin.symbol] || [];
@@ -8238,6 +8247,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                         : "SIDEWAYS";
 
                       const bestCoin = pairs.reduce((best, coin) => {
+                        if (hasActiveTradeOnSymbol(coin.symbol)) return best;
                         let hist = priceHistory5mRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "15m") hist = priceHistory15mRef.current[coin.symbol] || [];
@@ -8998,6 +9008,13 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   pairs={pairs}
                   onAddPair={handleAddPair}
                   onRemovePair={handleRemovePairBySymbol}
+                  reboundTimeframe={reboundRadarTimeframe}
+                  reboundMinStrength={reboundAutoEnterMinStrength}
+                  tradingHorizon={tradingHorizon}
+                  excludeSymbols={Array.from(new Set([
+                    ...futuresPositions.map((p) => p.symbol).filter(Boolean),
+                    ...orders.filter((o) => o.status === "FILLED" && !o.isClosing && !o.reduceOnly && !o.isClosedScalped).map((o) => o.symbol),
+                  ]))}
                 />
               </>
             )}

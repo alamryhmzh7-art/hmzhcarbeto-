@@ -2574,8 +2574,10 @@ export default function FuturesTrading({
               let bestDecision = null;
 
               for (const pair of allPairs) {
+                const normSym = (s: string) =>
+                  s.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, '');
                 const hasPos = positions.some(
-                  (p) => p.symbol.toUpperCase().replace(/\//g, '') === pair.symbol.toUpperCase().replace(/\//g, '')
+                  (p) => normSym(p.symbol) === normSym(pair.symbol)
                 );
                 if (hasPos) continue;
 
