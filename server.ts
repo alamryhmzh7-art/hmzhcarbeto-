@@ -3919,9 +3919,256 @@ STRICT RULES:
 
   // API Route: Live Gemini AI Advisor (full Interactions API + live telemetry + multi-turn history)
   app.post('/api/gemini/analysis', async (req, res) => {
-    const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary, tradingHorizon } = req.body || {};
+    const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary, tradingHorizon, currentSettings } = req.body || {};
     const activeHorizonProfile = resolveEffectiveHorizonProfile(normalizeTradingHorizon(tradingHorizon));
     let targetSymbol: string | null = null;
+
+    const ALLOWED_TABS = new Set(['dashboard', 'spot', 'futures', 'bots', 'whales', 'backtest', 'history', 'notifications', 'security', 'ai']);
+    const ALLOWED_TFS = new Set(['1m', '5m', '15m', '30m', '1h', '4h']);
+    const ALLOWED_HORIZONS = new Set(['SHORT_TERM', 'MEDIUM_TERM', 'LONG_TERM']);
+    const TAB_LABELS_AR: Record<string, string> = {
+      dashboard: 'لوحة التحكم',
+      spot: 'التداول الفوري (Spot)',
+      futures: 'العقود الآجلة (Futures)',
+      bots: 'البوتات الذكية',
+      whales: 'رادار الحيتان',
+      backtest: 'الاختبار الخلفي',
+      history: 'سجل الصفقات',
+      notifications: 'الإشعارات',
+      security: 'الأمان ومفاتيح API',
+      ai: 'المستشار الذكي',
+    };
+
+    const sanitizeAdvisorActions = (rawList: any[]): any[] => {
+      if (!Array.isArray(rawList)) return [];
+      const out: any[] = [];
+      const seen = new Set<string>();
+      for (const item of rawList) {
+        if (!item || typeof item !== 'object') continue;
+        const type = String(item.type || '').toUpperCase().trim();
+        const id = `act-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        let clean: any = null;
+        if (type === 'NAVIGATE') {
+          const tab = String(item.targetTab || '').toLowerCase().trim();
+          if (ALLOWED_TABS.has(tab)) {
+            clean = {
+              id,
+              type: 'NAVIGATE',
+              targetTab: tab,
+              needsConfirm: false,
+              labelAr: item.labelAr || `فتح صفحة ${TAB_LABELS_AR[tab] || tab}`,
+              labelEn: item.labelEn || `Open ${tab} page`,
+            };
+          }
+        } else if (type === 'TOGGLE_RADAR' && typeof item.enabled === 'boolean') {
+          clean = {
+            id,
+            type: 'TOGGLE_RADAR',
+            enabled: item.enabled,
+            needsConfirm: false,
+            labelAr: item.labelAr || (item.enabled ? 'تشغيل رادار الارتداد' : 'إيقاف رادار الارتداد'),
+            labelEn: item.labelEn || (item.enabled ? 'Enable Rebound Radar' : 'Pause Rebound Radar'),
+          };
+        } else if (type === 'SET_FULL_BINANCE_SCAN' && typeof item.enabled === 'boolean') {
+          clean = {
+            id,
+            type: 'SET_FULL_BINANCE_SCAN',
+            enabled: item.enabled,
+            needsConfirm: false,
+            labelAr: item.labelAr || (item.enabled ? 'تفعيل مسح بينانس كامل' : 'قصر المسح على قائمة المراقبة'),
+            labelEn: item.labelEn || (item.enabled ? 'Enable Full-Binance Scan' : 'Switch to Watchlist Only'),
+          };
+        } else if (type === 'SET_REBOUND_MIN_STRENGTH' && Number.isFinite(Number(item.value))) {
+          const v = Math.max(68, Math.min(95, Math.round(Number(item.value))));
+          clean = {
+            id,
+            type: 'SET_REBOUND_MIN_STRENGTH',
+            value: v,
+            needsConfirm: false,
+            labelAr: item.labelAr || `ضبط شرط قوة الارتداد على ≥${v}%`,
+            labelEn: item.labelEn || `Set min rebound strength to ≥${v}%`,
+          };
+        } else if (type === 'SET_REBOUND_TIMEFRAME') {
+          const tf = String(item.timeframe || item.value || '').toLowerCase().trim();
+          if (ALLOWED_TFS.has(tf)) {
+            clean = {
+              id,
+              type: 'SET_REBOUND_TIMEFRAME',
+              timeframe: tf,
+              needsConfirm: false,
+              labelAr: item.labelAr || `ضبط فريم الرادار على ${tf}`,
+              labelEn: item.labelEn || `Set radar timeframe to ${tf}`,
+            };
+          }
+        } else if (type === 'SET_LEVERAGE' && Number.isFinite(Number(item.value))) {
+          const lev = Math.max(1, Math.min(50, Math.round(Number(item.value))));
+          clean = {
+            id,
+            type: 'SET_LEVERAGE',
+            value: lev,
+            needsConfirm: false,
+            labelAr: item.labelAr || `ضبط الرافعة المالية على ${lev}x`,
+            labelEn: item.labelEn || `Set Futures leverage to ${lev}x`,
+          };
+        } else if (type === 'SET_HORIZON') {
+          const h = String(item.horizon || item.value || '').toUpperCase().trim();
+          if (ALLOWED_HORIZONS.has(h)) {
+            const hAr = h === 'SHORT_TERM' ? 'المدى القصير' : h === 'MEDIUM_TERM' ? 'المدى المتوسط' : 'المدى الطويل';
+            clean = {
+              id,
+              type: 'SET_HORIZON',
+              horizon: h,
+              needsConfirm: false,
+              labelAr: item.labelAr || `التحويل إلى ${hAr}`,
+              labelEn: item.labelEn || `Switch horizon to ${h}`,
+            };
+          }
+        } else if (type === 'ADD_COIN' && typeof item.symbol === 'string' && item.symbol.trim()) {
+          let sym = item.symbol.toUpperCase().replace(/[^A-Z0-9/]/g, '').trim();
+          if (!sym.includes('/')) sym = sym.endsWith('USDT') ? `${sym.slice(0, -4)}/USDT` : `${sym}/USDT`;
+          if (/^[A-Z0-9]{2,12}\/USDT$/.test(sym)) {
+            clean = {
+              id,
+              type: 'ADD_COIN',
+              symbol: sym,
+              needsConfirm: false,
+              labelAr: item.labelAr || `إضافة العملة ${sym} إلى المراقبة`,
+              labelEn: item.labelEn || `Add ${sym} to watchlist`,
+            };
+          }
+        } else if (type === 'SCAN_BEST_REBOUND') {
+          clean = {
+            id,
+            type: 'SCAN_BEST_REBOUND',
+            needsConfirm: false,
+            labelAr: item.labelAr || 'فحص جميع عملات بينانس للبحث عن أقوى ارتداد الآن',
+            labelEn: item.labelEn || 'Scan all Binance coins for best rebound now',
+          };
+        } else if (type === 'SET_LIVE_MODE' && typeof item.enabled === 'boolean') {
+          clean = {
+            id,
+            type: 'SET_LIVE_MODE',
+            enabled: item.enabled,
+            needsConfirm: item.enabled === true, // Switching TO live real money ALWAYS requires 1-tap confirmation
+            labelAr: item.labelAr || (item.enabled ? 'تفعيل التداول الحقيقي (Live)' : 'التحويل إلى الوضع التجريبي (Demo)'),
+            labelEn: item.labelEn || (item.enabled ? 'Enable Live Real Trading' : 'Switch to Demo Mode'),
+          };
+        } else if (type === 'OPEN_TRADE') {
+          let sym = String(item.symbol || targetSymbol || '').toUpperCase().replace(/[^A-Z0-9/]/g, '').trim();
+          if (sym && !sym.includes('/')) sym = sym.endsWith('USDT') ? `${sym.slice(0, -4)}/USDT` : `${sym}/USDT`;
+          const side = String(item.side || '').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+          const marketType = String(item.marketType || '').toUpperCase() === 'SPOT' ? 'SPOT' : 'FUTURES';
+          const lev = Math.max(1, Math.min(50, Math.round(Number(item.leverage) || Number(currentSettings?.manualLeverage) || 8)));
+          if (/^[A-Z0-9]{2,12}\/USDT$/.test(sym)) {
+            clean = {
+              id,
+              type: 'OPEN_TRADE',
+              symbol: sym,
+              side,
+              marketType,
+              leverage: marketType === 'FUTURES' ? lev : 1,
+              needsConfirm: true, // Opening a real/demo trade ALWAYS asks 1-tap confirmation
+              labelAr: item.labelAr || `فتح صفقة ${side === 'BUY' ? 'شراء (LONG)' : 'بيع (SHORT)'} على ${sym}${marketType === 'FUTURES' ? ` برافعة ${lev}x` : ' (فوري)'}`,
+              labelEn: item.labelEn || `Open ${side} ${marketType} trade on ${sym}${marketType === 'FUTURES' ? ` at ${lev}x` : ''}`,
+            };
+          }
+        }
+        if (!clean) continue;
+        const dedupeKey = `${clean.type}|${clean.targetTab || ''}|${clean.enabled ?? ''}|${clean.value ?? ''}|${clean.timeframe || ''}|${clean.horizon || ''}|${clean.symbol || ''}|${clean.side || ''}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        out.push(clean);
+        if (out.length >= 5) break;
+      }
+      return out;
+    };
+
+    const parseDeterministicAdvisorActions = (rawText: string, resolvedSym: string | null): any[] => {
+      const t = String(rawText || '').trim();
+      const lower = t.toLowerCase();
+      const found: any[] = [];
+      const hasOpenVerb = /(افتح|روح|انتقل|وديني|اذهب|open|go to|navigate|show)/i.test(t);
+      const hasEnableVerb = /(شغل|شغّل|فعل|فعّل|افتح|turn on|enable|start)/i.test(t);
+      const hasDisableVerb = /(وقف|أوقف|اقفل|أغلق|اطفي|اطفئ|عطل|عطّل|turn off|disable|stop|pause)/i.test(t);
+
+      // Leverage adjustment (e.g. "ارفع الرافعة إلى 10x", "اضبط الرافعة 5", "leverage 12")
+      const levMatch = t.match(/(?:رافع[ةه]|الرافع[ةه]|leverage|lev)\s*(?:إلى|الى|على|ل|to|=|:)?\s*(\d{1,2})\s*x?/i);
+      if (levMatch) found.push({ type: 'SET_LEVERAGE', value: Number(levMatch[1]) });
+
+      // Minimum rebound strength (e.g. "نسبة الارتداد 82%", "شرط الدخول 75")
+      const rebMatch = t.match(/(?:نسب[ةه]\s*الارتداد|شرط\s*(?:الدخول|الارتداد)|الارتداد\s*(?:إلى|الى|على)?|min\s*rebound|threshold)\s*(?:إلى|الى|على|ل|to|=|:|>=|≥)?\s*(\d{2})\s*%?/i);
+      if (rebMatch && Number(rebMatch[1]) >= 60 && Number(rebMatch[1]) <= 98) {
+        found.push({ type: 'SET_REBOUND_MIN_STRENGTH', value: Number(rebMatch[1]) });
+      }
+
+      // Timeframe adjustment
+      const tfMatch = t.match(/(?:فريم|الاطار|الإطار|timeframe|tf)\s*(?:إلى|الى|على|ل|to|=|:)?\s*(1m|5m|15m|30m|1h|4h)\b/i);
+      if (tfMatch) found.push({ type: 'SET_REBOUND_TIMEFRAME', timeframe: tfMatch[1].toLowerCase() });
+
+      // Horizon
+      if (/(المدى\s*القصير|قصير\s*المدى|short[\s-]*term)/i.test(t) && /(حول|حوّل|اضبط|غير|غيّر|خل|خلّي|اختر|switch|set)/i.test(t)) {
+        found.push({ type: 'SET_HORIZON', horizon: 'SHORT_TERM' });
+      } else if (/(المدى\s*المتوسط|متوسط\s*المدى|medium[\s-]*term)/i.test(t) && /(حول|حوّل|اضبط|غير|غيّر|خل|خلّي|اختر|switch|set)/i.test(t)) {
+        found.push({ type: 'SET_HORIZON', horizon: 'MEDIUM_TERM' });
+      } else if (/(المدى\s*الطويل|طويل\s*المدى|long[\s-]*term)/i.test(t) && /(حول|حوّل|اضبط|غير|غيّر|خل|خلّي|اختر|switch|set)/i.test(t)) {
+        found.push({ type: 'SET_HORIZON', horizon: 'LONG_TERM' });
+      }
+
+      // Radar toggle
+      if (/(رادار|الرادار|radar|scanner)/i.test(t)) {
+        if (hasDisableVerb) found.push({ type: 'TOGGLE_RADAR', enabled: false });
+        else if (hasEnableVerb) found.push({ type: 'TOGGLE_RADAR', enabled: true });
+      }
+
+      // Full-Binance scan toggle / immediate scan
+      if (/(بينانس\s*كامل|كل\s*بينانس|جميع\s*عملات|full[\s-]*binance|all\s*binance)/i.test(t)) {
+        if (hasDisableVerb) found.push({ type: 'SET_FULL_BINANCE_SCAN', enabled: false });
+        else if (hasEnableVerb) found.push({ type: 'SET_FULL_BINANCE_SCAN', enabled: true });
+      }
+      if (/(ابحث\s*عن\s*(?:أفضل|افضل|اقوى|أقوى)\s*عمل[ةه]|افحص\s*(?:بينانس|السوق)|scan\s*(?:binance|best|rebound))/i.test(t)) {
+        found.push({ type: 'SCAN_BEST_REBOUND' });
+      }
+
+      // Live / Demo toggle
+      if (/(تجريبي|ديمو|demo)/i.test(t) && /(حول|حوّل|فعل|فعّل|ارجع|switch|enable)/i.test(t)) {
+        found.push({ type: 'SET_LIVE_MODE', enabled: false });
+      } else if (/(التداول\s*الحقيقي|وضع\s*حقيقي|live\s*(?:mode|trading))/i.test(t) && hasEnableVerb) {
+        found.push({ type: 'SET_LIVE_MODE', enabled: true });
+      }
+
+      // Add coin to watchlist
+      if (/(اضف|أضف|ضيف|add)\s+(?:عمل[ةه]\s+)?/i.test(t) && resolvedSym) {
+        found.push({ type: 'ADD_COIN', symbol: resolvedSym });
+      }
+
+      // Open trade request (ALWAYS requires 1-tap confirmation)
+      if (/(افتح\s*(?:لي\s*)?(?:صفق[ةه]|لونج|شورت|شراء|بيع)|ادخل\s*(?:صفق[ةه]|شراء|بيع|لونج|شورت)|open\s*(?:a\s*)?(?:trade|long|short|position))/i.test(t) && resolvedSym) {
+        const isShort = /(بيع|شورت|short|sell)/i.test(lower);
+        const isSpot = /(فوري|سبوت|spot)/i.test(lower);
+        found.push({
+          type: 'OPEN_TRADE',
+          symbol: resolvedSym,
+          side: isShort ? 'SELL' : 'BUY',
+          marketType: isSpot ? 'SPOT' : 'FUTURES',
+          leverage: levMatch ? Number(levMatch[1]) : undefined,
+        });
+      }
+
+      // Page navigation
+      if (hasOpenVerb && !/(صفق[ةه]|لونج|شورت|شراء|بيع|trade|position)/i.test(t)) {
+        if (/(العقود|الآجل[ةه]|الاجل[ةه]|فيوتشر|futures)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'futures' });
+        else if (/(الفوري|سبوت|spot)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'spot' });
+        else if (/(البوتات|بوتات|bots)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'bots' });
+        else if (/(الحيتان|whales)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'whales' });
+        else if (/(الأمان|الامان|مفاتيح|api|security)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'security' });
+        else if (/(السجل|تاريخ|history)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'history' });
+        else if (/(الرئيسي[ةه]|لوح[ةه]\s*التحكم|الداشبورد|dashboard|home)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'dashboard' });
+        else if (/(الإشعارات|الاشعارات|التنبيهات|notifications)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'notifications' });
+        else if (/(باكتست|اختبار|backtest)/i.test(t)) found.push({ type: 'NAVIGATE', targetTab: 'backtest' });
+      }
+
+      return sanitizeAdvisorActions(found);
+    };
     try {
       if (!prompt || typeof prompt !== 'string' || !prompt.trim()) {
         res.status(400).json({ error: lang === 'en' ? 'Please submit a valid prompt text.' : 'يرجى كتابة سؤال أو طلب تحليل صحيح.' });
@@ -4230,8 +4477,28 @@ STRICT RULES:
 
       const horizonContextBlock = `\n[USER SELECTED TRADING HORIZON]\n- Mode: ${activeHorizonProfile.id} (${activeHorizonProfile.labelAr} / ${activeHorizonProfile.labelEn})\n- Strategy: ${activeHorizonProfile.strategyNameEn}\n- Timeframes: ${activeHorizonProfile.timeframes.scannerLabel}\n- Stepped Targets ROE: TP1 +${activeHorizonProfile.risk.tp1Roe}% (${activeHorizonProfile.risk.tp1AllocationPct}%) | TP2 +${activeHorizonProfile.risk.tp2Roe}% (${activeHorizonProfile.risk.tp2AllocationPct}%) | TP3 +${activeHorizonProfile.risk.tp3Roe}% (${activeHorizonProfile.risk.tp3AllocationPct}%)\n- Stop Loss ROE: -${activeHorizonProfile.risk.stopLossRoe}% | Breakeven: +${activeHorizonProfile.risk.breakevenTriggerRoe}% -> +${activeHorizonProfile.risk.breakevenLockRoe}% | Trailing: +${activeHorizonProfile.risk.trailingTriggerRoe}% (-${activeHorizonProfile.risk.trailingCallbackRoe}%)\n- Recommended Leverage: ${activeHorizonProfile.risk.recommendedLeverage}x (Cap ${activeHorizonProfile.risk.maxLeverageCap}x)\n`;
 
+      const settingsContextBlock = currentSettings && typeof currentSettings === 'object'
+        ? `\n[CURRENT LIVE PLATFORM SETTINGS — YOU HAVE DIRECT PERMISSION TO ADJUST OR OPEN THESE]\n- Mode: ${currentSettings.isLiveTrading ? 'LIVE (Real Money)' : 'DEMO'} | API Connected: ${currentSettings.hasConnectedApi ? 'YES' : 'NO'}\n- Rebound Radar: ${currentSettings.quickScalpScannerEnabled ? 'ON' : 'OFF'} | Full-Binance Scan: ${currentSettings.fullBinanceReboundScanEnabled ? 'ON' : 'OFF'}\n- Min Confirmed Rebound Strength: ${currentSettings.reboundAutoEnterMinStrength}% | Radar Timeframe: ${currentSettings.reboundRadarTimeframe}\n- Futures Leverage: ${currentSettings.manualLeverage}x | Horizon: ${currentSettings.tradingHorizon}\n- Futures Free Balance: $${Number(currentSettings.futuresUsdt || 0).toFixed(2)} | Active Open Trades: ${Number(currentSettings.activeTradesCount || 0)}\n`
+        : '';
+
+      const actionsRulesBlock = `\n[ACTION EXECUTION CAPABILITY]
+You can ALSO execute platform actions by returning them in the JSON "actions" array (empty array [] if the user is only asking a question/analysis):
+Allowed action types:
+- {"type":"NAVIGATE","targetTab":"dashboard|spot|futures|bots|whales|backtest|history|notifications|security|ai","labelAr":"...","labelEn":"..."}
+- {"type":"TOGGLE_RADAR","enabled":true|false,"labelAr":"...","labelEn":"..."}
+- {"type":"SET_FULL_BINANCE_SCAN","enabled":true|false,"labelAr":"...","labelEn":"..."}
+- {"type":"SET_REBOUND_MIN_STRENGTH","value":68..95,"labelAr":"...","labelEn":"..."}
+- {"type":"SET_REBOUND_TIMEFRAME","timeframe":"1m|5m|15m|30m|1h|4h","labelAr":"...","labelEn":"..."}
+- {"type":"SET_LEVERAGE","value":1..50,"labelAr":"...","labelEn":"..."}
+- {"type":"SET_HORIZON","horizon":"SHORT_TERM|MEDIUM_TERM|LONG_TERM","labelAr":"...","labelEn":"..."}
+- {"type":"ADD_COIN","symbol":"BTC/USDT","labelAr":"...","labelEn":"..."}
+- {"type":"SCAN_BEST_REBOUND","labelAr":"...","labelEn":"..."}
+- {"type":"SET_LIVE_MODE","enabled":true|false,"labelAr":"...","labelEn":"..."}
+- {"type":"OPEN_TRADE","symbol":"BTC/USDT","side":"BUY|SELL","marketType":"FUTURES|SPOT","leverage":1..50,"labelAr":"...","labelEn":"..."}
+Only emit actions the user clearly requested (do NOT invent random trades or unwanted setting changes). Always write your clear markdown answer inside the JSON "reply" field.`;
+
       const systemInstruction = lang === 'en'
-        ? `You are 'Hamza Al-Moharif' (حمزه المحترف), a transparent, strict, and direct cryptocurrency trading advisor.
+        ? `You are 'Hamza Al-Moharif' (حمزه المحترف), a transparent, strict, and direct cryptocurrency trading advisor with live platform control permissions.
 CRITICAL ANTI-FAKEOUT REBOUND RULE:
 NEVER claim a "rebound" unless Strong Confirmed = true in the live telemetry below. If quality is WEAK_FAKEOUT, LATE, or NONE, you MUST explicitly state there is NO verified rebound (warn if it looks like a weak/fake bounce or late chase) so the user avoids losing traps.
 Whenever analyzing a coin, START immediately with this crisp summary:
@@ -4242,8 +4509,8 @@ Whenever analyzing a coin, START immediately with this crisp summary:
 - **Rebound Horizon:** **Short-Term (15m–1H)**, **Medium-Term (4H–1D)**, or **Long-Term (1D–1W)**.
 - **Entry & Targets:** Exact Entry Zone | **TP1** / **TP2** / **TP3** (with %) | **Stop Loss (SL)**. Use live computed numbers only.
 - **Why (Brief):** 2–3 short bullet points citing real RSI, EMA, volume ratio, BTC trend, and support/resistance.
-Keep the answer concise and easy to scan in 5 seconds.${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
-        : `أنت المستشار الذكي لمنصة "حمزه المحترف". أسلوبك يجب أن يكون **شديد الشفافية، صارماً ضد الارتدادات الكاذبة، مختصراً، ومباشراً**.
+If the user asked you to open a page, adjust a setting, scan Binance, or prepare a trade, confirm concisely in "reply" and include the matching entry in "actions".${actionsRulesBlock}${settingsContextBlock}${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
+        : `أنت المستشار الذكي لمنصة "حمزه المحترف" ولك صلاحية تنفيذ أوامر المستخدم داخل المنصة بأمان. أسلوبك يجب أن يكون **شديد الشفافية، صارماً ضد الارتدادات الكاذبة، مختصراً، ومباشراً**.
 قاعدة منع الارتداد الكاذب (إلزامية):
 لا تقل أبداً إن هناك "ارتداد حقيقي" إلا إذا كان Strong Confirmed = true في البيانات الحية أدناه! إذا كان ضعيفاً أو كاذباً (WEAK_FAKEOUT) أو متأخراً (LATE) أو غير مؤكد، يجب أن تحذر المستخدم بوضوح وتمنعه من الدخول حتى لا يخسر.
 عند سؤال المستخدم عن أي عملة، ابدأ ردك فوراً بهذا الملخص الواضح والمختصر:
@@ -4258,10 +4525,10 @@ Keep the answer concise and easy to scan in 5 seconds.${horizonContextBlock}${co
   - وقف الخسارة (SL): ...
 - **السبب باختصار:** نقطتان أو ثلاث نقاط بالأرقام الحقيقية فقط (RSI، EMA، الفوليوم، اتجاه BTC، الدعم/المقاومة).
 
+إذا طلب منك المستخدم فتح صفحة، ضبط إعداد (مثل الرافعة أو نسبة الارتداد أو المدى أو الفريم أو الرادار أو مسح بينانس)، إضافة عملة، أو فتح صفقة: أجب باختصار وأرفق الأمر المناسب داخل "actions" (وصفقات التداول الحقيقي/الديمو تُعرض للمستخدم للتأكيد بضغطة واحدة لحماية الرصيد).
 قواعد الشفافية:
-- التزم حرفياً بالأرقام الحية المحسوبة المرفقة أدناه ولا تخترع أي أرقام عشوائية. إذا كانت بيانات مؤشر غير متوفرة اكتب بوضوح «غير متاح/تقديري».
-- تجنب الشرح الطويل أو الجمل الإنشائية.
-- التزم بسياق عملة المستخدم (${targetSymbol || 'سؤال عام'}) وبمدى التداول المختار حالياً: **${activeHorizonProfile.labelAr}**.${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`;
+- التزم حرفياً بالأرقام الحية المحسوبة المرفقة أدناه ولا تخترع أي أرقام عشوائية.
+- التزم بسياق عملة المستخدم (${targetSymbol || 'سؤال عام'}) وبمدى التداول المختار حالياً: **${activeHorizonProfile.labelAr}**.${actionsRulesBlock}${settingsContextBlock}${horizonContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`;
 
       // Build stateless multi-turn conversation steps for Gemini Interactions API
       const conversationInput: any[] = [];
@@ -4282,22 +4549,80 @@ Keep the answer concise and easy to scan in 5 seconds.${horizonContextBlock}${co
         content: [{ type: 'text', text: prompt.trim() }],
       });
 
+      const deterministicActions = parseDeterministicAdvisorActions(prompt, targetSymbol);
+
       const interactionResult = await runGeminiInteraction({
         model: 'gemini-4-hydrogen',
         input: conversationInput.length > 1 ? conversationInput : prompt.trim(),
         systemInstruction,
         thinkingLevel: 'low',
+        responseFormat: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              reply: { type: 'string', description: 'Crisp markdown response to the user' },
+              actions: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    type: { type: 'string' },
+                    targetTab: { type: 'string' },
+                    enabled: { type: 'boolean' },
+                    value: { type: 'number' },
+                    timeframe: { type: 'string' },
+                    horizon: { type: 'string' },
+                    symbol: { type: 'string' },
+                    side: { type: 'string' },
+                    marketType: { type: 'string' },
+                    leverage: { type: 'number' },
+                    labelAr: { type: 'string' },
+                    labelEn: { type: 'string' },
+                  },
+                  required: ['type'],
+                },
+              },
+            },
+            required: ['reply', 'actions'],
+          },
+        },
         retries: 1,
       });
 
-      const replyText = interactionResult.text?.trim() || '';
+      const rawOut = interactionResult.text?.trim() || '';
+      let replyText = rawOut;
+      let aiActions: any[] = [];
+      if (rawOut.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawOut);
+          if (typeof parsed?.reply === 'string' && parsed.reply.trim()) {
+            replyText = parsed.reply.trim();
+          }
+          if (Array.isArray(parsed?.actions)) {
+            aiActions = parsed.actions;
+          }
+        } catch {
+          // keep rawOut as plain markdown reply
+        }
+      }
+
+      const actions = sanitizeAdvisorActions([...deterministicActions, ...aiActions]);
+
       if (!replyText) {
-        res.status(502).json({
-          error: lang === 'en'
-            ? 'Gemini returned an empty response. Please try again.'
-            : 'أعاد محرك Gemini رداً فارغاً. يرجى المحاولة مرة أخرى.',
-        });
-        return;
+        if (actions.length > 0) {
+          replyText = lang === 'en'
+            ? `Done — I prepared **${actions.length}** action(s) for you.`
+            : `تم! جهّزت لك **${actions.length}** أمر لتنفيذه داخل المنصة.`;
+        } else {
+          res.status(502).json({
+            error: lang === 'en'
+              ? 'Gemini returned an empty response. Please try again.'
+              : 'أعاد محرك Gemini رداً فارغاً. يرجى المحاولة مرة أخرى.',
+          });
+          return;
+        }
       }
 
       const advisorPlan = coinSnap
@@ -4333,17 +4658,26 @@ Keep the answer concise and easy to scan in 5 seconds.${horizonContextBlock}${co
         resolvedSymbol: targetSymbol,
         model: interactionResult.modelUsed,
         advisorPlan,
+        actions,
       });
     } catch (err: any) {
       console.warn('[Gemini /api/gemini/analysis Fallback]:', err?.message || err);
-      const fallbackReply = lang === 'ar'
-        ? `### 📌 ملخص سريع (${targetSymbol || 'السوق العام'})\n* **الحالة:** المحرك السحابي مشغول مؤقتاً — تم التحويل لوضع الحماية المختصر.\n* **هل بترتد؟:** غير متاح مؤقتاً (انتظر تحديث البيانات قبل الدخول).\n* **مدى المتابعة:** ${activeHorizonProfile.labelAr} (${activeHorizonProfile.timeframes.scannerLabel})\n* **التوصية:** لا تفتح صفقة جديدة قبل تأكيد إغلاق شمعة واضح، والتزم بمخاطرة ≤ 2% مع وقف خسارة.`
-        : `### 📌 Quick Summary (${targetSymbol || 'General Market'})\n* **Status:** Cloud engine temporarily busy — protective fallback active.\n* **Will it Rebound?:** Temporarily unavailable (await live confirmation).\n* **Active Horizon:** ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n* **Guidance:** Avoid new entries until confirmed candle close; cap risk at ≤ 2% with a stop-loss.`;
+      const fallbackActions = typeof prompt === 'string'
+        ? parseDeterministicAdvisorActions(prompt, targetSymbol)
+        : [];
+      const fallbackReply = fallbackActions.length > 0
+        ? (lang === 'ar'
+            ? `⚡ **تم فهم طلبك وتنفيذه/تجهيزه مباشرة:**\n${fallbackActions.map((a) => `- ${a.labelAr}`).join('\n')}`
+            : `⚡ **Understood your command directly:**\n${fallbackActions.map((a) => `- ${a.labelEn}`).join('\n')}`)
+        : (lang === 'ar'
+            ? `### 📌 ملخص سريع (${targetSymbol || 'السوق العام'})\n* **الحالة:** المحرك السحابي مشغول مؤقتاً — تم التحويل لوضع الحماية المختصر.\n* **هل بترتد؟:** غير متاح مؤقتاً (انتظر تحديث البيانات قبل الدخول).\n* **مدى المتابعة:** ${activeHorizonProfile.labelAr} (${activeHorizonProfile.timeframes.scannerLabel})\n* **التوصية:** لا تفتح صفقة جديدة قبل تأكيد إغلاق شمعة واضح، والتزم بمخاطرة ≤ 2% مع وقف خسارة.`
+            : `### 📌 Quick Summary (${targetSymbol || 'General Market'})\n* **Status:** Cloud engine temporarily busy — protective fallback active.\n* **Will it Rebound?:** Temporarily unavailable (await live confirmation).\n* **Active Horizon:** ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n* **Guidance:** Avoid new entries until confirmed candle close; cap risk at ≤ 2% with a stop-loss.`);
       res.json({
         reply: fallbackReply,
         resolvedSymbol: targetSymbol,
         model: 'gemini-fallback-quant',
         fallback: true,
+        actions: fallbackActions,
       });
     }
   });
@@ -5146,20 +5480,25 @@ Communication Guidelines:
         const signature = crypto.createHmac('sha256', cleanApiSecret).update(queryString).digest('hex');
 
         const baseUrls = ['https://api.binance.com', 'https://api.binance.us'];
+        let primaryErrorMsg = '';
+        let primaryErrorCode = 0;
         let lastErrorMsg = '';
         let lastErrorCode = 0;
 
         for (const baseUrl of baseUrls) {
+          const isMainDotCom = baseUrl === 'https://api.binance.com';
+          // Only probe api.binance.us if api.binance.com specifically failed with -2015 (possible US account)
+          if (!isMainDotCom && primaryErrorCode !== -2015 && primaryErrorCode !== 451) {
+            break;
+          }
           try {
             const url = `${baseUrl}/api/v3/account?${queryString}&signature=${signature}`;
-            const isMainDotCom = baseUrl === 'https://api.binance.com';
             const response = isMainDotCom
               ? await binanceFetch('spot', url, {
                   method: 'GET',
                   headers: {
                     'X-MBX-APIKEY': cleanApiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                   }
                 })
               : await fetch(url, {
@@ -5167,7 +5506,6 @@ Communication Guidelines:
                   headers: {
                     'X-MBX-APIKEY': cleanApiKey,
                     'Content-Type': 'application/json',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
                   }
                 });
 
@@ -5191,32 +5529,51 @@ Communication Guidelines:
               spotAccountCache.set(spotCacheKey, { data: result, fetchedAt: Date.now() });
               return result;
             } else if (data.msg) {
+              if (isMainDotCom) {
+                primaryErrorMsg = data.msg;
+                primaryErrorCode = data.code || response.status;
+              }
               lastErrorMsg = data.msg;
               lastErrorCode = data.code || response.status;
-              if (lastErrorCode === -1003 || lastErrorMsg.toLowerCase().includes('banned until')) {
-                recordBinanceRateLimit('spot', response.status, lastErrorMsg);
+              if (isMainDotCom && (primaryErrorCode === -1003 || primaryErrorMsg.toLowerCase().includes('banned until') || response.status === 418 || response.status === 429)) {
+                recordBinanceRateLimit('spot', response.status, primaryErrorMsg);
+                break;
               }
             } else {
-              lastErrorMsg = `Binance HTTP ${response.status}`;
+              const httpMsg = `Binance HTTP ${response.status}`;
+              if (isMainDotCom) {
+                primaryErrorMsg = httpMsg;
+                primaryErrorCode = response.status;
+              }
+              lastErrorMsg = httpMsg;
+              lastErrorCode = response.status;
             }
           } catch (e: any) {
+            if (isMainDotCom) {
+              primaryErrorMsg = e.message || 'خطأ في الاتصال بالشبكة';
+            }
             lastErrorMsg = e.message || 'خطأ في الاتصال بالشبكة';
-            if (e instanceof BinanceRateLimitError && cachedSpot) {
-              return { ...cachedSpot.data, spotRateLimited: true };
+            if (e instanceof BinanceRateLimitError) {
+              if (cachedSpot) return { ...cachedSpot.data, spotRateLimited: true };
+              throw e;
             }
           }
         }
 
-        if (lastErrorMsg.includes('format invalid') || lastErrorMsg.includes('-2014') || lastErrorCode === -2014) {
+        // Preserve the real api.binance.com error instead of letting api.binance.us overwrite it with -2015
+        const effectiveErrMsg = primaryErrorMsg || lastErrorMsg;
+        const effectiveErrCode = primaryErrorCode || lastErrorCode;
+
+        if (effectiveErrMsg.includes('format invalid') || effectiveErrMsg.includes('-2014') || effectiveErrCode === -2014) {
           throw new Error('صيغة مفتاح الـ API غير صحيحة (API-key format invalid). يرجى التأكد من نسخ المفتاح كاملاً (يتكون من 64 حرفاً ورقماً بدون مسافات)، والتأكد من عدم عكس خانتي المفتاح والرمز السري.');
-        } else if (lastErrorMsg.includes('Invalid API-key') || lastErrorMsg.includes('-2015') || lastErrorCode === -2015) {
+        } else if (effectiveErrMsg.includes('Invalid API-key') || effectiveErrMsg.includes('-2015') || effectiveErrCode === -2015) {
           throw new Error('مفتاح الـ API غير صالح أو أن هناك تقييداً لعنوان IP في إعدادات المفتاح داخل حسابك في بينانس. يُرجى التوجه لمفتاحك في Binance وتأكد من السماح بالوصول وتفعيل صلاحية القراءة (Enable Reading) والتداول المباشر.');
-        } else if (lastErrorMsg.includes('Signature for this request is not valid') || lastErrorMsg.includes('-1022') || lastErrorCode === -1022) {
+        } else if (effectiveErrMsg.includes('Signature for this request is not valid') || effectiveErrMsg.includes('-1022') || effectiveErrCode === -1022) {
           throw new Error('الرمز السري (Secret Key) غير متوافق مع API Key في بينانس. يُرجى إعادة النسخ والتأكد من إدخال المفتاحين الصحيحين لنفس الحساب وبدون مسافات إضافية.');
-        } else if (lastErrorMsg.includes('Timestamp for this request is outside') || lastErrorMsg.includes('-1021') || lastErrorCode === -1021) {
+        } else if (effectiveErrMsg.includes('Timestamp for this request is outside') || effectiveErrMsg.includes('-1021') || effectiveErrCode === -1021) {
           throw new Error('فارق التوقيت كبير بين السيرفر ومنصة بينانس. يرجى محاولة الاتصال مجدداً.');
         } else {
-          throw new Error(`خطأ من منصة بينانس (${lastErrorCode}): ${lastErrorMsg || 'فشل الاتصال بالحساب المباشر'}`);
+          throw new Error(`خطأ من منصة بينانس (${effectiveErrCode}): ${effectiveErrMsg || 'فشل الاتصال بالحساب المباشر'}`);
         }
       } finally {
         spotAccountInFlight.delete(spotCacheKey);
@@ -5381,6 +5738,7 @@ Communication Guidelines:
       }
 
       let accountInfo: any = null;
+      let spotErrToReport: any = null;
       if (exchange === 'Bybit') {
         accountInfo = await queryBybitAccount(apiKey, apiSecret, !!useTestnet);
       } else if (exchange === 'OKX') {
@@ -5398,15 +5756,21 @@ Communication Guidelines:
           permissions: ['SPOT', 'FUTURES'],
         };
       } else {
-        accountInfo = await queryBinanceAccount(apiKey, apiSecret, !!useTestnet, forceRefresh === true);
+        try {
+          accountInfo = await queryBinanceAccount(apiKey, apiSecret, !!useTestnet, forceRefresh === true);
+        } catch (spotErr: any) {
+          spotErrToReport = spotErr;
+        }
       }
 
       let futuresBal: FuturesAccountSnapshot = { walletBalance: 0, availableBalance: 0, positions: [], fetchedAt: 0 };
       let futuresRateLimitedUntil: number | undefined;
       let futuresSyncSkipped = false;
+      let futuresCheckSucceeded = false;
       if (exchange === 'Binance') {
         try {
           futuresBal = await queryBinanceFuturesBalance(apiKey, apiSecret, !!useTestnet, forceRefresh === true);
+          futuresCheckSucceeded = !futuresBal.rateLimited;
           if (futuresBal.rateLimited && futuresBal.bannedUntil) {
             futuresRateLimitedUntil = futuresBal.bannedUntil;
           }
@@ -5420,6 +5784,21 @@ Communication Guidelines:
         }
       }
 
+      // If Spot failed on Binance (e.g., transient error or Spot-disabled key), still succeed when Futures is verified live
+      if (!accountInfo) {
+        if (exchange === 'Binance' && futuresCheckSucceeded) {
+          accountInfo = {
+            canTrade: true,
+            canWithdraw: false,
+            balances: [{ asset: 'USDT', free: '0.00', locked: '0.00' }],
+            permissions: ['FUTURES'],
+            spotWarning: spotErrToReport?.message,
+          };
+        } else {
+          throw spotErrToReport || new Error('فشل التحقق من مفاتيح الـ API.');
+        }
+      }
+
       res.json({
         success: true,
         exchange,
@@ -5429,6 +5808,7 @@ Communication Guidelines:
         permissions: accountInfo.permissions,
         openOrders: [],
         futuresSyncSkipped,
+        ...(accountInfo.spotWarning ? { spotSyncSkipped: true, spotWarning: accountInfo.spotWarning } : {}),
         futuresUsdt: futuresBal.availableBalance > 0 ? futuresBal.availableBalance : futuresBal.walletBalance,
         futuresWalletUsdt: futuresBal.walletBalance,
         futuresAvailableUsdt: futuresBal.availableBalance,

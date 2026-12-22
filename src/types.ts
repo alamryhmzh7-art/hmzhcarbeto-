@@ -91,6 +91,49 @@ export interface AdvisorTargetPlan {
   updatedAt: number;
 }
 
+export type AdvisorActionType =
+  | 'NAVIGATE'
+  | 'TOGGLE_RADAR'
+  | 'SET_FULL_BINANCE_SCAN'
+  | 'SET_REBOUND_MIN_STRENGTH'
+  | 'SET_REBOUND_TIMEFRAME'
+  | 'SET_LEVERAGE'
+  | 'SET_HORIZON'
+  | 'ADD_COIN'
+  | 'SCAN_BEST_REBOUND'
+  | 'SET_LIVE_MODE'
+  | 'OPEN_TRADE';
+
+export interface AdvisorAction {
+  id: string;
+  type: AdvisorActionType;
+  targetTab?: string;
+  enabled?: boolean;
+  value?: number;
+  timeframe?: '1m' | '5m' | '15m' | '30m' | '1h' | '4h';
+  horizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+  symbol?: string;
+  side?: 'BUY' | 'SELL';
+  marketType?: 'FUTURES' | 'SPOT';
+  leverage?: number;
+  needsConfirm: boolean;
+  labelAr: string;
+  labelEn: string;
+}
+
+export interface AdvisorControlSettings {
+  isLiveTrading: boolean;
+  hasConnectedApi: boolean;
+  quickScalpScannerEnabled: boolean;
+  fullBinanceReboundScanEnabled: boolean;
+  reboundAutoEnterMinStrength: number;
+  reboundRadarTimeframe: string;
+  manualLeverage: number;
+  tradingHorizon: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+  futuresUsdt: number;
+  activeTradesCount: number;
+}
+
 export type BotType = 'GRID' | 'DCA' | 'RSI';
 export type BotStatus = 'RUNNING' | 'PAUSED' | 'COMPLETED';
 

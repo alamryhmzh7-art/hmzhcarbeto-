@@ -11,7 +11,7 @@ import {
   TrendingUp, TrendingDown, Award, Zap, Activity, BarChart3, HelpCircle,
   ShieldCheck, ShieldAlert, CheckCircle2, XCircle, Copy, Check
 } from 'lucide-react';
-import { MarketPair, TradingBot, AdvisorTargetPlan } from '../types';
+import { MarketPair, TradingBot, AdvisorTargetPlan, AdvisorAction, AdvisorControlSettings } from '../types';
 import { SmartAdvisorVerdict } from '../utils/smartAdvisor';
 import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import {
@@ -28,11 +28,19 @@ import {
   resolveEffectiveHorizonProfile,
 } from '../engine/horizonProfiles';
 
+interface ActionExecStatus {
+  state: 'pending' | 'running' | 'done' | 'cancelled' | 'error';
+  messageAr?: string;
+  messageEn?: string;
+}
+
 interface ChatMessage {
   id: string;
   sender: 'user' | 'assistant';
   text: string;
   timestamp: number;
+  actions?: AdvisorAction[];
+  actionStatuses?: Record<string, ActionExecStatus>;
 }
 
 interface AIAnalystProps {
@@ -41,6 +49,8 @@ interface AIAnalystProps {
   allPairs?: MarketPair[];
   tradingHorizon?: TradingHorizon;
   horizonOverrides?: HorizonOverridesMap;
+  controlSettings?: AdvisorControlSettings;
+  onExecuteAction?: (action: AdvisorAction) => Promise<{ ok: boolean; messageAr: string; messageEn: string }>;
 }
 
 export default function AIAnalyst({
@@ -49,18 +59,34 @@ export default function AIAnalyst({
   allPairs = [],
   tradingHorizon: propHorizon,
   horizonOverrides,
+  controlSettings,
+  onExecuteAction,
 }: AIAnalystProps) {
   const activeHorizon = propHorizon ?? loadStoredTradingHorizon();
   const activeHorizonProfile = resolveEffectiveHorizonProfile(activeHorizon, horizonOverrides);
   const d = ARABIC_DICT;
+  const [autoControlEnabled, setAutoControlEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('almoharif_advisor_auto_control') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('almoharif_advisor_auto_control', String(autoControlEnabled));
+    } catch {
+      // ignore
+    }
+  }, [autoControlEnabled]);
 
   // Local chat items (persisted across app close/reopen)
   const defaultWelcomeMsg: ChatMessage = {
     id: 'welcome',
     sender: 'assistant',
     text: lang === 'ar'
-      ? 'مرحباً بك! أنا مستشارك المالي للذكاء الاصطناعي من Google Gemini. يمكنني مساعدتك في صياغة ومراجعة إعدادات بوت الشبكة أو DCA الخاص بك، وتحليل مخاطر مفاتيح الـ API للتداول الآمن وسرعة استجابة السوق. ما الذي تود تحليله اليوم؟'
-      : 'Welcome! I am your advanced Gemini AI Trading Analyst. I can help analyze your Grid allocations, DCA configurations, assess trade-key vulnerabilities, and map risk thresholds safely. How may I assist you today?',
+      ? 'مرحباً بك! أنا مستشارك الذكي للتحليل والتحكم المباشر في المنصة. يمكنك سؤالي عن أي عملة **أو أن تطلب مني مباشرة**: فتح أي صفحة (مثل "افتح العقود الآجلة")، ضبط الإعدادات (مثل "ارفع الرافعة إلى 10x" أو "خلّي نسبة الارتداد 82%" أو "شغّل الرادار" أو "ابحث عن أفضل عملة")، أو تجهيز صفقة للتأكيد بضغطة واحدة.'
+      : 'Welcome! I am your Gemini AI Trading Advisor with live platform control permissions. Ask me to analyze any coin, **or command me directly**: open pages, adjust leverage/horizon/rebound threshold/radar, scan all Binance coins, or prepare a trade for 1-tap confirmation.',
     timestamp: Date.now(),
   };
 
@@ -255,6 +281,81 @@ export default function AIAnalyst({
   const bestPair = sortedPairsByVol[0] || parsedPairs[0];
   const inspectedPair = (selectedSymbol ? parsedPairs.find((p) => p.symbol === selectedSymbol) : null) || bestPair;
 
+  const executeAdvisorAction = useCallback(async (msgId: string, action: AdvisorAction) => {
+    if (!onExecuteAction) return;
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              actionStatuses: {
+                ...(m.actionStatuses || {}),
+                [action.id]: { state: 'running' },
+              },
+            }
+          : m
+      )
+    );
+    try {
+      const result = await onExecuteAction(action);
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                actionStatuses: {
+                  ...(m.actionStatuses || {}),
+                  [action.id]: {
+                    state: result.ok ? 'done' : 'error',
+                    messageAr: result.messageAr,
+                    messageEn: result.messageEn,
+                  },
+                },
+              }
+            : m
+        )
+      );
+    } catch (err: any) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                actionStatuses: {
+                  ...(m.actionStatuses || {}),
+                  [action.id]: {
+                    state: 'error',
+                    messageAr: err?.message || 'تعذر تنفيذ الأمر',
+                    messageEn: err?.message || 'Failed to execute action',
+                  },
+                },
+              }
+            : m
+        )
+      );
+    }
+  }, [onExecuteAction]);
+
+  const cancelAdvisorAction = useCallback((msgId: string, actionId: string) => {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              actionStatuses: {
+                ...(m.actionStatuses || {}),
+                [actionId]: {
+                  state: 'cancelled',
+                  messageAr: 'تم الإلغاء',
+                  messageEn: 'Cancelled',
+                },
+              },
+            }
+          : m
+      )
+    );
+  }, []);
+
   // Submit Question to /api/gemini/analysis server proxy
   const handleSubmitMessage = async (customPrompt?: string) => {
     const textToSend = customPrompt || promptInput;
@@ -308,6 +409,7 @@ export default function AIAnalyst({
           })),
           tradingHorizon: activeHorizon,
           horizonOverrides: horizonOverrides || {},
+          currentSettings: controlSettings || null,
         }),
       });
 
@@ -327,14 +429,32 @@ export default function AIAnalyst({
         saveAdvisorTarget(data.advisorPlan as AdvisorTargetPlan);
       }
 
+      const returnedActions: AdvisorAction[] = Array.isArray(data?.actions) ? data.actions : [];
+      const initialStatuses: Record<string, ActionExecStatus> = {};
+      returnedActions.forEach((act) => {
+        initialStatuses[act.id] = { state: 'pending' };
+      });
+
+      const msgId = `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       // Append Assistant Message
       const assistantMsg: ChatMessage = {
-        id: Math.random().toString(),
+        id: msgId,
         sender: 'assistant',
         text: data.reply || (lang === 'ar' ? 'عذراً، لم أتمكن من الحصول على الإجابة من خادم Gemini.' : 'Unable to parse Gemini response.'),
         timestamp: Date.now(),
+        actions: returnedActions,
+        actionStatuses: initialStatuses,
       };
       setMessages((prev) => [...prev, assistantMsg]);
+
+      // Automatically run safe non-trade actions when direct control permission is ON
+      if (autoControlEnabled && onExecuteAction && returnedActions.length > 0) {
+        for (const act of returnedActions) {
+          if (!act.needsConfirm) {
+            void executeAdvisorAction(msgId, act);
+          }
+        }
+      }
     } catch (err: any) {
       if (err.name !== 'AbortError' && err.message !== 'Failed to fetch') {
         console.warn(err);
@@ -370,8 +490,31 @@ export default function AIAnalyst({
             {lang === 'ar' ? 'تحليل ذكي تفاعلي متصل مباشرة بمحرك جيميناي وسجل البوتات ودفتر الحسابات' : 'Interactive AI advisor fully synced with Gemini, active bots and trade telemetry'}
           </p>
         </div>
-        <div className="w-10 h-10 rounded-xl bg-indigo-950/60 border border-indigo-500/30 flex items-center justify-center shadow-lg shadow-indigo-600/10">
-          <Sparkles className="w-5 h-5 text-indigo-400" />
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setAutoControlEnabled((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl border text-[10px] font-bold transition cursor-pointer flex items-center gap-1.5 ${
+              autoControlEnabled
+                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25'
+                : 'bg-slate-800/80 border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+            title={
+              lang === 'ar'
+                ? 'صلاحية المستشار: تنفيذ أوامر الإعدادات وفتح الصفحات تلقائياً (الصفقات المالية تطلب تأكيداً بضغطة واحدة دائماً)'
+                : 'Advisor Permissions: run settings & navigation commands directly (real trades always ask 1-tap confirmation)'
+            }
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span>
+              {autoControlEnabled
+                ? (lang === 'ar' ? 'صلاحية التحكم: مفعّلة ✓' : 'Direct Control: ON')
+                : (lang === 'ar' ? 'صلاحية التحكم: مقترحات فقط' : 'Control: Confirm All')}
+            </span>
+          </button>
+          <div className="w-10 h-10 rounded-xl bg-indigo-950/60 border border-indigo-500/30 flex items-center justify-center shadow-lg shadow-indigo-600/10">
+            <Sparkles className="w-5 h-5 text-indigo-400" />
+          </div>
         </div>
       </div>
 
@@ -785,6 +928,74 @@ export default function AIAnalyst({
                       </div>
                     )}
 
+                    {/* Interactive Advisor Action Cards */}
+                    {Array.isArray(msg.actions) && msg.actions.length > 0 && (
+                      <div className="mt-2.5 space-y-1.5 border-t border-slate-800/70 pt-2.5">
+                        {msg.actions.map((act) => {
+                          const st = msg.actionStatuses?.[act.id] || { state: 'pending' as const };
+                          const isHighRisk = act.type === 'OPEN_TRADE' || (act.type === 'SET_LIVE_MODE' && act.enabled);
+                          return (
+                            <div
+                              key={act.id}
+                              className={`rounded-xl border px-3 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2 ${
+                                st.state === 'done'
+                                  ? 'bg-emerald-950/30 border-emerald-500/35 text-emerald-200'
+                                  : st.state === 'error'
+                                    ? 'bg-rose-950/30 border-rose-500/35 text-rose-200'
+                                    : st.state === 'cancelled'
+                                      ? 'bg-slate-900/50 border-slate-800 text-slate-500'
+                                      : isHighRisk
+                                        ? 'bg-amber-950/25 border-amber-500/40 text-amber-200'
+                                        : 'bg-indigo-950/30 border-indigo-500/35 text-indigo-200'
+                              }`}
+                            >
+                              <div className="flex flex-col gap-0.5 min-w-0">
+                                <span className="font-bold flex items-center gap-1.5">
+                                  {st.state === 'done' ? (
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                                  ) : st.state === 'error' ? (
+                                    <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                                  ) : st.state === 'running' ? (
+                                    <RefreshCw className="w-3.5 h-3.5 text-indigo-300 animate-spin shrink-0" />
+                                  ) : (
+                                    <Zap className={`w-3.5 h-3.5 shrink-0 ${isHighRisk ? 'text-amber-400' : 'text-indigo-400'}`} />
+                                  )}
+                                  <span className="truncate">{lang === 'ar' ? act.labelAr : act.labelEn}</span>
+                                </span>
+                                {(st.messageAr || st.messageEn) && (
+                                  <span className="text-[10px] opacity-85">
+                                    {lang === 'ar' ? st.messageAr : st.messageEn}
+                                  </span>
+                                )}
+                              </div>
+                              {st.state === 'pending' && onExecuteAction && (
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => executeAdvisorAction(msg.id, act)}
+                                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer ${
+                                      isHighRisk
+                                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                                        : 'bg-indigo-600 hover:bg-indigo-500 text-white'
+                                    }`}
+                                  >
+                                    {lang === 'ar' ? (isHighRisk ? 'تأكيد التنفيذ' : 'تنفيذ الآن') : (isHighRisk ? 'Confirm' : 'Run')}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => cancelAdvisorAction(msg.id, act.id)}
+                                    className="px-2 py-1 rounded-lg text-[10px] font-bold bg-slate-800 hover:bg-slate-700 text-slate-300 transition cursor-pointer"
+                                  >
+                                    {lang === 'ar' ? 'إلغاء' : 'Cancel'}
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     <div className="flex items-center justify-between pt-1.5 border-t border-slate-800/60 mt-2 gap-3">
                       <span className="block text-[9px] text-slate-500 font-mono">
                         {new Date(msg.timestamp).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}
@@ -822,8 +1033,36 @@ export default function AIAnalyst({
             )}
           </div>
 
-          {/* Form write input */}
-          <div className="border-t border-slate-850 pt-3">
+          {/* Quick Command Chips & Form write input */}
+          <div className="border-t border-slate-850 pt-2.5 space-y-2">
+            <div className="flex flex-wrap gap-1.5">
+              {(lang === 'ar'
+                ? [
+                    'ابحث عن أفضل عملة للارتداد الآن',
+                    'شغّل رادار الارتداد',
+                    'افتح العقود الآجلة',
+                    'اضبط الرافعة على 8x',
+                    'خلّي نسبة الارتداد 80%',
+                  ]
+                : [
+                    'Scan best Binance rebound now',
+                    'Enable Rebound Radar',
+                    'Open Futures page',
+                    'Set leverage to 8x',
+                    'Set min rebound 80%',
+                  ]
+              ).map((cmd) => (
+                <button
+                  key={cmd}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => handleSubmitMessage(cmd)}
+                  className="text-[10px] px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-indigo-950/70 border border-slate-800 hover:border-indigo-500/40 text-slate-300 hover:text-indigo-200 transition cursor-pointer disabled:opacity-40"
+                >
+                  ⚡ {cmd}
+                </button>
+              ))}
+            </div>
             <form
               onSubmit={(e) => {
                 e.preventDefault();

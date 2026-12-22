@@ -19,6 +19,7 @@ import {
   PriceAlert,
   OrderStatus,
   FuturesPosition,
+  AdvisorAction,
 } from "./types";
 import { INITIAL_PAIRS, ARABIC_DICT } from "./utils/marketData";
 import { encryptForUser, decryptForUser } from "./utils/crypto";
@@ -7054,6 +7055,209 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     };
   }, [quickScalpScannerEnabled, reboundRadarTimeframe]);
 
+  // Execute allowlisted actions requested through the Smart Advisor chat
+  const handleExecuteAdvisorAction = useCallback(async (action: AdvisorAction): Promise<{ ok: boolean; messageAr: string; messageEn: string }> => {
+    try {
+      switch (action.type) {
+        case "NAVIGATE": {
+          if (!action.targetTab) return { ok: false, messageAr: "صفحة غير محددة", messageEn: "Missing target page" };
+          setActiveTab(action.targetTab);
+          return { ok: true, messageAr: `تم فتح الصفحة بنجاح`, messageEn: `Opened ${action.targetTab}` };
+        }
+        case "TOGGLE_RADAR": {
+          const next = Boolean(action.enabled);
+          setQuickScalpScannerEnabled(next);
+          return {
+            ok: true,
+            messageAr: next ? "تم تشغيل رادار الارتداد الذكي ✓" : "تم إيقاف رادار الارتداد",
+            messageEn: next ? "Rebound Radar enabled" : "Rebound Radar paused",
+          };
+        }
+        case "SET_FULL_BINANCE_SCAN": {
+          const next = Boolean(action.enabled);
+          setFullBinanceReboundScanEnabled(next);
+          return {
+            ok: true,
+            messageAr: next ? "تم تفعيل مسح جميع عملات بينانس ✓" : "تم التحويل لقائمة المراقبة فقط",
+            messageEn: next ? "Full-Binance scan enabled" : "Watchlist-only scan enabled",
+          };
+        }
+        case "SET_REBOUND_MIN_STRENGTH": {
+          const v = Math.max(68, Math.min(95, Math.round(Number(action.value) || 78)));
+          setReboundAutoEnterMinStrength(v);
+          return {
+            ok: true,
+            messageAr: `تم ضبط شرط الدخول على ارتداد قوي ≥${v}%`,
+            messageEn: `Minimum confirmed rebound strength set to ≥${v}%`,
+          };
+        }
+        case "SET_REBOUND_TIMEFRAME": {
+          const tf = action.timeframe || "5m";
+          setReboundRadarTimeframe(tf);
+          return {
+            ok: true,
+            messageAr: `تم ضبط فريم الرادار على ${tf}`,
+            messageEn: `Radar timeframe set to ${tf}`,
+          };
+        }
+        case "SET_LEVERAGE": {
+          const lev = Math.max(1, Math.min(50, Math.round(Number(action.value) || 8)));
+          setManualLeverage(lev);
+          return {
+            ok: true,
+            messageAr: `تم ضبط الرافعة المالية على ${lev}x`,
+            messageEn: `Futures leverage set to ${lev}x`,
+          };
+        }
+        case "SET_HORIZON": {
+          const h = action.horizon || "SHORT_TERM";
+          setTradingHorizon(h);
+          const hAr = h === "SHORT_TERM" ? "المدى القصير" : h === "MEDIUM_TERM" ? "المدى المتوسط" : "المدى الطويل";
+          return {
+            ok: true,
+            messageAr: `تم التحويل إلى ${hAr}`,
+            messageEn: `Switched trading horizon to ${h}`,
+          };
+        }
+        case "ADD_COIN": {
+          if (!action.symbol) return { ok: false, messageAr: "رمز عملة غير صالح", messageEn: "Invalid symbol" };
+          handleAddPair(action.symbol);
+          return {
+            ok: true,
+            messageAr: `تمت إضافة ${action.symbol} إلى قائمة المراقبة`,
+            messageEn: `Added ${action.symbol} to watchlist`,
+          };
+        }
+        case "SCAN_BEST_REBOUND": {
+          const res = await runFullBinanceReboundHunt({ force: true, autoEnter: false });
+          const best = res?.bestConfirmed;
+          if (best && best.isStrongConfirmed) {
+            return {
+              ok: true,
+              messageAr: `أفضل ارتداد مؤكد: ${best.symbol} (${best.directionLabelAr} • ${best.strengthPct}%)`,
+              messageEn: `Best confirmed rebound: ${best.symbol} (${best.strengthPct}%)`,
+            };
+          }
+          const closest = res?.closestCandidate;
+          return {
+            ok: true,
+            messageAr: closest
+              ? `فُحصت ${res?.scannedTotal || 0} عملة — لا يوجد ارتداد مؤكد الآن (الأقرب ${closest.symbol} بنسبة ${closest.strengthPct}%)`
+              : `تم الفحص — لا يوجد ارتداد قوي مؤكد حالياً`,
+            messageEn: closest
+              ? `Scanned ${res?.scannedTotal || 0} coins — none confirmed (closest ${closest.symbol} at ${closest.strengthPct}%)`
+              : `Scan complete — no strong confirmed rebound right now`,
+          };
+        }
+        case "SET_LIVE_MODE": {
+          const nextLive = Boolean(action.enabled);
+          handleToggleLiveTrading(nextLive);
+          return {
+            ok: true,
+            messageAr: nextLive ? "تم تفعيل وضع التداول الحقيقي" : "تم التحويل إلى الوضع التجريبي (Demo)",
+            messageEn: nextLive ? "Switched to Live trading mode" : "Switched to Demo mode",
+          };
+        }
+        case "OPEN_TRADE": {
+          const sym = String(action.symbol || "").toUpperCase();
+          const side: "BUY" | "SELL" = action.side === "SELL" ? "SELL" : "BUY";
+          const isFutures = action.marketType !== "SPOT";
+          const lev = isFutures ? Math.max(1, Math.min(50, Math.round(Number(action.leverage) || manualLeverage || 8))) : 1;
+          handleAddPair(sym);
+          let livePrice = pairsRef.current.find((p) => p.symbol === sym)?.currentPrice || 0;
+          if (livePrice <= 0) {
+            const rawSym = sym.replace("/", "");
+            const r = await fetch(`https://data-api.binance.vision/api/v3/ticker/price?symbol=${encodeURIComponent(rawSym)}`).catch(() => null);
+            const j = r && r.ok ? await r.json().catch(() => null) : null;
+            livePrice = parseFloat(j?.price || "0") || 0;
+          }
+          if (livePrice <= 0) {
+            return { ok: false, messageAr: `تعذر جلب السعر الحالي لعملة ${sym}`, messageEn: `Could not fetch live price for ${sym}` };
+          }
+          if (isFutures) {
+            const avail = portfolioRef.current.futuresUsdt ?? 0;
+            const totalWallet = Math.max(futuresWalletUsdtRef.current || 0, avail);
+            if (avail <= 0) {
+              return { ok: false, messageAr: "رصيد العقود الآجلة فارغ حالياً", messageEn: "Futures USDT balance is empty" };
+            }
+            const activeCount = getActiveTradesCount();
+            let marginUsdt = Math.min((totalWallet / 3) * 0.985, avail * 0.985);
+            if (isLiveTrading && marginUsdt * lev < 5.25) {
+              if ((totalWallet / 2) * 0.96 * lev >= 5.25 && avail >= (totalWallet / 2) * 0.96 && activeCount < 2) {
+                marginUsdt = Math.min((totalWallet / 2) * 0.96, avail * 0.96);
+              } else if (avail * 0.94 * lev >= 5.25 && activeCount === 0) {
+                marginUsdt = avail * 0.94;
+              }
+            }
+            if (isLiveTrading && marginUsdt * lev < 5.1) {
+              return {
+                ok: false,
+                messageAr: `الرصيد ($${avail.toFixed(2)}) مع رافعة ${lev}x أقل من الحد الأدنى لبينانس ($5.10)`,
+                messageEn: `Balance ($${avail.toFixed(2)}) at ${lev}x is below Binance's $5.10 minimum`,
+              };
+            }
+            const qty = formatPrecision((marginUsdt * lev) / livePrice, sym, livePrice);
+            if (qty <= 0) {
+              return { ok: false, messageAr: "تعذر حساب الكمية المناسبة للصفقة", messageEn: "Could not calculate order quantity" };
+            }
+            await handleAddNewOrder({
+              symbol: sym,
+              side,
+              type: "MARKET",
+              price: livePrice,
+              amount: qty,
+              total: parseFloat((livePrice * qty).toFixed(2)),
+              leverage: lev,
+              originType: "MANUAL",
+              isFutures: true,
+              aiReasonAr: `أمر مؤكد عبر المستشار الذكي (${side === "BUY" ? "شراء" : "بيع"} ${lev}x)`,
+              aiReasonEn: `Confirmed via Smart Advisor (${side} ${lev}x)`,
+            });
+            return {
+              ok: true,
+              messageAr: `تم تنفيذ صفقة ${side === "BUY" ? "شراء" : "بيع"} على ${sym} برافعة ${lev}x`,
+              messageEn: `Executed ${side} Futures trade on ${sym} at ${lev}x`,
+            };
+          } else {
+            const avail = portfolioRef.current.usdt ?? 0;
+            if (side === "BUY" && avail <= 0) {
+              return { ok: false, messageAr: "رصيد USDT الفوري فارغ", messageEn: "Spot USDT balance is empty" };
+            }
+            const spendUsdt = Math.min(avail * 0.25, avail);
+            const qty = formatPrecision(spendUsdt / livePrice, sym, livePrice);
+            if (qty <= 0) {
+              return { ok: false, messageAr: "الكمية المحسوبة أقل من الحد الأدنى", messageEn: "Calculated quantity too small" };
+            }
+            await handleAddNewOrder({
+              symbol: sym,
+              side,
+              type: "MARKET",
+              price: livePrice,
+              amount: qty,
+              total: parseFloat((livePrice * qty).toFixed(2)),
+              leverage: 1,
+              originType: "MANUAL",
+              isFutures: false,
+            });
+            return {
+              ok: true,
+              messageAr: `تم تنفيذ أمر فوري ${side} على ${sym}`,
+              messageEn: `Executed Spot ${side} on ${sym}`,
+            };
+          }
+        }
+        default:
+          return { ok: false, messageAr: "أمر غير مدعوم حالياً", messageEn: "Unsupported action type" };
+      }
+    } catch (err: any) {
+      return {
+        ok: false,
+        messageAr: err?.message || "تعذر تنفيذ الأمر",
+        messageEn: err?.message || "Action failed",
+      };
+    }
+  }, [handleAddPair, handleToggleLiveTrading, manualLeverage, isLiveTrading]);
+
   // Always-mounted 24/7 Server Autopilot Sync:
   // Keeps full-Binance rebound scanning, live entries, TP/SL/trailing & Telegram alerts running
   // on the server even when the user switches tabs, closes the browser, or exits the mobile app.
@@ -8947,6 +9151,19 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 allPairs={pairs}
                 tradingHorizon={tradingHorizon}
                 horizonOverrides={horizonOverrides}
+                controlSettings={{
+                  isLiveTrading,
+                  hasConnectedApi: Boolean(apiConnection?.isConnected && apiConnection?.apiKey && apiConnection?.apiSecret),
+                  quickScalpScannerEnabled,
+                  fullBinanceReboundScanEnabled,
+                  reboundAutoEnterMinStrength,
+                  reboundRadarTimeframe,
+                  manualLeverage,
+                  tradingHorizon,
+                  futuresUsdt: portfolio.futuresUsdt ?? 0,
+                  activeTradesCount: getActiveTradesCount(),
+                }}
+                onExecuteAction={handleExecuteAdvisorAction}
               />
             )}
 
