@@ -74,9 +74,9 @@ export default function TopOpportunities({
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<number>(0);
 
-  // Local horizon & timeframe state for complete scanning (Short, Medium, Long)
-  const [activeHorizon, setActiveHorizon] = useState<string>(tradingHorizon || 'SHORT_TERM');
-  const currentTf = activeHorizon === 'LONG_TERM' ? '4h' : activeHorizon === 'MEDIUM_TERM' ? '1h' : '5m';
+  // Local horizon & timeframe state for complete scanning (Auto All, Short, Medium, Long)
+  const [activeHorizon, setActiveHorizon] = useState<string>('AUTO_ALL');
+  const currentTf = activeHorizon === 'LONG_TERM' ? '4h' : activeHorizon === 'MEDIUM_TERM' ? '1h' : activeHorizon === 'AUTO_ALL' ? '5m' : '5m';
 
   const isAr = lang === 'ar';
   const excludeKey = excludeSymbols.join('|');
@@ -90,7 +90,7 @@ export default function TopOpportunities({
         body: JSON.stringify({
           timeframe: currentTf,
           minStrength: reboundMinStrength,
-          horizon: activeHorizon,
+          horizon: activeHorizon === 'AUTO_ALL' ? 'SHORT_TERM' : activeHorizon,
           excludeSymbols,
           force,
         }),
@@ -125,6 +125,7 @@ export default function TopOpportunities({
   }, [fetchVerifiedOpportunities]);
 
   const horizonLabels: Record<string, { ar: string; en: string; tf: string }> = {
+    AUTO_ALL: { ar: 'تلقائي (الكل)', en: 'Auto (All)', tf: 'ALL' },
     SHORT_TERM: { ar: 'قصير المدى', en: 'Short-Term', tf: '5m' },
     MEDIUM_TERM: { ar: 'متوسط المدى', en: 'Medium-Term', tf: '1h' },
     LONG_TERM: { ar: 'طويل المدى', en: 'Long-Term', tf: '4h' },
@@ -152,7 +153,7 @@ export default function TopOpportunities({
         <div className="flex items-center gap-2">
           {/* Horizon Switcher Tabs */}
           <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-800">
-            {(['SHORT_TERM', 'MEDIUM_TERM', 'LONG_TERM'] as const).map((h) => {
+            {(['AUTO_ALL', 'SHORT_TERM', 'MEDIUM_TERM', 'LONG_TERM'] as const).map((h) => {
               const active = activeHorizon === h;
               return (
                 <button

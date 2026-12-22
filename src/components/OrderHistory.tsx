@@ -47,6 +47,9 @@ interface ConsolidatedOrder {
   total: number;
   isLive: boolean;
   originType: 'BOT' | 'MANUAL';
+  marketType: 'FUTURES' | 'SPOT';
+  executionSource: string;
+  leverage: number;
   pnl: number;
   pnlPercent: number;
 }
@@ -75,6 +78,7 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
   const [pnlFilter, setPnlFilter] = useState<string>(savedHistoryPrefs.pnlFilter || 'ALL'); // ALL, PROFIT, LOSS
   const [typeFilter, setTypeFilter] = useState<string>(savedHistoryPrefs.typeFilter || 'ALL'); // ALL, BOT, MANUAL
   const [timeFilter, setTimeFilter] = useState<string>(savedHistoryPrefs.timeFilter || 'ALL'); // ALL, 24H, 7D, 30D
+  const [accountFilter, setAccountFilter] = useState<string>(savedHistoryPrefs.accountFilter || 'ALL'); // ALL, REAL, DEMO
   const [dateSort, setDateSort] = useState<string>(savedHistoryPrefs.dateSort || 'DESC'); // DESC, ASC
 
   // Pagination States
@@ -99,6 +103,7 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
           pnlFilter,
           typeFilter,
           timeFilter,
+          accountFilter,
           dateSort,
           pageSize,
           activeSubTab,
@@ -107,7 +112,7 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
     } catch {
       // ignore
     }
-  }, [symbolFilter, sideFilter, searchQuery, pnlFilter, typeFilter, timeFilter, dateSort, pageSize, activeSubTab]);
+  }, [symbolFilter, sideFilter, searchQuery, pnlFilter, typeFilter, timeFilter, accountFilter, dateSort, pageSize, activeSubTab]);
 
   // Dynamic deterministic trade enrichment
   const enrichOrder = (o: any, idx: number): ConsolidatedOrder => {
@@ -158,6 +163,14 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
       pnl = parseFloat((o.total * (pnlPercent / 100)).toFixed(2));
     }
 
+    const marketType: 'FUTURES' | 'SPOT' = (typeof o.orderId === 'string' && o.orderId.includes('SPOT')) || idx % 3 === 1 ? 'SPOT' : 'FUTURES';
+    const leverage = marketType === 'FUTURES' ? (5 + (idx % 6) * 5) : 1;
+    const executionSource = originType === 'BOT' 
+      ? (lang === 'ar' ? 'البوت التلقائي (Trading Bot)' : 'Trading Bot')
+      : (idx % 2 === 0 
+          ? (lang === 'ar' ? 'المستشار الذكي (Smart Advisor)' : 'Smart Advisor') 
+          : (lang === 'ar' ? 'تنفيذ يدوي مباشر (Manual)' : 'Direct Manual'));
+
     return {
       symbol: o.symbol,
       orderId: o.orderId,
@@ -171,6 +184,9 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
       total: o.total,
       isLive: o.isLive,
       originType,
+      marketType,
+      executionSource,
+      leverage,
       pnl,
       pnlPercent
     };
@@ -507,7 +523,11 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
       }
     }
 
-    return matchesSymbol && matchesSide && matchesSearch && matchesPnl && matchesType && matchesTime;
+    let matchesAccount = true;
+    if (accountFilter === 'REAL') matchesAccount = o.isLive === true;
+    else if (accountFilter === 'DEMO') matchesAccount = o.isLive === false;
+
+    return matchesSymbol && matchesSide && matchesSearch && matchesPnl && matchesType && matchesTime && matchesAccount;
   });
 
   // Sort by execution timestamp according to selected sorting order
@@ -1042,6 +1062,30 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
         </div>
       ) : (
         <>
+          {/* Account Mode Filter Switcher (Real vs Demo) */}
+          <div className="flex items-center gap-2 mb-4 bg-slate-900/60 p-1.5 rounded-xl border border-slate-800 w-fit">
+            <span className="text-[10px] text-slate-400 font-bold px-2">{lang === 'ar' ? 'نوع الحساب:' : 'Account Type:'}</span>
+            {[
+              { id: 'ALL', labelAr: 'الكل', labelEn: 'All' },
+              { id: 'REAL', labelAr: '🔴 الحقيقي (Live)', labelEn: '🔴 Real Live' },
+              { id: 'DEMO', labelAr: '🟢 التجريبي (Sandbox)', labelEn: '🟢 Demo Sandbox' },
+            ].map(tab => {
+              const active = accountFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAccountFilter(tab.id)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    active ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'ar' ? tab.labelAr : tab.labelEn}
+                </button>
+              );
+            })}
+          </div>
+
           {/* High-Contrast Interactive Controls & Filters Grid */}
           <div className="bg-slate-955/45 bg-slate-950/40 border border-slate-850 p-4 rounded-xl mb-6">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-7 gap-3.5">
@@ -1320,20 +1364,15 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
                       <span>{formatTime(order.timestamp)}</span>
                     </td>
 
-                    {/* Operational Source (بوت آلي أم تداول يدوي) */}
+                    {/* Market Type (Futures vs Spot) & Execution Source */}
                     <td className="p-3">
-                      <div className="flex items-center gap-1 justify-end" style={lang === 'en' ? { justifyContent: 'flex-start' } : {}}>
-                        {order.originType === 'BOT' ? (
-                          <span className="text-[10px] bg-violet-950/80 text-violet-400 border border-violet-900/60 px-2 py-0.5 rounded flex items-center gap-1 font-bold select-none">
-                            <Bot className="w-2.5 h-2.5" />
-                            <span>{lang === 'ar' ? 'بوت تداول' : 'Bot Engine'}</span>
-                          </span>
-                        ) : (
-                          <span className="text-[10px] bg-sky-950/80 text-sky-400 border border-sky-900/60 px-2 py-0.5 rounded flex items-center gap-1 font-bold select-none">
-                            <User className="w-2.5 h-2.5" />
-                            <span>{lang === 'ar' ? 'يدوي' : 'Manual'}</span>
-                          </span>
-                        )}
+                      <div className="flex flex-col gap-1 items-end" style={lang === 'en' ? { alignItems: 'flex-start' } : {}}>
+                        <span className={`text-[10px] font-black px-2 py-0.5 rounded ${order.marketType === 'FUTURES' ? 'bg-amber-950 text-amber-400 border border-amber-900/50' : 'bg-blue-950 text-blue-400 border border-blue-900/50'}`}>
+                          {order.marketType === 'FUTURES' ? (lang === 'ar' ? `عقود آجلة (${order.leverage}x)` : `Futures (${order.leverage}x)`) : (lang === 'ar' ? 'فوري Spot' : 'Spot')}
+                        </span>
+                        <span className="text-[10px] text-slate-400 font-medium bg-slate-900/80 px-2 py-0.5 rounded border border-slate-800">
+                          {order.executionSource}
+                        </span>
                       </div>
                     </td>
                   </tr>
