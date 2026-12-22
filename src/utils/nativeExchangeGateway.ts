@@ -54,11 +54,19 @@ const SHARED_PLATFORM_URL = 'https://ais-pre-u7un6hh2e475uaiehqhwxn-395727155540
 
 export const getConfiguredApiBaseUrl = (): string => {
   try {
-    const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
     const storedBase =
       typeof window !== 'undefined' ? window.localStorage?.getItem(API_BASE_STORAGE_KEY) : '';
-    const candidate = normalizeServerBaseUrl(String(storedBase || envBase || ''));
-    if (candidate && !candidate.includes('ais-dev-')) return candidate;
+    const envBase = (import.meta as any)?.env?.VITE_API_BASE_URL;
+    const originCandidate =
+      !isNative() &&
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      /^https?:\/\//i.test(window.location.origin) &&
+      !window.location.origin.includes('localhost')
+        ? window.location.origin
+        : '';
+    const candidate = normalizeServerBaseUrl(String(storedBase || envBase || originCandidate || ''));
+    if (candidate && (!isNative() || !candidate.includes('ais-dev-'))) return candidate;
 
     return SHARED_PLATFORM_URL;
   } catch {
@@ -1236,6 +1244,7 @@ export async function handleNativeApiRequest(
         pathname.startsWith('/api/ai/') ||
         pathname.startsWith('/api/autopilot/') ||
         pathname.startsWith('/api/bot/') ||
+        pathname.startsWith('/api/scanner/') ||
         pathname === '/api/whale/live-feed');
 
     if (shouldForwardToPlatformServer) {
@@ -1749,8 +1758,9 @@ export async function handleNativeApiRequest(
           }))
           .filter((b) => b.price > 0);
 
+      let btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
       try {
-        const [k5, k15, k1h, tickResp] = await Promise.all([
+        const [k5, k15, k1h, tickResp, btcK15] = await Promise.all([
           fetchPublicKlines(targetSymbol, '5m', 25, 'futures'),
           fetchPublicKlines(targetSymbol, '15m', 60, 'futures'),
           fetchPublicKlines(targetSymbol, '1h', 40, 'futures'),
@@ -1759,11 +1769,24 @@ export async function handleNativeApiRequest(
             status: 0,
             data: null,
           })),
+          cleanPair === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTC/USDT', '15m', 30, 'futures').catch(() => []),
         ]);
 
         bars5m = mapK(k5);
         bars15m = mapK(k15);
         bars1h = mapK(k1h);
+
+        const btcBars = cleanPair === 'BTCUSDT' ? bars15m : mapK(btcK15);
+        if (btcBars.length >= 21) {
+          const bp = btcBars.map((b) => b.price);
+          const bEma9 = calculateEma(bp.slice(-30), 9);
+          const bEma21 = calculateEma(bp.slice(-40), 21);
+          const bLast = bp[bp.length - 1];
+          if (bEma9 && bEma21) {
+            if (bLast > bEma9 && bEma9 >= bEma21) btcTrend = 'UP';
+            else if (bLast < bEma9 && bEma9 <= bEma21) btcTrend = 'DOWN';
+          }
+        }
 
         const closes15 = bars15m.map((b) => b.price);
         const closes1h = bars1h.map((b) => b.price);
@@ -1813,13 +1836,12 @@ export async function handleNativeApiRequest(
         volume24h: volume24 || 25000000,
         change24h: change24,
         rsi: rsi15,
-        btcTrend: 'SIDEWAYS',
+        btcTrend,
       };
       const derived = deriveMarketMetrics(engineInputs);
       const decision = evaluateTradeDecision({ ...engineInputs, rsi: rsi15, whaleActivity: derived.whaleActivity });
       const srBuy = evaluateSupportResistanceGuard(engineInputs, 'BUY');
-      const rebound = detectFirstCandleRebound(engineInputs);
-      const riskPlan = evaluateRisk(price, decision.action === 'SELL' ? 'SELL' : 'BUY', Math.max(1.2, atrPct));
+      const rebound = detectFirstCandleRebound({ ...engineInputs, rsi: rsi15, whaleActivity: derived.whaleActivity });
 
       const trendUp = ema9 >= ema21 && price >= ema21;
       const trend1hUp = ema9_1h > 0 && ema21_1h > 0 ? ema9_1h >= ema21_1h && price >= ema21_1h : trendUp;
@@ -1836,7 +1858,11 @@ export async function handleNativeApiRequest(
 
       const horizonId = normalizeTradingHorizon(body.tradingHorizon);
       const hProfile = resolveEffectiveHorizonProfile(horizonId, body.horizonOverrides);
-      const planDir: 'LONG' | 'SHORT' = decision.action === 'SELL' ? 'SHORT' : (rsi15 <= 46 || trendUp ? 'LONG' : 'SHORT');
+      const planDir: 'LONG' | 'SHORT' = rebound.isStrongConfirmed
+        ? (rebound.direction === 'BULLISH' ? 'LONG' : 'SHORT')
+        : decision.action === 'SELL'
+          ? 'SHORT'
+          : (rsi15 <= 46 || trendUp ? 'LONG' : 'SHORT');
       const coinPlan = computeHorizonTradePlan({
         horizon: horizonId,
         direction: planDir,
@@ -1846,47 +1872,47 @@ export async function handleNativeApiRequest(
         low24h: low24,
         leverage: hProfile.risk.recommendedLeverage,
         overrides: body.horizonOverrides,
-        confirmationStatus: (rebound.isFirstCandle || rsi15 < 38 || rsi15 > 62 || decision.score >= 76) ? 'CONFIRMED' : 'PRELIMINARY',
+        confirmationStatus: rebound.isStrongConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
       });
 
-      const willReboundAr =
-        rsi15 > 62
-          ? 'لا — تشبع شرائي حالياً (احتمال تصحيح قبل أي صعود)'
-          : !srBuy.passed
-            ? 'لا — الدعم هش ومهدد بالكسر (لا تدخل قبل التأكيد)'
-            : rsi15 < 38 || rebound.isFirstCandle
-              ? 'نعم — بوادر ارتداد صعودي واضحة'
-              : trendUp && trend1hUp && decision.score >= 70
-                ? 'نعم — استمرار/ارتداد صعودي مدعوم'
-                : 'ترقّب — لم يتأكد الارتداد بعد';
+      const willReboundAr = rebound.verdictAr;
+      const willReboundEn = rebound.verdictEn;
+      const adviceLineAr = !rebound.isStrongConfirmed && !rebound.isFakeoutWarning && !srBuy.passed
+        ? 'لا تدخل شراء الآن؛ الدعم هش ومهدد بالكسر — انتظر تماسكاً واضحاً بسيولة قوية.'
+        : rebound.adviceAr;
+      const adviceLineEn = !rebound.isStrongConfirmed && !rebound.isFakeoutWarning && !srBuy.passed
+        ? 'Avoid LONG entries; support is weak — wait for a strong volume hold.'
+        : rebound.adviceEn;
 
-      const willReboundEn =
-        rsi15 > 62
-          ? 'NO — Overbought right now (pullback likely first)'
-          : !srBuy.passed
-            ? 'NO — Weak support (avoid entry before bounce confirmation)'
-            : rsi15 < 38 || rebound.isFirstCandle
-              ? 'YES — Clear bullish rebound signals'
-              : trendUp && trend1hUp && decision.score >= 70
-                ? 'YES — Supported bullish rebound / continuation'
-                : 'WAIT — Rebound not confirmed yet';
+      const confirmAr = rebound.isStrongConfirmed
+        ? 'مؤكد وقوي (اجتاز فلاتر الارتداد الكاذب)'
+        : rebound.isFakeoutWarning
+          ? 'تحذير: ضعيف / محتمل كاذب — لا تدخل'
+          : 'غير مؤكد (انتظر إغلاق شمعة تأكيد)';
+      const confirmEn = rebound.isStrongConfirmed
+        ? 'Confirmed Strong (passed anti-fakeout filters)'
+        : rebound.isFakeoutWarning
+          ? 'Warning: Weak / Likely Fakeout — stay out'
+          : 'Unconfirmed (await candle close)';
 
-      const confirmAr = coinPlan.confirmationStatus === 'CONFIRMED' ? 'مؤكد' : 'مبدئي (انتظر إغلاق الشمعة)';
-      const confirmEn = coinPlan.confirmationStatus === 'CONFIRMED' ? 'Confirmed' : 'Preliminary (await close)';
-
+      const btcAr = btcTrend === 'UP' ? 'صاعد 🟢' : btcTrend === 'DOWN' ? 'هابط 🔴' : 'عرضي 🟡';
       const reply =
         lang === 'ar'
           ? `### 📌 ملخص المستشار الشفاف: **${targetSymbol}**
-* **نبذة سريعة:** السعر \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24س) — الاتجاه الآن ${trendUp && trend1hUp ? '🟢 صاعد' : !trendUp && !trend1hUp ? '🔴 هابط/تصحيحي' : '🟡 متذبذب'}.
-* **هل بترتد؟:** **${willReboundAr}** | الحالة: **${confirmAr}**
+* **نبذة سريعة:** السعر \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24س) — الاتجاه الآن ${trendUp && trend1hUp ? '🟢 صاعد' : !trendUp && !trend1hUp ? '🔴 هابط/تصحيحي' : '🟡 متذبذب'} | BTC: **${btcAr}**.
+* **نوع وحكم الارتداد:** **${willReboundAr}** | الحالة: **${confirmAr}**
+* **نسبة الارتداد / القوة:** **${rebound.strengthPct}%** (${rebound.directionLabelAr})
+* **ماذا تفعل الآن؟ (النصيحة):** ${adviceLineAr}
 * **مدى الارتداد:** **${hProfile.labelAr}** (${hProfile.timeframes.scannerLabel})
 * **نطاق الدخول:** \`$${fmtP(coinPlan.entryMin)} – $${fmtP(coinPlan.entryMax)}\`
 * **الأهداف:** **TP1:** \`$${fmtP(coinPlan.targets[0].price)}\` (+${coinPlan.targets[0].pct}%) | **TP2:** \`$${fmtP(coinPlan.targets[1].price)}\` (+${coinPlan.targets[1].pct}%) | **TP3:** \`$${fmtP(coinPlan.targets[2].price)}\` (+${coinPlan.targets[2].pct}% تقديري)
 * **وقف الخسارة (SL):** \`$${fmtP(coinPlan.stopLoss.price)}\` (${coinPlan.stopLoss.pct}%)
 * **السبب باختصار:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}** | دعم \`$${fmtP(support)}\` | مقاومة \`$${fmtP(resistance)}\` | تقييم النظام: **${decision.score}/100**.${syncBanner}`
           : `### 📌 Transparent Advisor Summary: **${targetSymbol}**
-* **Quick Snapshot:** Price \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h) — Structure is ${trendUp && trend1hUp ? '🟢 Bullish' : !trendUp && !trend1hUp ? '🔴 Bearish' : '🟡 Mixed'}.
-* **Will it Rebound?:** **${willReboundEn}** | Status: **${confirmEn}**
+* **Quick Snapshot:** Price \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h) — Structure is ${trendUp && trend1hUp ? '🟢 Bullish' : !trendUp && !trend1hUp ? '🔴 Bearish' : '🟡 Mixed'} | BTC: **${btcTrend}**.
+* **Rebound Type & Verdict:** **${willReboundEn}** | Status: **${confirmEn}**
+* **Rebound Strength:** **${rebound.strengthPct}%** (${rebound.directionLabelEn})
+* **What to Do Now:** ${adviceLineEn}
 * **Horizon:** **${hProfile.labelEn}** (${hProfile.timeframes.scannerLabel})
 * **Entry Zone:** \`$${fmtP(coinPlan.entryMin)} – $${fmtP(coinPlan.entryMax)}\`
 * **Targets:** **TP1:** \`$${fmtP(coinPlan.targets[0].price)}\` (+${coinPlan.targets[0].pct}%) | **TP2:** \`$${fmtP(coinPlan.targets[1].price)}\` (+${coinPlan.targets[1].pct}%) | **TP3:** \`$${fmtP(coinPlan.targets[2].price)}\` (+${coinPlan.targets[2].pct}% est.)
@@ -2141,6 +2167,186 @@ export async function handleNativeApiRequest(
         recentEvents: [],
         lastError: null,
         nativeMode: true,
+      });
+    }
+
+    if (pathname === '/api/scanner/best-rebound') {
+      const timeframe = String(body.timeframe || urlObj.searchParams.get('timeframe') || '5m');
+      const minStrength = Math.max(68, Math.min(98, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 75)));
+      const horizonId = normalizeTradingHorizon(body.horizon || urlObj.searchParams.get('horizon'));
+      const hProfile = resolveEffectiveHorizonProfile(horizonId);
+      const excludeSet = new Set(
+        (Array.isArray(body.excludeSymbols) ? body.excludeSymbols : [])
+          .map((s: any) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, ''))
+      );
+      const leverage = Math.max(1, Math.min(50, Number(body.leverage) || 8));
+
+      const excludedBases = new Set(['USDC', 'FDUSD', 'TUSD', 'USDP', 'EUR', 'DAI', 'AEUR', 'USD1', 'BUSD', 'WBTC', 'STETH', 'PAXG']);
+      const leveragedSuffix = /(UP|DOWN|BULL|BEAR)$/;
+      let rows: any[] = [];
+      try {
+        const tickRes = await nativeHttp('https://data-api.binance.vision/api/v3/ticker/24hr', { method: 'GET' });
+        if (tickRes.ok && Array.isArray(tickRes.data)) {
+          rows = tickRes.data
+            .map((t: any) => {
+              const rawSym = String(t?.symbol || '').toUpperCase();
+              if (!rawSym.endsWith('USDT') || rawSym.length <= 4) return null;
+              const base = rawSym.slice(0, -4);
+              if (excludedBases.has(base) || (leveragedSuffix.test(base) && base.length > 4)) return null;
+              const price = parseFloat(t.lastPrice) || 0;
+              const high24h = parseFloat(t.highPrice) || price;
+              const low24h = parseFloat(t.lowPrice) || price;
+              const change24h = parseFloat(t.priceChangePercent) || 0;
+              const volume24h = parseFloat(t.quoteVolume) || 0;
+              if (price <= 0 || volume24h < 15_000_000 || Math.abs(change24h) > 35) return null;
+              const rangeSpan = Math.max(0, high24h - low24h);
+              const rangePct = low24h > 0 ? (rangeSpan / low24h) * 100 : 0;
+              const posInRange = rangeSpan > 0 ? (price - low24h) / rangeSpan : 0.5;
+              const extremeProximity = Math.max(0, 0.5 - Math.abs(posInRange - 0.18), 0.5 - Math.abs(posInRange - 0.82));
+              const healthyVolScore = rangePct >= 2.5 && rangePct <= 24 ? Math.min(18, rangePct * 1.1) : 2;
+              const liqScore = Math.min(15, Math.max(0, (Math.log10(Math.max(1, volume24h)) - 6.8) * 6));
+              return { rawSymbol: rawSym, symbol: `${base}/USDT`, price, high24h, low24h, change24h, volume24h, preScore: extremeProximity * 45 + healthyVolScore + liqScore };
+            })
+            .filter(Boolean)
+            .sort((a: any, b: any) => b.preScore - a.preScore);
+        }
+      } catch {
+        // empty fallback
+      }
+
+      const mapBars = (arr: any[]) =>
+        (Array.isArray(arr) ? arr : [])
+          .map((k: any) => ({
+            open: parseFloat(k[1]) || 0,
+            high: parseFloat(k[2]) || 0,
+            low: parseFloat(k[3]) || 0,
+            price: parseFloat(k[4]) || 0,
+            volume: parseFloat(k[5]) || 0,
+          }))
+          .filter((b) => b.price > 0);
+
+      let btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
+      try {
+        const btcK = await fetchPublicKlines('BTC/USDT', '15m', 30, 'spot');
+        const bp = mapBars(btcK).map((b) => b.price);
+        if (bp.length >= 21) {
+          const b9 = calculateEma(bp.slice(-30), 9);
+          const b21 = calculateEma(bp.slice(-40), 21);
+          const last = bp[bp.length - 1];
+          if (b9 && b21) {
+            if (last > b9 && b9 >= b21) btcTrend = 'UP';
+            else if (last < b9 && b9 <= b21) btcTrend = 'DOWN';
+          }
+        }
+      } catch {
+        // sideways fallback
+      }
+
+      const shortlist = rows.filter((r) => !excludeSet.has(r.rawSymbol)).slice(0, 12);
+      const evaluated: any[] = [];
+      for (const coin of shortlist) {
+        try {
+          const [kTf, k15, k1h] = await Promise.all([
+            fetchPublicKlines(coin.symbol, timeframe, 28, 'spot'),
+            timeframe === '15m' ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, '15m', 40, 'spot'),
+            fetchPublicKlines(coin.symbol, '1h', 26, 'spot'),
+          ]);
+          const barsTf = mapBars(kTf);
+          const bars15 = timeframe === '15m' ? barsTf : mapBars(k15);
+          const bars1h = mapBars(k1h);
+          const primary = barsTf.length >= 6 ? barsTf : bars15;
+          if (primary.length < 6) continue;
+          const preInputs: EngineInputs = {
+            symbol: coin.symbol,
+            currentPrice: coin.price,
+            hist5m: primary,
+            hist15m: bars15.length >= 6 ? bars15 : primary,
+            hist1h: bars1h,
+            volume24h: coin.volume24h,
+            change24h: coin.change24h,
+            btcTrend,
+            horizon: hProfile.id,
+          };
+          const derived = deriveMarketMetrics(preInputs);
+          const enriched = { ...preInputs, rsi: derived.rsi, whaleActivity: derived.whaleActivity };
+          const dec = evaluateTradeDecision(enriched);
+          const rb = detectFirstCandleRebound(enriched);
+          if (rb.quality === 'NONE' && rb.strengthPct <= 0) continue;
+          const dirSide: 'BUY' | 'SELL' = rb.direction === 'BEARISH' ? 'SELL' : 'BUY';
+          const sr = evaluateSupportResistanceGuard(enriched, dirSide);
+          const rawPlan = computeHorizonTradePlan({
+            horizon: hProfile.id,
+            direction: dirSide === 'BUY' ? 'LONG' : 'SHORT',
+            currentPrice: coin.price,
+            bars: bars15.length >= 8 ? bars15 : primary,
+            high24h: coin.high24h,
+            low24h: coin.low24h,
+            leverage,
+            confirmationStatus: rb.isStrongConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
+          });
+          evaluated.push({
+            symbol: coin.symbol,
+            rawSymbol: coin.rawSymbol,
+            price: coin.price,
+            change24h: coin.change24h,
+            volume24h: coin.volume24h,
+            signal: rb.signal,
+            direction: rb.direction,
+            quality: rb.quality,
+            strengthPct: rb.strengthPct,
+            isStrongConfirmed: rb.isStrongConfirmed && rb.signal === dirSide && sr.passed,
+            isFakeoutWarning: rb.isFakeoutWarning || !sr.passed,
+            decisionScore: dec.score,
+            decisionAction: dec.action,
+            rsi15m: derived.rsi,
+            rsi1h: calculateWilderRsi(bars1h.map((b) => b.price), 14) ?? derived.rsi,
+            volRatio: 1,
+            support: rawPlan.support,
+            resistance: rawPlan.resistance,
+            directionLabelAr: rb.directionLabelAr,
+            directionLabelEn: rb.directionLabelEn,
+            verdictAr: rb.verdictAr,
+            verdictEn: rb.verdictEn,
+            adviceAr: rb.adviceAr,
+            adviceEn: rb.adviceEn,
+            plan: {
+              entryMin: rawPlan.entryMin,
+              entryMax: rawPlan.entryMax,
+              tp1: rawPlan.targets[0].price,
+              tp2: rawPlan.targets[1].price,
+              tp3: rawPlan.targets[2].price,
+              stopLoss: rawPlan.stopLoss.price,
+              tp1Pct: rawPlan.targets[0].pct,
+              tp2Pct: rawPlan.targets[1].pct,
+              tp3Pct: rawPlan.targets[2].pct,
+              slPct: rawPlan.stopLoss.pct,
+            },
+          });
+        } catch {
+          // continue next coin
+        }
+      }
+
+      const confirmed = evaluated
+        .filter((c) => c.isStrongConfirmed && c.strengthPct >= minStrength)
+        .sort((a, b) => b.strengthPct - a.strengthPct || b.decisionScore - a.decisionScore);
+      const closest =
+        confirmed[0] ||
+        evaluated.sort((a, b) => b.strengthPct - a.strengthPct)[0] ||
+        null;
+
+      return jsonResponse({
+        success: true,
+        timestamp: Date.now(),
+        timeframe,
+        horizon: hProfile.id,
+        btcTrend,
+        minStrength,
+        scannedTotal: rows.length,
+        deepScanned: shortlist.length,
+        bestConfirmed: confirmed[0] || null,
+        topConfirmed: confirmed.slice(0, 5),
+        closestCandidate: closest,
       });
     }
 

@@ -73,8 +73,8 @@ export const DEFAULT_PROTECTION_SETTINGS: ProtectionSettings = {
   slippageGuardEnabled: true,
   maxSlippagePct: 0.45,
   globalTrailingEnabled: true,
-  globalTrailingActivationPct: 1.0,
-  globalTrailingCallbackPct: 0.5,
+  globalTrailingActivationPct: 2.5,
+  globalTrailingCallbackPct: 1.2,
   mtfStrictMode: true,
 
   telegramWhaleAlertsEnabled: true,

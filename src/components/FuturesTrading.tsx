@@ -27,7 +27,7 @@ import { emitSettingsDirty } from "../utils/cloudSyncBus";
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot, AdvisorTargetPlan } from "../types";
-import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
+import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 import {
@@ -70,6 +70,8 @@ interface FuturesTradingProps {
   onChangeTradingHorizon?: (next: TradingHorizon) => void;
   horizonOverrides?: HorizonOverridesMap;
   onChangeHorizonOverrides?: (next: HorizonOverridesMap) => void;
+  manualLeverage?: number;
+  onChangeManualLeverage?: (lev: number) => void;
 }
 
 
@@ -99,6 +101,8 @@ export default function FuturesTrading({
   onChangeTradingHorizon,
   horizonOverrides: propHorizonOverrides,
   onChangeHorizonOverrides,
+  manualLeverage: propManualLeverage,
+  onChangeManualLeverage,
 }: FuturesTradingProps) {
   const [localHorizon, setLocalHorizon] = useState<TradingHorizon>(() => loadStoredTradingHorizon());
   const [localHorizonOverrides, setLocalHorizonOverrides] = useState<HorizonOverridesMap>(() => loadStoredHorizonOverrides());
@@ -557,7 +561,14 @@ export default function FuturesTrading({
   });
   const [leverage, setLeverage] = useState<number>(() => {
     const saved = localStorage.getItem("almoharif_futures_manual_leverage");
-    return saved ? JSON.parse(saved) : 10;
+    if (saved) {
+      const parsed = Number(JSON.parse(saved));
+      if (Number.isFinite(parsed) && parsed >= 1) return Math.min(125, Math.round(parsed));
+    }
+    if (typeof propManualLeverage === "number" && Number.isFinite(propManualLeverage) && propManualLeverage >= 1) {
+      return Math.min(125, Math.round(propManualLeverage));
+    }
+    return 10;
   });
   const [orderAmountUsdt, setOrderAmountUsdt] = useState<string>(() => {
     const saved = localStorage.getItem("almoharif_futures_manual_amount");
@@ -743,6 +754,30 @@ export default function FuturesTrading({
     localStorage.setItem("almoharif_futures_manual_trail_tp_off", trailingTakeProfitOffset);
     emitSettingsDirty();
   }, [positionSide, marginType, leverage, orderAmountUsdt, orderType, autoStopLoss5Percent, aiTrailingStopEnabled, stopLoss, takeProfit, trailingStopEnabled, trailingStopOffset, trailingTakeProfitEnabled, trailingTakeProfitOffset]);
+
+  // Keep Futures leverage unified with shared App / Cloud manualLeverage
+  const lastSyncedPropLevRef = useRef<number | undefined>(propManualLeverage);
+  useEffect(() => {
+    if (
+      typeof propManualLeverage === "number" &&
+      Number.isFinite(propManualLeverage) &&
+      propManualLeverage >= 1 &&
+      propManualLeverage !== lastSyncedPropLevRef.current
+    ) {
+      const normalized = Math.min(125, Math.round(propManualLeverage));
+      lastSyncedPropLevRef.current = normalized;
+      setLeverage((prev) => (prev === normalized ? prev : normalized));
+    }
+  }, [propManualLeverage]);
+
+  useEffect(() => {
+    if (!onChangeManualLeverage) return;
+    const normalized = Math.max(1, Math.min(125, Math.round(leverage || 1)));
+    if (normalized !== lastSyncedPropLevRef.current) {
+      lastSyncedPropLevRef.current = normalized;
+      onChangeManualLeverage(normalized);
+    }
+  }, [leverage, onChangeManualLeverage]);
 
   // Algorithmic Automatic Bot Configuration
   const [algoExecutionMode, setAlgoExecutionMode] = useState<"SMART_AUTO" | "MANUAL_CONFIG">(() => {
@@ -1064,7 +1099,7 @@ export default function FuturesTrading({
           }
         }
 
-        // 0b) Explicit Stop Loss price trigger (executes immediately without delay)
+        // 0b) Explicit Stop Loss / Take Profit price triggers (execute immediately without delay)
         if (typeof p.stopLoss === "number" && Number.isFinite(p.stopLoss) && p.stopLoss > 0 && p.currentPrice > 0) {
           const hitExplicitSl =
             (p.side === "LONG" && p.currentPrice <= p.stopLoss) ||
@@ -1078,13 +1113,31 @@ export default function FuturesTrading({
             return;
           }
         }
+        if (!advTarget && typeof p.takeProfit === "number" && Number.isFinite(p.takeProfit) && p.takeProfit > 0 && p.currentPrice > 0) {
+          const hitExplicitTp =
+            (p.side === "LONG" && p.currentPrice >= p.takeProfit) ||
+            (p.side === "SHORT" && p.currentPrice <= p.takeProfit);
+          if (hitExplicitTp) {
+            if (closingLockRef.current[p.id]) return;
+            closingLockRef.current[p.id] = true;
+            console.log(`[Explicit TP Trigger] ${p.symbol} hit TP $${p.takeProfit} (Current: $${p.currentPrice})`);
+            handleClosePositionRef.current(p.id);
+            return;
+          }
+        }
+
+        const hasExplicitPlan = Boolean(
+          advTarget ||
+          (typeof p.stopLoss === "number" && p.stopLoss > 0) ||
+          (typeof p.takeProfit === "number" && p.takeProfit > 0)
+        );
 
         const peak = p.maxPnlPercent ?? p.unrealizedPnlPercent;
         const current = p.unrealizedPnlPercent;
         const retrace = peak - current;
 
-        // Catastrophic immediate protection when Auto SL Shield is active (even before grace window)
-        if (autoStopLoss5Percent && current <= -15.0) {
+        // Catastrophic emergency protection ONLY when position has NO explicit SL/Advisor plan
+        if (!hasExplicitPlan && autoStopLoss5Percent && current <= -35.0) {
           if (closingLockRef.current[p.id]) return;
           closingLockRef.current[p.id] = true;
           console.log(`[Auto Shield Emergency SL] ${p.symbol} ROE hit ${current.toFixed(2)}%`);
@@ -1092,10 +1145,15 @@ export default function FuturesTrading({
           return;
         }
 
-        const isGracePeriodOver = Date.now() - (p.timestamp || Date.now()) > 120000;
+        // Wait at least 15 minutes before discretionary trailing exits (and NEVER override explicit TP/SL/Advisor plans)
+        const isGracePeriodOver = Date.now() - (p.timestamp || Date.now()) > 900000;
 
-        // A) Smart Rebound Exhaustion Exit (Only if Algo Bot is ACTIVE and managing this)
-        const isReboundComplete = isAlgoActive && isGracePeriodOver && ((peak > 15 && retrace > 5) || (peak > 30 && retrace > 10));
+        // A) Smart Rebound Exhaustion Exit (Only if NO explicit plan exists)
+        const isReboundComplete =
+          !hasExplicitPlan &&
+          isAlgoActive &&
+          isGracePeriodOver &&
+          ((peak > 25 && retrace > 12) || (peak > 45 && retrace > 16));
         if (isReboundComplete) {
           if (closingLockRef.current[p.id]) return;
           closingLockRef.current[p.id] = true;
@@ -1103,10 +1161,10 @@ export default function FuturesTrading({
           return;
         }
 
-        // B) Standard Auto Shield (Trailing Stop Loss in Profit + Protected Drawdown Cap)
-        if (autoStopLoss5Percent && isGracePeriodOver) {
-          const retraceTrigger = peak > 15.0 ? 8.0 : 5.0;
-          if ((peak > 15.0 && current <= peak - retraceTrigger) || current <= -12.0) {
+        // B) Standard Auto Shield (Only if NO explicit plan exists, with wide breathing room)
+        if (!hasExplicitPlan && autoStopLoss5Percent && isGracePeriodOver) {
+          const retraceTrigger = peak > 30.0 ? 14.0 : 10.0;
+          if ((peak > 25.0 && current <= peak - retraceTrigger) || current <= -25.0) {
             if (closingLockRef.current[p.id]) return;
             closingLockRef.current[p.id] = true;
             console.log(`[Auto Shield SL Trigger] Symbol: ${p.symbol}, PnL: ${current}%, Peak: ${peak}%`);
@@ -2173,6 +2231,8 @@ export default function FuturesTrading({
             managedSymbols: algoTradedSymbols,
             tradingHorizon: activeHorizon,
             horizonOverrides: activeHorizonOverrides,
+            telegramBotToken: apiConnection.telegramBotToken || "",
+            telegramChatId: apiConnection.telegramChatId || "",
           }),
         });
         if (res.ok) {
@@ -2493,7 +2553,19 @@ export default function FuturesTrading({
               };
               const dec = evaluateTradeDecision(fullInputs);
               const srOk = dec.action === 'HOLD' ? true : evaluateSupportResistanceGuard(fullInputs, dec.action).passed;
-              return { dec, derivedRsi: derived.rsi, srOk };
+              const rb = detectFirstCandleRebound(fullInputs);
+              const storedMinStr = (() => {
+                try {
+                  const v = Number(localStorage.getItem("almoharif_rebound_min_strength"));
+                  return Number.isFinite(v) && v >= 68 && v <= 95 ? v : 78;
+                } catch {
+                  return 78;
+                }
+              })();
+              const reboundOk =
+                algoExecutionMode !== "SMART_AUTO" ||
+                (rb.isStrongConfirmed && !rb.isFakeoutWarning && rb.strengthPct >= storedMinStr && rb.signal === dec.action);
+              return { dec, derivedRsi: derived.rsi, srOk: srOk && reboundOk };
             };
 
             if (algoAutoSearchPair && allPairs.length > 0) {
@@ -4849,6 +4921,14 @@ The bot is active and scanning markets every 2.5s for instant reaction.
         )}
       </div>
 
+      {/* Active Pair Chart - Futures Market Context (Directly Below Positions) */}
+      <div
+        ref={chartSectionRef}
+        className="bg-[#0b0e11] border border-[#2b3139] rounded-xl overflow-hidden shadow-lg h-[520px] mt-6"
+      >
+        <InteractiveChart lang={lang} activePair={activePair} market="futures" />
+      </div>
+
       {apiConnection?.isConnected && (
         <div
           className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg mt-6"
@@ -4967,14 +5047,6 @@ The bot is active and scanning markets every 2.5s for instant reaction.
           )}
         </div>
       )}
-
-      {/* Active Pair Chart - Futures Market Context (Moved to Bottom) */}
-      <div
-        ref={chartSectionRef}
-        className="bg-[#0b0e11] border border-[#2b3139] rounded-xl overflow-hidden shadow-lg h-[520px] mt-6"
-      >
-        <InteractiveChart lang={lang} activePair={activePair} market="futures" />
-      </div>
     </div>
   );
 }

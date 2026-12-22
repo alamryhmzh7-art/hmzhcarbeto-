@@ -47,7 +47,10 @@ service cloud.firestore {
           'permissions',
           'displayName',
           'photoURL',
-          'avatarId'
+          'avatarId',
+          'secureApiConnection',
+          'workspace',
+          'clientDiagnostics'
         ]) &&
         data.email is string &&
         data.email.size() > 0 &&

@@ -24,30 +24,40 @@ import { INITIAL_PAIRS, ARABIC_DICT } from "./utils/marketData";
 import { encryptForUser, decryptForUser } from "./utils/crypto";
 import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
-import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
+import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
 import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
 import { getDeviceId, beginApplyingCloudConfig, isApplyingCloudConfig, emitCloudConfigApplied, SETTINGS_DIRTY_EVENT } from "./utils/cloudSyncBus";
 import TradingHorizonControl from "./components/TradingHorizonControl";
 import SpotTrading from "./components/SpotTrading";
-import Backtester from "./components/Backtester";
-import SecurityManager from "./components/SecurityManager";
-import AIAnalyst from "./components/AIAnalyst";
-import OwnerDashboard from "./components/OwnerDashboard";
 import ToastList from "./components/ToastList";
 import MarketGauge from "./components/MarketGauge";
 import PriceAlertManager from "./components/PriceAlertManager";
 import MarketSentimentIndicator from "./components/MarketSentimentIndicator";
-import OrderHistory from "./components/OrderHistory";
 import PortfolioOverview from "./components/PortfolioOverview";
-
-import FuturesTrading from "./components/FuturesTrading";
-import BotTrading from "./components/BotTrading";
-import WhaleTracker from "./components/WhaleTracker";
-import BinanceCoinCatalog, { BinanceCatalogCoin } from "./components/BinanceCoinCatalog";
 import HamzaLiveMarkets from "./components/HamzaLiveMarkets";
 import CommandPerformanceDashboard from "./components/CommandPerformanceDashboard";
-import AdvancedRiskAndIntelligenceHub from "./components/AdvancedRiskAndIntelligenceHub";
+import type { BinanceCatalogCoin } from "./components/BinanceCoinCatalog";
+
+// Code-split heavy secondary tabs and modals with React.lazy to minimize initial JS bundle size
+const FuturesTrading = React.lazy(() => import("./components/FuturesTrading"));
+const BotTrading = React.lazy(() => import("./components/BotTrading"));
+const WhaleTracker = React.lazy(() => import("./components/WhaleTracker"));
+const Backtester = React.lazy(() => import("./components/Backtester"));
+const SecurityManager = React.lazy(() => import("./components/SecurityManager"));
+const AIAnalyst = React.lazy(() => import("./components/AIAnalyst"));
+const OwnerDashboard = React.lazy(() => import("./components/OwnerDashboard"));
+const OrderHistory = React.lazy(() => import("./components/OrderHistory"));
+const BinanceCoinCatalog = React.lazy(() => import("./components/BinanceCoinCatalog"));
+const AdvancedRiskAndIntelligenceHub = React.lazy(() => import("./components/AdvancedRiskAndIntelligenceHub"));
+
+const TabSuspenseFallback = () => (
+  <div className="w-full py-16 flex flex-col items-center justify-center text-slate-500 animate-pulse">
+    <div className="w-8 h-8 border-2 border-slate-800 border-t-emerald-500 rounded-full animate-spin mb-2"></div>
+    <span className="text-xs font-mono">جاري التحميل السريع...</span>
+  </div>
+);
+
 import { nativeApiFetch } from "./utils/nativeExchangeGateway";
 import {
   ProtectionSettings,
@@ -208,6 +218,8 @@ export default function App() {
   const lastCloudSyncHashRef = useRef<string>("");
   const hasHydratedFromCloudRef = useRef<boolean>(false);
   const lastAppliedCloudConfigTsRef = useRef<number>(0);
+  const lastAppliedCloudConfigVerRef = useRef<number>(0);
+  const lastAppliedCloudWsTsRef = useRef<number>(0);
   const settingsSyncMountedRef = useRef<boolean>(false);
   const pendingImmediateSyncRef = useRef<boolean>(false);
   const deviceIdRef = useRef<string>(getDeviceId());
@@ -234,10 +246,14 @@ export default function App() {
     try {
       const storedUid = localStorage.getItem("almoharif_user_uid");
       const raw = localStorage.getItem("almoharif_cached_session");
-      if (!storedUid || !raw) return null;
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.uid === storedUid) {
-        return { uid: String(parsed.uid), isOwner: parsed.isOwner === true };
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.uid) {
+          return { uid: String(parsed.uid), isOwner: parsed.isOwner === true };
+        }
+      }
+      if (storedUid) {
+        return { uid: storedUid, isOwner: false };
       }
     } catch {
       // ignore invalid session hint
@@ -250,8 +266,8 @@ export default function App() {
     if (loading) return;
     if (user) {
       const storedUid = localStorage.getItem("almoharif_user_uid");
-      if (storedUid !== user.uid) {
-        // User switched or fresh login! Clear all local preferences/API keys to start from zero
+      if (storedUid && storedUid !== user.uid) {
+        // User switched accounts! Clean up previous user specific data
         const keysToRemove = [];
         for (let i = 0; i < localStorage.length; i++) {
           const key = localStorage.key(i);
@@ -259,25 +275,15 @@ export default function App() {
             key &&
             key.startsWith("almoharif_") &&
             key !== "almoharif_user_uid" &&
-            key !== "almoharif_api_base_url"
+            key !== "almoharif_api_base_url" &&
+            key !== "almoharif_lang"
           ) {
             keysToRemove.push(key);
           }
         }
         keysToRemove.forEach((k) => localStorage.removeItem(k));
-        localStorage.setItem("almoharif_user_uid", user.uid);
-        try {
-          localStorage.setItem(
-            "almoharif_cached_session",
-            JSON.stringify({ uid: user.uid, isOwner: isPrimaryOwnerUser(user) }),
-          );
-        } catch {
-          // ignore storage quota
-        }
-        window.location.reload();
-        return;
       }
-
+      localStorage.setItem("almoharif_user_uid", user.uid);
       try {
         localStorage.setItem(
           "almoharif_cached_session",
@@ -545,6 +551,41 @@ export default function App() {
   });
 
   const [activeScannedCoin, setActiveScannedCoin] = useState<string>("");
+
+  const [fullBinanceReboundScanEnabled, setFullBinanceReboundScanEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem("almoharif_full_binance_rebound_scan");
+    return saved !== "false"; // defaults to true so radar hunts ALL Binance coins
+  });
+  const [reboundAutoEnterMinStrength, setReboundAutoEnterMinStrength] = useState<number>(() => {
+    const saved = Number(localStorage.getItem("almoharif_rebound_min_strength"));
+    return Number.isFinite(saved) && saved >= 68 && saved <= 95 ? saved : 78;
+  });
+  const [lastFullScanStats, setLastFullScanStats] = useState<{ scannedTotal: number; deepScanned: number; btcTrend: string; at: number } | null>(null);
+  const [fullScanLoading, setFullScanLoading] = useState<boolean>(false);
+  const [serverAutopilotSynced, setServerAutopilotSynced] = useState<boolean>(false);
+
+  const fullBinanceReboundScanEnabledRef = useRef<boolean>(fullBinanceReboundScanEnabled);
+  const reboundAutoEnterMinStrengthRef = useRef<number>(reboundAutoEnterMinStrength);
+  const lastFullBinanceScanRef = useRef<number>(0);
+  const manualLeverageRef = useRef<number>(1);
+
+  useEffect(() => {
+    fullBinanceReboundScanEnabledRef.current = fullBinanceReboundScanEnabled;
+    if (!supportTargetUserIdRef.current) {
+      localStorage.setItem("almoharif_full_binance_rebound_scan", String(fullBinanceReboundScanEnabled));
+    }
+  }, [fullBinanceReboundScanEnabled]);
+
+  useEffect(() => {
+    reboundAutoEnterMinStrengthRef.current = reboundAutoEnterMinStrength;
+    if (!supportTargetUserIdRef.current) {
+      localStorage.setItem("almoharif_rebound_min_strength", String(reboundAutoEnterMinStrength));
+    }
+  }, [reboundAutoEnterMinStrength]);
+
+  useEffect(() => {
+    manualLeverageRef.current = manualLeverage;
+  }, [manualLeverage]);
 
   useEffect(() => {
     if (!supportTargetUserIdRef.current) {
@@ -1315,7 +1356,7 @@ export default function App() {
       if (p.symbol) activeSymbols.add(normalizePairSym(p.symbol));
     });
     ordersRef.current.forEach((o) => {
-      if (o.status === "FILLED" && !o.isClosedScalped && o.symbol) {
+      if (o.status === "FILLED" && !o.isClosedScalped && !o.isClosing && !o.reduceOnly && o.symbol) {
         activeSymbols.add(normalizePairSym(o.symbol));
       }
     });
@@ -1327,7 +1368,7 @@ export default function App() {
     return (
       futuresPositionsRef.current.some((p) => normalizePairSym(p.symbol) === norm) ||
       ordersRef.current.some(
-        (o) => o.status === "FILLED" && !o.isClosedScalped && normalizePairSym(o.symbol) === norm
+        (o) => o.status === "FILLED" && !o.isClosedScalped && !o.isClosing && !o.reduceOnly && normalizePairSym(o.symbol) === norm
       )
     );
   };
@@ -2226,6 +2267,7 @@ export default function App() {
       isLiveTrading: isLiveTradingSetting,
       userForcedDemo,
       lang,
+      theme,
       botBuilderSettings,
       futuresManualSettings,
       spotManualSettings,
@@ -2252,6 +2294,7 @@ export default function App() {
     manualWatchlistScannerEnabled,
     isLiveTradingSetting,
     lang,
+    theme,
     tradingHorizon,
     horizonOverrides,
     protectionSettings,
@@ -2334,7 +2377,14 @@ export default function App() {
   );
 
   const applyCloudConfigToTerminal = useCallback(
-    (cfg: any, options?: { clearSecretKeys?: boolean; useDefaultsForMissing?: boolean }) => {
+    (
+      cfg: any,
+      options?: {
+        clearSecretKeys?: boolean;
+        useDefaultsForMissing?: boolean;
+        overrideApiConn?: ApiConnection;
+      },
+    ) => {
       const useDefaults = options?.useDefaultsForMissing === true;
       if (cfg && typeof cfg === "object" && Array.isArray(cfg.pairs) && cfg.pairs.length > 0) {
         const mappedPairs: MarketPair[] = cfg.pairs.map((cp: any) => {
@@ -2475,6 +2525,9 @@ export default function App() {
       if (cfg && (cfg.lang === "ar" || cfg.lang === "en")) {
         setLang(cfg.lang);
       }
+      if (cfg && (cfg.theme === "dark" || cfg.theme === "light")) {
+        setTheme(cfg.theme);
+      }
 
       // Sync Demo/Live trading mode across App & Web seamlessly
       if (cfg && (typeof cfg.userForcedDemo === "boolean" || typeof cfg.isLiveTrading === "boolean")) {
@@ -2502,7 +2555,7 @@ export default function App() {
             });
           }
         } else {
-          const conn = apiConnectionRef.current;
+          const conn = options?.overrideApiConn || apiConnectionRef.current;
           if (conn?.isConnected && conn?.apiKey && conn?.apiSecret) {
             setIsLiveTrading(true);
             setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
@@ -2572,9 +2625,15 @@ export default function App() {
   );
 
   const applyCloudWorkspaceToTerminal = useCallback(
-    (ws: any, fallbackWalletUsdt?: number, useDefaultsForMissing = false) => {
+    (
+      ws: any,
+      fallbackWalletUsdt?: number,
+      useDefaultsForMissing = false,
+      options?: { preserveNavigation?: boolean; preserveLiveBalances?: boolean },
+    ) => {
       const hasWs = ws && typeof ws === "object";
-      if (hasWs && ws.portfolio && typeof ws.portfolio === "object") {
+      if (!options?.preserveLiveBalances) {
+        if (hasWs && ws.portfolio && typeof ws.portfolio === "object") {
         setPortfolio({
           usdt: Number(ws.portfolio.usdt ?? fallbackWalletUsdt ?? 0),
           futuresUsdt: Number(ws.portfolio.futuresUsdt ?? 0),
@@ -2604,17 +2663,20 @@ export default function App() {
         futuresWalletUsdtRef.current = 0;
         setFuturesWalletUsdt(0);
       }
-
-      if (hasWs && Array.isArray(ws.orders)) {
-        setOrders(ws.orders);
-      } else if (useDefaultsForMissing) {
-        setOrders([]);
       }
 
-      if (hasWs && Array.isArray(ws.futuresPositions)) {
-        setFuturesPositions(ws.futuresPositions);
-      } else if (useDefaultsForMissing) {
-        setFuturesPositions([]);
+      if (!options?.preserveLiveBalances) {
+        if (hasWs && Array.isArray(ws.orders)) {
+          setOrders(ws.orders);
+        } else if (useDefaultsForMissing) {
+          setOrders([]);
+        }
+
+        if (hasWs && Array.isArray(ws.futuresPositions)) {
+          setFuturesPositions(ws.futuresPositions);
+        } else if (useDefaultsForMissing) {
+          setFuturesPositions([]);
+        }
       }
 
       if (hasWs && Array.isArray(ws.priceAlerts)) {
@@ -2647,7 +2709,7 @@ export default function App() {
       } else if (useDefaultsForMissing) {
         setSelectedPairIndex(0);
       }
-      if (hasWs && typeof ws.activeTab === "string" && ws.activeTab && !supportTargetUserIdRef.current) {
+      if (!options?.preserveNavigation && hasWs && typeof ws.activeTab === "string" && ws.activeTab && !supportTargetUserIdRef.current) {
         setActiveTab(ws.activeTab);
       }
     },
@@ -2910,58 +2972,117 @@ export default function App() {
         aiExplanationEn: "🛠️ Your account settings were updated and repaired by support.",
       });
     } else if (userData) {
-      // Fresh browser / device login restore: hydrate cloud credentials & workspace if localStorage doesn't have them yet
+      // Fresh browser / device login restore & clock-skew-safe real-time two-way sync
       const restoredApiKeyFlag = `almoharif_hydrated_cloud_${user.uid}`;
       const seenCfgTsKey = `almoharif_last_cloud_cfg_ts_${user.uid}`;
+      const seenCfgVerKey = `almoharif_last_cloud_cfg_ver_${user.uid}`;
       const remoteCfgTs = Number(userData?.config?.updatedAt || 0);
+      const remoteCfgVer = Number(userData?.config?.configVersion || 0);
       const remoteDeviceId = String(userData?.config?.updatedByDeviceId || "");
       const localSeenCfgTs = Math.max(
         lastAppliedCloudConfigTsRef.current,
         Number(localStorage.getItem(seenCfgTsKey) || "0"),
       );
+      const localSeenCfgVer = Math.max(
+        lastAppliedCloudConfigVerRef.current,
+        Number(localStorage.getItem(seenCfgVerKey) || "0"),
+      );
+      const hasNewerCloudVersion =
+        remoteCfgVer > localSeenCfgVer ||
+        (remoteCfgVer === 0 && remoteCfgTs > localSeenCfgTs) ||
+        (remoteDeviceId && remoteDeviceId !== deviceIdRef.current && remoteCfgTs !== localSeenCfgTs && remoteCfgTs > 0);
 
-      if (!localStorage.getItem(restoredApiKeyFlag)) {
-        localStorage.setItem(restoredApiKeyFlag, "1");
-        if (userData.config) {
-          if (remoteCfgTs > 0) {
-            lastAppliedCloudConfigTsRef.current = remoteCfgTs;
-            localStorage.setItem(seenCfgTsKey, String(remoteCfgTs));
-          }
-          applyCloudConfigToTerminal(userData.config);
-        }
-        if (userData.workspace) {
-          applyCloudWorkspaceToTerminal(userData.workspace, userData.walletUsdt, false);
-        }
-        if (userData.secureApiConnection?.apiKey && !apiConnectionRef.current.apiKey) {
-          const restoredConn = decodeSecureApiConnection(
+      const decodeLatestConn = (): ApiConnection | undefined => {
+        if (!userData.secureApiConnection) return undefined;
+        try {
+          return decodeSecureApiConnection(
             userData.secureApiConnection,
             user.uid,
             userData.config,
           );
-          setApiConnection(restoredConn);
-          if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
-            if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
-              setIsLiveTrading(true);
-              setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
-            }
+        } catch {
+          return undefined;
+        }
+      };
+
+      const markCloudCfgSeen = () => {
+        if (remoteCfgTs > 0) {
+          lastAppliedCloudConfigTsRef.current = remoteCfgTs;
+          localStorage.setItem(seenCfgTsKey, String(remoteCfgTs));
+        }
+        if (remoteCfgVer > 0) {
+          lastAppliedCloudConfigVerRef.current = remoteCfgVer;
+          localStorage.setItem(seenCfgVerKey, String(remoteCfgVer));
+        }
+      };
+
+      if (!localStorage.getItem(restoredApiKeyFlag)) {
+        localStorage.setItem(restoredApiKeyFlag, "1");
+        let restoredConn: ApiConnection | undefined;
+        if (userData.secureApiConnection?.apiKey && !apiConnectionRef.current.apiKey) {
+          restoredConn = decodeLatestConn();
+          if (restoredConn) {
+            apiConnectionRef.current = restoredConn;
+            setApiConnection(restoredConn);
+          }
+        }
+        if (userData.config) {
+          markCloudCfgSeen();
+          applyCloudConfigToTerminal(userData.config, { overrideApiConn: restoredConn });
+        }
+        if (userData.workspace) {
+          lastAppliedCloudWsTsRef.current = Number(userData.workspace.updatedAt || remoteCfgTs || Date.now());
+          applyCloudWorkspaceToTerminal(userData.workspace, userData.walletUsdt, false);
+        }
+        if (restoredConn?.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
+          const cloudForcesDemo =
+            userData.config?.userForcedDemo === true || userData.config?.isLiveTrading === false;
+          if (!cloudForcesDemo && localStorage.getItem("almoharif_user_forced_demo") !== "true") {
+            setIsLiveTrading(true);
+            setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
           }
         }
       } else if (
         userData.config &&
-        remoteCfgTs > localSeenCfgTs &&
+        hasNewerCloudVersion &&
         remoteDeviceId !== deviceIdRef.current
       ) {
         // Real-time two-way sync from another device (Mobile App <-> Web Platform)
-        lastAppliedCloudConfigTsRef.current = remoteCfgTs;
-        localStorage.setItem(seenCfgTsKey, String(remoteCfgTs));
-        // Also restore/update encrypted API keys if the other device changed them
-        if (userData.secureApiConnection) {
-          try {
-            const restoredConn = decodeSecureApiConnection(
-              userData.secureApiConnection,
-              user.uid,
-              userData.config,
-            );
+        markCloudCfgSeen();
+        const restoredConn = decodeLatestConn();
+        if (restoredConn) {
+          const cur = apiConnectionRef.current;
+          if (
+            restoredConn.apiKey !== cur.apiKey ||
+            restoredConn.apiSecret !== cur.apiSecret ||
+            restoredConn.isConnected !== cur.isConnected ||
+            restoredConn.useTestnet !== cur.useTestnet ||
+            restoredConn.exchange !== cur.exchange
+          ) {
+            apiConnectionRef.current = restoredConn;
+            setApiConnection(restoredConn);
+          }
+        }
+        applyCloudConfigToTerminal(userData.config, { overrideApiConn: restoredConn });
+        if (userData.workspace) {
+          const wsUpdatedAt = Number(userData.workspace.updatedAt || remoteCfgTs || 0);
+          if (wsUpdatedAt !== lastAppliedCloudWsTsRef.current) {
+            lastAppliedCloudWsTsRef.current = wsUpdatedAt;
+            const targetIsLive =
+              !(userData.config?.userForcedDemo === true || userData.config?.isLiveTrading === false) &&
+              Boolean((restoredConn || apiConnectionRef.current)?.isConnected);
+            applyCloudWorkspaceToTerminal(userData.workspace, userData.walletUsdt, false, {
+              preserveNavigation: true,
+              preserveLiveBalances: targetIsLive,
+            });
+          }
+        }
+      } else if (!hasHydratedFromCloudRef.current && userData.config) {
+        // First snapshot on reload: adopt cloud Demo/Live, API keys, and newer config
+        if (hasNewerCloudVersion) {
+          markCloudCfgSeen();
+          const restoredConn = decodeLatestConn();
+          if (restoredConn) {
             const cur = apiConnectionRef.current;
             if (
               restoredConn.apiKey !== cur.apiKey ||
@@ -2970,18 +3091,20 @@ export default function App() {
               restoredConn.useTestnet !== cur.useTestnet ||
               restoredConn.exchange !== cur.exchange
             ) {
+              apiConnectionRef.current = restoredConn;
               setApiConnection(restoredConn);
             }
-          } catch { /* ignore */ }
-        }
-        applyCloudConfigToTerminal(userData.config);
-      } else if (!hasHydratedFromCloudRef.current && userData.config) {
-        // First snapshot on reload: adopt cloud Demo/Live & newer config even if previously hydrated
-        const cloudUpdatedAt = Number(userData.config.updatedAt || 0);
-        if (cloudUpdatedAt > localSeenCfgTs) {
-          lastAppliedCloudConfigTsRef.current = cloudUpdatedAt;
-          localStorage.setItem(seenCfgTsKey, String(cloudUpdatedAt));
-          applyCloudConfigToTerminal(userData.config);
+          }
+          applyCloudConfigToTerminal(userData.config, { overrideApiConn: restoredConn });
+          if (userData.workspace) {
+            const targetIsLive =
+              !(userData.config?.userForcedDemo === true || userData.config?.isLiveTrading === false) &&
+              Boolean((restoredConn || apiConnectionRef.current)?.isConnected);
+            applyCloudWorkspaceToTerminal(userData.workspace, userData.walletUsdt, false, {
+              preserveNavigation: true,
+              preserveLiveBalances: targetIsLive,
+            });
+          }
         }
       }
       hasHydratedFromCloudRef.current = true;
@@ -3084,6 +3207,13 @@ export default function App() {
 
   const [settingsDirtyBump, setSettingsDirtyBump] = useState(0);
   const pairsSymbolsKey = useMemo(() => pairs.map((p) => p.symbol).join(","), [pairs]);
+  const activeBotsSyncKey = useMemo(
+    () =>
+      activeBots
+        .map((b) => `${b.id}:${b.status}:${b.symbol}:${b.type}:${b.isSmartMode ? 1 : 0}:${JSON.stringify(b.config || {})}`)
+        .join("|"),
+    [activeBots],
+  );
 
   useEffect(() => {
     const onDirty = () => {
@@ -3105,6 +3235,15 @@ export default function App() {
       } else if (ev.key === "almoharif_lang" && (ev.newValue === "ar" || ev.newValue === "en")) {
         beginApplyingCloudConfig(600);
         setLang(ev.newValue);
+      } else if (ev.key === "almoharif_theme" && (ev.newValue === "dark" || ev.newValue === "light")) {
+        beginApplyingCloudConfig(600);
+        setTheme(ev.newValue);
+      } else if (ev.key === "almoharif_manual_leverage" && ev.newValue) {
+        const nextLev = parseInt(ev.newValue, 10);
+        if (Number.isFinite(nextLev) && nextLev >= 1) {
+          beginApplyingCloudConfig(600);
+          setManualLeverage(Math.min(125, nextLev));
+        }
       } else if (ev.key === "almoharif_advisor_targets_v1") {
         emitCloudConfigApplied(null, ADVISOR_TARGET_UPDATED_EVENT);
       } else if (ev.key === PROTECTION_SETTINGS_STORAGE_KEY && ev.newValue) {
@@ -3136,6 +3275,7 @@ export default function App() {
     supportTargetUserId,
     isLiveTradingSetting,
     lang,
+    theme,
     manualLeverage,
     quickBuyAmountUsdt,
     reboundRadarTimeframe,
@@ -3147,7 +3287,7 @@ export default function App() {
     tradingHorizon,
     horizonOverrides,
     pairsSymbolsKey,
-    activeBots.length,
+    activeBotsSyncKey,
     protectionSettings,
   ]);
 
@@ -3171,18 +3311,29 @@ export default function App() {
     if (!force && nextHash === lastCloudSyncHashRef.current) return;
 
     const nowTs = Date.now();
+    const prevRemoteVer = Number(userDataRef.current?.config?.configVersion || 0);
+    const nextConfigVer = Math.max(prevRemoteVer, lastAppliedCloudConfigVerRef.current) + 1;
     const existingOwnerTs = userDataRef.current?.config?.updatedByOwnerAt;
     const existingWsOwnerTs = userDataRef.current?.workspace?.updatedByOwnerAt;
     const payloadToSave = {
       ...cfg,
       updatedAt: nowTs,
+      configVersion: nextConfigVer,
       updatedByDeviceId: deviceIdRef.current,
       ...(existingOwnerTs ? { updatedByOwnerAt: existingOwnerTs } : {}),
     };
-    const wsToSave = existingWsOwnerTs ? { ...ws, updatedByOwnerAt: existingWsOwnerTs } : ws;
+    const wsToSave = {
+      ...ws,
+      updatedAt: nowTs,
+      updatedByDeviceId: deviceIdRef.current,
+      ...(existingWsOwnerTs ? { updatedByOwnerAt: existingWsOwnerTs } : {}),
+    };
     lastAppliedCloudConfigTsRef.current = nowTs;
+    lastAppliedCloudConfigVerRef.current = nextConfigVer;
+    lastAppliedCloudWsTsRef.current = nowTs;
     try {
       localStorage.setItem(`almoharif_last_cloud_cfg_ts_${user.uid}`, String(nowTs));
+      localStorage.setItem(`almoharif_last_cloud_cfg_ver_${user.uid}`, String(nextConfigVer));
     } catch { /* ignore */ }
     updateDoc(doc(db, "users", user.uid), {
       config: payloadToSave,
@@ -5267,6 +5418,7 @@ export default function App() {
       advisorTpStep: effectiveAdvisorTpStep,
       advisorTargetSource: effectiveAdvisorSource,
       advisorHorizon: effectiveAdvisorHorizon,
+      isClosedScalped: newOrder.isClosing ? true : newOrder.isClosedScalped,
       isLive: orderStoredLive,
     };
 
@@ -5587,8 +5739,11 @@ export default function App() {
           }
         }
 
-        // Check global adaptive trailing stop when enabled and order has locked profit above activation threshold
-        if (!triggered && guardCfg.globalTrailingEnabled && !order.isClosing && !order.reduceOnly && order.price > 0) {
+        // Check global adaptive trailing stop ONLY when no explicit TP/Advisor TP1 is still pending
+        const hasPendingExplicitTp =
+          Boolean(order.advisorTp1 && (order.advisorTpStep || 1) === 1) ||
+          Boolean(order.takeProfit && order.takeProfit > 0 && !order.advisorTp1);
+        if (!triggered && guardCfg.globalTrailingEnabled && !hasPendingExplicitTp && !order.isClosing && !order.reduceOnly && order.price > 0) {
           const trackedPeak = peakPricesRef.current[order.id] ?? order.peakPrice ?? order.price;
           const trail = evaluateAdaptiveTrailingStop({
             side: order.side === "BUY" ? "BUY" : "SELL",
@@ -6188,19 +6343,31 @@ export default function App() {
       // Check active orders count to avoid spamming or over-trading
       const activeOrdersCount = ordersRef.current.filter(o => o.status === 'FILLED').length;
 
+      // Compute real live BTC market regime so altcoin scanners NEVER blindly trade against BTC
+      const btcPair = availablePairs.find((p) => p.symbol === "BTC/USDT");
+      let liveBtcTrend: "UP" | "DOWN" | "SIDEWAYS" = "SIDEWAYS";
+      if (btcPair) {
+        if ((btcPair.change24h || 0) >= 1.2) liveBtcTrend = "UP";
+        else if ((btcPair.change24h || 0) <= -1.2) liveBtcTrend = "DOWN";
+      }
+
       // Evaluate each pair using unified DecisionEngine + Support/Resistance Guard + Overbought protection
       const candidates = availablePairs.map((coin) => {
+        const hist5m = priceHistory5mRef.current[coin.symbol] || [];
         const hist15m = priceHistory15mRef.current[coin.symbol] || [];
+        const hist1h = priceHistory1hRef.current[coin.symbol] || [];
         const preInputs: EngineInputs = {
           symbol: coin.symbol,
           currentPrice: coin.currentPrice,
-          hist5m: hist15m,
+          hist5m: hist5m.length >= 2 ? hist5m : hist15m,
           hist15m,
+          hist1h,
           volume24h: coin.volume24h || 0,
           change24h: coin.change24h || 0,
           rsi: coin.rsi,
           sentimentScore: coin.sentimentScore,
-          btcTrend: 'SIDEWAYS',
+          btcTrend: liveBtcTrend,
+          horizon: tradingHorizonRef.current,
         };
         const derived = deriveMarketMetrics(preInputs);
         const fullInputs: EngineInputs = {
@@ -6214,7 +6381,16 @@ export default function App() {
         const vol = parseFloat(Math.min(Math.max(baseVol, 0.6), 18.2).toFixed(2));
 
         let suggestedSide: "BUY" | "SELL" | null = null;
-        if (decision.action !== "HOLD" && decision.score >= 78) {
+        const rbManual = detectFirstCandleRebound(fullInputs);
+        const minReqStr = Math.max(68, Math.min(95, Number(reboundAutoEnterMinStrengthRef.current) || 78));
+        if (
+          decision.action !== "HOLD" &&
+          decision.score >= 82 &&
+          rbManual.isStrongConfirmed &&
+          !rbManual.isFakeoutWarning &&
+          rbManual.strengthPct >= minReqStr &&
+          rbManual.signal === decision.action
+        ) {
           if (decision.action === "BUY" && rsi <= 58) {
             const srOk = evaluateSupportResistanceGuard(fullInputs, "BUY").passed;
             if (srOk) suggestedSide = "BUY";
@@ -6345,6 +6521,200 @@ export default function App() {
 
   const lastRadarSummaryTimeRef = useRef(0);
   // High-Speed 1-Minute & 5-Minute Quick Scalp Rebound Monitoring and Automated Entry
+  const runFullBinanceReboundHunt = async (opts: { force?: boolean; autoEnter?: boolean } = {}) => {
+    const now = Date.now();
+    const tf = reboundRadarTimeframeRef.current;
+    const minStr = reboundAutoEnterMinStrengthRef.current;
+    const openSymbols = [
+      ...ordersRef.current.filter((o) => !o.isClosing && !o.reduceOnly && !o.isClosedScalped).map((o) => o.symbol),
+      ...Object.keys(failedCoinsCooldownRef.current).filter((s) => (failedCoinsCooldownRef.current[s] || 0) > now),
+    ];
+
+    if (opts.force) setFullScanLoading(true);
+    try {
+      const resp = await fetch("/api/scanner/best-rebound", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          timeframe: tf,
+          minStrength: minStr,
+          horizon: tradingHorizonRef.current,
+          excludeSymbols: Array.from(new Set(openSymbols)),
+          leverage: Math.max(1, Math.min(50, Math.round(manualLeverageRef.current || 8))),
+          useTestnet: apiConnectionRef.current?.useTestnet === true,
+          force: opts.force === true,
+        }),
+      });
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      if (!data?.success) return null;
+
+      setLastFullScanStats({
+        scannedTotal: Number(data.scannedTotal) || 0,
+        deepScanned: Number(data.deepScanned) || 0,
+        btcTrend: String(data.btcTrend || "SIDEWAYS"),
+        at: now,
+      });
+
+      const scanHorizon = classifyOpportunityHorizon(tf, undefined, tradingHorizonRef.current);
+      const best = data.bestConfirmed;
+
+      if (best && best.isStrongConfirmed && best.strengthPct >= minStr && (best.signal === "BUY" || best.signal === "SELL")) {
+        // Ensure newly discovered Binance coin is tracked live in the watchlist/WS stream
+        handleAddPair(best.symbol);
+        setActiveScannedCoin(best.symbol);
+
+        const logMsgAr = `🎯 [صيد بينانس كامل - ${tf} • فحص ${data.scannedTotal} عملة | BTC: ${data.btcTrend}]\nأفضل عملة جاهزة للارتداد: ${best.symbol}\n📌 النوع: ${best.directionLabelAr}\n🛡️ نسبة الارتداد المؤكدة: ${best.strengthPct}% (حتى 98%)\n📊 الفوليوم: ${best.volRatio}x | RSI15: ${best.rsi15m}\n🎯 TP1: $${best.plan.tp1} | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}\n💡 النصيحة: ${best.adviceAr}`;
+        const logMsgEn = `🎯 [Full-Binance Hunt - ${tf} • Scanned ${data.scannedTotal} coins | BTC: ${data.btcTrend}]\nBest confirmed rebound: ${best.symbol}\n📌 Type: ${best.directionLabelEn}\n🛡️ Confirmed Strength: ${best.strengthPct}% (up to 98%)\n📊 Volume: ${best.volRatio}x | RSI15: ${best.rsi15m}\n🎯 TP1: $${best.plan.tp1} | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}\n💡 Advice: ${best.adviceEn}`;
+
+        let autoEntered = false;
+        if (opts.autoEnter && canTradeRef.current && getActiveTradesCount() < 3 && !hasActiveTradeOnSymbol(best.symbol)) {
+          const futuresAvail = portfolioRef.current.futuresUsdt ?? 0;
+          const futuresWalletTotal = Math.max(futuresWalletUsdtRef.current || 0, futuresAvail);
+          if (futuresAvail > 0 && futuresWalletTotal > 0) {
+            const activeCount = getActiveTradesCount();
+            const oneThird = (futuresWalletTotal / 3) * 0.985;
+            const halfSlice = (futuresWalletTotal / 2) * 0.96;
+            const singleSlice = futuresAvail * 0.94;
+            let entryAmountUsdt = parseFloat(Math.min(oneThird, futuresAvail * 0.985).toFixed(4));
+            let lev = Math.max(1, Math.min(125, Math.round(manualLeverageRef.current || 1)));
+            // Small-balance fallback matching server.ts so accounts < $2 at 8x can still place 1 valid >=$5.1 Binance order
+            if (isLiveTradingRef.current && entryAmountUsdt * lev < 5.25) {
+              if (halfSlice * lev >= 5.25 && futuresAvail >= halfSlice && activeCount < 2) {
+                entryAmountUsdt = parseFloat(Math.min(halfSlice, futuresAvail * 0.96).toFixed(4));
+              } else if (singleSlice * lev >= 5.25 && activeCount === 0) {
+                entryAmountUsdt = parseFloat(singleSlice.toFixed(4));
+              }
+            }
+            if (entryAmountUsdt > 0 && entryAmountUsdt * lev < 5.5) {
+              lev = Math.min(20, Math.ceil(5.6 / entryAmountUsdt));
+            }
+            const canNotional = !isLiveTradingRef.current || (entryAmountUsdt * lev >= 5.1);
+            const qty = entryAmountUsdt > 0 && best.price > 0
+              ? formatPrecision((entryAmountUsdt * lev) / best.price, best.symbol, best.price)
+              : 0;
+            if (!canNotional) {
+              setQuickScalpScannerLog((prev) => [{
+                id: `full-min-${now}-${Math.random()}`,
+                timestamp: now,
+                symbol: best.symbol,
+                type: "WARNING",
+                msgAr: `⚠️ تم إيجاد ارتداد قوي ${best.strengthPct}% على ${best.symbol} لكن الرصيد المتاح ($${futuresAvail.toFixed(2)}) مع الرافعة (${lev}x) أقل من الحد الأدنى لبينانس ($5.10).`,
+                msgEn: `⚠️ Strong ${best.strengthPct}% rebound on ${best.symbol}, but $${futuresAvail.toFixed(2)} at ${lev}x is below Binance's $5.10 minimum order.`,
+              }, ...prev.slice(0, 49)]);
+            }
+            if (canNotional && qty > 0) {
+              try {
+                await handleAddNewOrder({
+                  symbol: best.symbol,
+                  side: best.signal,
+                  type: "MARKET",
+                  price: best.price,
+                  amount: qty,
+                  total: parseFloat((best.price * qty).toFixed(2)),
+                  leverage: lev,
+                  originType: "BOT",
+                  isQuickBuy: true,
+                  isFutures: true,
+                  takeProfit: best.plan.tp2,
+                  stopLoss: best.plan.stopLoss,
+                  aiReasonAr: `${best.directionLabelAr} (${best.strengthPct}%) — صيد بينانس كامل`,
+                  aiReasonEn: `${best.directionLabelEn} (${best.strengthPct}%) — Full-Binance Hunt`,
+                });
+                autoEntered = true;
+                failedCoinsCooldownRef.current[best.symbol] = Date.now() + 600000; // 10m cooldown after smart entry
+              } catch (err: any) {
+                failedCoinsCooldownRef.current[best.symbol] = Date.now() + 300000;
+                setQuickScalpScannerLog((prev) => [{
+                  id: `full-err-${now}-${Math.random()}`,
+                  timestamp: now,
+                  symbol: best.symbol,
+                  type: "WARNING",
+                  msgAr: `⚠️ تم اكتشاف ارتداد قوي ${best.strengthPct}% على ${best.symbol} ولكن تم منع/إيقاف التنفيذ: ${err?.message || "تحقق من الرصيد والمستشار الذكي"}`,
+                  msgEn: `⚠️ Found strong ${best.strengthPct}% rebound on ${best.symbol}, entry skipped: ${err?.message || "check balance/advisor"}`,
+                }, ...prev.slice(0, 49)]);
+              }
+            }
+          }
+        }
+
+        setQuickScalpScannerLog((prev) => [{
+          id: `full-hit-${now}-${Math.random()}`,
+          timestamp: now,
+          symbol: best.symbol,
+          type: autoEntered ? "SUCCESS" : (best.direction === "BULLISH" ? "BUY" : "SELL"),
+          horizon: scanHorizon.id,
+          horizonLabelAr: scanHorizon.labelAr,
+          horizonLabelEn: scanHorizon.labelEn,
+          timeframe: tf,
+          msgAr: autoEntered ? `⚡ [دخول تلقائي ذكي تم بنجاح!]\n${logMsgAr}` : logMsgAr,
+          msgEn: autoEntered ? `⚡ [Smart Auto-Entry Executed!]\n${logMsgEn}` : logMsgEn,
+          price: best.price,
+          rsi5m: best.strengthPct,
+          rsi15m: best.rsi15m,
+        }, ...prev.slice(0, 49)]);
+
+        handleTriggerToast({
+          id: `full-rebound-${now}`,
+          botId: "full-binance-rebound-hunter",
+          symbol: best.symbol,
+          timestamp: now,
+          isMilestone: true,
+          horizon: scanHorizon.id,
+          horizonLabelAr: scanHorizon.labelAr,
+          horizonLabelEn: scanHorizon.labelEn,
+          timeframe: tf,
+          aiExplanationAr: autoEntered
+            ? `⚡ تم دخول ${best.signal === "BUY" ? "شراء (LONG)" : "بيع (SHORT)"} تلقائياً على ${best.symbol} — ${best.directionLabelAr} (${best.strengthPct}%) | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`
+            : `🎯 أفضل ارتداد قوي مؤكد في بينانس: ${best.symbol} — ${best.directionLabelAr} (${best.strengthPct}%)`,
+          aiExplanationEn: autoEntered
+            ? `⚡ Auto-entered ${best.signal} on ${best.symbol} — ${best.directionLabelEn} (${best.strengthPct}%) | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`
+            : `🎯 Top verified Binance rebound: ${best.symbol} — ${best.directionLabelEn} (${best.strengthPct}%)`,
+        });
+      } else if (opts.force || now - lastRadarSummaryTimeRef.current > 180000) {
+        const closest = data.closestCandidate;
+        setQuickScalpScannerLog((prev) => [{
+          id: `full-none-${now}-${Math.random()}`,
+          timestamp: now,
+          symbol: closest?.symbol || "BINANCE",
+          type: "INFO",
+          horizon: scanHorizon.id,
+          horizonLabelAr: scanHorizon.labelAr,
+          horizonLabelEn: scanHorizon.labelEn,
+          timeframe: tf,
+          msgAr: closest
+            ? `🛡️ [مسح بينانس كامل - ${data.scannedTotal} عملة | BTC: ${data.btcTrend}] لا توجد عملة وصلت لارتداد قوي مؤكد (≥${minStr}%).\nالأقرب: ${closest.symbol} — ${closest.directionLabelAr} (${closest.strengthPct}%)\n💡 تم رفض الدخول لحمايتك من الارتدادات الكاذبة.`
+            : `🛡️ [مسح بينانس كامل - ${data.scannedTotal} عملة | BTC: ${data.btcTrend}] السوق حالياً لا يعطي أي ارتداد قوي مؤكد (≥${minStr}%). يُنصح بالانتظار.`,
+          msgEn: closest
+            ? `🛡️ [Full-Binance Scan - ${data.scannedTotal} coins | BTC: ${data.btcTrend}] No coin reached confirmed rebound (≥${minStr}%).\nClosest: ${closest.symbol} — ${closest.directionLabelEn} (${closest.strengthPct}%)\n💡 Entry skipped to avoid fakeouts.`
+            : `🛡️ [Full-Binance Scan - ${data.scannedTotal} coins | BTC: ${data.btcTrend}] No strong confirmed rebound (≥${minStr}%) right now. Waiting safely.`,
+        }, ...prev.slice(0, 49)]);
+        if (opts.force) {
+          handleTriggerToast({
+            id: `full-none-toast-${now}`,
+            botId: "full-binance-rebound-hunter",
+            symbol: closest?.symbol || "BINANCE",
+            timestamp: now,
+            isVolatilityWarning: false,
+            aiExplanationAr: closest
+              ? `🛡️ فُحصت ${data.scannedTotal} عملة في بينانس — لا يوجد ارتداد مؤكد ≥${minStr}% (الأقرب ${closest.symbol} بنسبة ${closest.strengthPct}%، تم الانتظار لتفادي الفخ الكاذب).`
+              : `🛡️ فُحصت ${data.scannedTotal} عملة في بينانس — لا يوجد ارتداد قوي مؤكد حالياً.`,
+            aiExplanationEn: closest
+              ? `🛡️ Scanned ${data.scannedTotal} Binance coins — none confirmed ≥${minStr}% (closest ${closest.symbol} at ${closest.strengthPct}%).`
+              : `🛡️ Scanned ${data.scannedTotal} Binance coins — no strong confirmed rebound right now.`,
+          });
+        }
+        lastRadarSummaryTimeRef.current = now;
+      }
+
+      return data;
+    } catch {
+      return null;
+    } finally {
+      if (opts.force) setFullScanLoading(false);
+    }
+  };
+
   const isScanningRef = useRef(false);
   useEffect(() => {
     if (!quickScalpScannerEnabled) return;
@@ -6359,12 +6729,23 @@ export default function App() {
         isScanningRef.current = false;
         return;
       }
+
+      // When Full-Binance mode is active, hunt ALL Binance USDT Futures every ~45 seconds for verified rebounds up to 98%
+      if (fullBinanceReboundScanEnabledRef.current && now - lastFullBinanceScanRef.current > 45000) {
+        lastFullBinanceScanRef.current = now;
+        await runFullBinanceReboundHunt({ autoEnter: true });
+      }
       
       const logsToBatch: any[] = [];
       
-      // Periodic "Best Opportunity" summary for the Radar log (every 3 minutes)
+      // Periodic "Best Opportunity" summary for the Radar log (every 3 minutes) — uses strict anti-fakeout rebound engine
       const currentTimeframe = reboundRadarTimeframeRef.current;
       if (now - lastRadarSummaryTimeRef.current > 180000) {
+        const btcPairRadarSum = availablePairs.find((p) => p.symbol === "BTC/USDT");
+        const btcTrendSum: "UP" | "DOWN" | "SIDEWAYS" = btcPairRadarSum
+          ? ((btcPairRadarSum.change24h || 0) >= 1.2 ? "UP" : (btcPairRadarSum.change24h || 0) <= -1.2 ? "DOWN" : "SIDEWAYS")
+          : "SIDEWAYS";
+
         const bestCandidate = availablePairs.reduce((best, coin) => {
           let hist = priceHistory5mRef.current[coin.symbol] || [];
           if (currentTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
@@ -6375,54 +6756,50 @@ export default function App() {
           if (currentTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
           if (currentTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
           if (currentTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
-          
-          if (hist.length < 2) return best;
-          const pCurrent = coin.currentPrice;
-          const pMin = Math.min(...hist.map(h => h.price));
-          const pMax = Math.max(...hist.map(h => h.price));
-          
-          const bullishScore = pMin > 0 ? (pCurrent - pMin) / pMin : 0;
-          const bearishScore = pMax > 0 ? (pMax - pCurrent) / pMax : 0;
-          
-          const currentScore = Math.max(bullishScore, bearishScore);
-          const currentType = bullishScore > bearishScore ? "BULLISH" : "BEARISH";
-          
-          let confidence = 45 + (currentScore * 4000);
-          if (coin.rsi) {
-            const rsiWeight = currentType === "BULLISH" 
-              ? Math.max(0, (50 - coin.rsi) * 0.8) 
-              : Math.max(0, (coin.rsi - 50) * 0.8);
-            confidence += rsiWeight;
-          } else {
-            confidence += 15;
-          }
-          const finalConfidence = Math.min(98, Math.max(35, Math.floor(confidence)));
 
-          if (!best || currentScore > best.score) {
-            return { symbol: coin.symbol, score: currentScore, type: currentType, confidence: finalConfidence };
+          const hist15m = priceHistory15mRef.current[coin.symbol] || [];
+          const hist1h = priceHistory1hRef.current[coin.symbol] || [];
+          if (hist.length < 6 && hist15m.length < 6) return best;
+
+          const rb = detectFirstCandleRebound({
+            symbol: coin.symbol,
+            currentPrice: coin.currentPrice,
+            hist5m: hist.length >= 6 ? hist : hist15m,
+            hist15m,
+            hist1h,
+            volume24h: coin.volume24h,
+            change24h: coin.change24h,
+            rsi: coin.rsi,
+            btcTrend: btcTrendSum,
+            horizon: tradingHorizonRef.current,
+          });
+          if (rb.quality === "NONE" && rb.strengthPct <= 0) return best;
+
+          const rankScore = rb.isStrongConfirmed ? rb.strengthPct + 100 : rb.strengthPct;
+          if (!best || rankScore > best.rankScore) {
+            return { symbol: coin.symbol, rb, rankScore };
           }
           return best;
-        }, null as any);
+        }, null as { symbol: string; rb: ReturnType<typeof detectFirstCandleRebound>; rankScore: number } | null);
 
         if (bestCandidate) {
-          const typeAr = bestCandidate.type === "BULLISH" ? "صعودي (ارتداد من القاع)" : "هبوطي (ارتداد من القمة)";
-          const typeEn = bestCandidate.type === "BULLISH" ? "Bullish (Rebound from Bottom)" : "Bearish (Rejection from Top)";
+          const { rb } = bestCandidate;
           const radarHorizon = classifyOpportunityHorizon(currentTimeframe, undefined, tradingHorizonRef.current);
-          
-          logsToBatch.push({
-            id: `radar-sum-${now}`,
-            timestamp: now,
-            symbol: bestCandidate.symbol,
-            type: "INFO",
-            horizon: radarHorizon.id,
-            horizonLabelAr: radarHorizon.labelAr,
-            horizonLabelEn: radarHorizon.labelEn,
-            timeframe: currentTimeframe,
-            msgAr: `🔎 [رادار الارتداد - ${currentTimeframe} • ${radarHorizon.labelAr}] أفضل فرصة حالية: ${bestCandidate.symbol}\n⏳ المدى: ${radarHorizon.labelAr}\n📈 الاتجاه: ${typeAr}\n🛡️ الثقة: ${bestCandidate.confidence}%`,
-            msgEn: `🔎 [Rebound Radar - ${currentTimeframe} • ${radarHorizon.labelEn}] Best current candidate: ${bestCandidate.symbol}\n⏳ Horizon: ${radarHorizon.labelEn}\n📈 Direction: ${typeEn}\n🛡️ Confidence: ${bestCandidate.confidence}%`
-          });
-          
-          if (bestCandidate.confidence > 55) {
+
+          if (rb.isStrongConfirmed) {
+            logsToBatch.push({
+              id: `radar-sum-${now}`,
+              timestamp: now,
+              symbol: bestCandidate.symbol,
+              type: rb.direction === "BULLISH" ? "BUY" : "SELL",
+              horizon: radarHorizon.id,
+              horizonLabelAr: radarHorizon.labelAr,
+              horizonLabelEn: radarHorizon.labelEn,
+              timeframe: currentTimeframe,
+              msgAr: `✅ [رادار الارتداد - ${currentTimeframe} • ${radarHorizon.labelAr}] ارتداد حقيقي ومؤكد: ${bestCandidate.symbol}\n📌 النوع: ${rb.directionLabelAr}\n🛡️ نسبة القوة: ${rb.strengthPct}%\n💡 النصيحة: ${rb.adviceAr}`,
+              msgEn: `✅ [Rebound Radar - ${currentTimeframe} • ${radarHorizon.labelEn}] Strong Confirmed Rebound: ${bestCandidate.symbol}\n📌 Type: ${rb.directionLabelEn}\n🛡️ Strength: ${rb.strengthPct}%\n💡 Advice: ${rb.adviceEn}`
+            });
+
             handleTriggerToast({
               id: Date.now().toString(),
               botId: "rebound-radar",
@@ -6433,17 +6810,40 @@ export default function App() {
               horizonLabelAr: radarHorizon.labelAr,
               horizonLabelEn: radarHorizon.labelEn,
               timeframe: currentTimeframe,
-              aiExplanationAr: `🔎 [رادار الارتدادات • ${radarHorizon.labelAr} (${currentTimeframe})] أفضل فرصة: ${bestCandidate.symbol} (${typeAr}) بثقة ${bestCandidate.confidence}%`,
-              aiExplanationEn: `🔎 [Rebound Radar • ${radarHorizon.labelEn} (${currentTimeframe})] Best opportunity: ${bestCandidate.symbol} (${typeEn}) with ${bestCandidate.confidence}% confidence`,
+              aiExplanationAr: `✅ [${radarHorizon.labelAr}] ${bestCandidate.symbol}: ${rb.directionLabelAr} (${rb.strengthPct}%) — ${rb.adviceAr}`,
+              aiExplanationEn: `✅ [${radarHorizon.labelEn}] ${bestCandidate.symbol}: ${rb.directionLabelEn} (${rb.strengthPct}%) — ${rb.adviceEn}`,
+            });
+          } else {
+            logsToBatch.push({
+              id: `radar-sum-${now}`,
+              timestamp: now,
+              symbol: bestCandidate.symbol,
+              type: "INFO",
+              horizon: radarHorizon.id,
+              horizonLabelAr: radarHorizon.labelAr,
+              horizonLabelEn: radarHorizon.labelEn,
+              timeframe: currentTimeframe,
+              msgAr: `🛡️ [رادار الارتداد - ${currentTimeframe}] لا يوجد ارتداد قوي ومؤكد حالياً (تم رفض الارتدادات الكاذبة).\nالأقرب: ${bestCandidate.symbol} — ${rb.directionLabelAr} (${rb.strengthPct}%)\n💡 النصيحة: ${rb.adviceAr}`,
+              msgEn: `🛡️ [Rebound Radar - ${currentTimeframe}] No strong confirmed rebound right now (weak/fake bounces filtered).\nClosest: ${bestCandidate.symbol} — ${rb.directionLabelEn} (${rb.strengthPct}%)\n💡 Advice: ${rb.adviceEn}`
             });
           }
-          
+
           lastRadarSummaryTimeRef.current = now;
         }
       }
 
       let currentActiveCount = getActiveTradesCount();
       if (currentActiveCount >= 3) {
+        isScanningRef.current = false;
+        return;
+      }
+
+      // When Full-Binance Rebound Hunter is enabled, NEVER fall through to the local watchlist loop
+      // so weak/unconfirmed rebounds (e.g. 54%) can NEVER hijack an entry slot!
+      if (fullBinanceReboundScanEnabledRef.current) {
+        if (logsToBatch.length > 0) {
+          setQuickScalpScannerLog((prev) => [...logsToBatch, ...prev.slice(0, 49)]);
+        }
         isScanningRef.current = false;
         return;
       }
@@ -6461,16 +6861,27 @@ export default function App() {
         if (currentTimeframe === "1w") selectedHist = priceHistory1wRef.current[coin.symbol] || [];
         
         const hist15m = priceHistory15mRef.current[coin.symbol] || [];
+        const hist1h = priceHistory1hRef.current[coin.symbol] || [];
         if (selectedHist.length < 2 && hist15m.length < 2) continue;
+
+        const btcPairRadar = availablePairs.find((p) => p.symbol === "BTC/USDT");
+        let liveBtcTrendRadar: "UP" | "DOWN" | "SIDEWAYS" = "SIDEWAYS";
+        if (btcPairRadar) {
+          if ((btcPairRadar.change24h || 0) >= 1.2) liveBtcTrendRadar = "UP";
+          else if ((btcPairRadar.change24h || 0) <= -1.2) liveBtcTrendRadar = "DOWN";
+        }
 
         const preInputs: EngineInputs = {
           symbol: coin.symbol,
           currentPrice: coin.currentPrice,
           hist5m: selectedHist.length >= 2 ? selectedHist : hist15m,
           hist15m,
+          hist1h,
           volume24h: coin.volume24h,
           change24h: coin.change24h,
           rsi: coin.rsi,
+          btcTrend: liveBtcTrendRadar,
+          horizon: tradingHorizonRef.current,
           btcCorrelation: 0.8,
         };
         const derived = deriveMarketMetrics(preInputs);
@@ -6480,9 +6891,13 @@ export default function App() {
           whaleActivity: derived.whaleActivity,
         };
 
+        const rbCheck = detectFirstCandleRebound(inputs);
+        const minRadarStr = Math.max(68, Math.min(95, Number(reboundAutoEnterMinStrengthRef.current) || 78));
+        if (!rbCheck.isStrongConfirmed || rbCheck.isFakeoutWarning || rbCheck.strengthPct < minRadarStr) continue;
+
         const decision = evaluateTradeDecision(inputs);
 
-        if (decision.score < 70 || decision.action === 'HOLD') continue;
+        if (decision.score < 78 || decision.action === 'HOLD' || rbCheck.signal !== decision.action) continue;
         
         const nowMs = Date.now();
         const lastFail = failedCoinsCooldownRef.current[coin.symbol] || 0;
@@ -6501,7 +6916,7 @@ export default function App() {
         let entryAmountUsdt = parseFloat(Math.min((futuresWalletTotal / 3) * 0.985, futuresAvail * 0.985).toFixed(4));
         if (entryAmountUsdt <= 0) continue;
 
-        let lev = Math.max(10, manualLeverage || 10);
+        let lev = Math.max(1, Math.min(125, Math.round(manualLeverage || 1)));
         if (entryAmountUsdt * lev < 5.5) {
           lev = Math.min(20, Math.ceil(5.6 / entryAmountUsdt));
         }
@@ -6639,6 +7054,93 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     };
   }, [quickScalpScannerEnabled, reboundRadarTimeframe]);
 
+  // Always-mounted 24/7 Server Autopilot Sync:
+  // Keeps full-Binance rebound scanning, live entries, TP/SL/trailing & Telegram alerts running
+  // on the server even when the user switches tabs, closes the browser, or exits the mobile app.
+  // Never sends enabled:false from here so an active FuturesTrading algo session stays untouched.
+  useEffect(() => {
+    const canRunOnServer =
+      quickScalpScannerEnabled &&
+      isLiveTrading &&
+      apiConnection?.isConnected &&
+      Boolean(apiConnection?.apiKey) &&
+      Boolean(apiConnection?.apiSecret);
+
+    if (!canRunOnServer) {
+      setServerAutopilotSynced(false);
+      return;
+    }
+
+    let cancelled = false;
+    const syncRadarToServer = async () => {
+      try {
+        const res = await fetch("/api/autopilot/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled: true,
+            apiKey: apiConnection.apiKey,
+            apiSecret: apiConnection.apiSecret,
+            useTestnet: apiConnection.useTestnet === true,
+            exchange: apiConnection.exchange || "Binance",
+            leverage: Math.max(1, Math.min(125, Math.round(manualLeverage || 8))),
+            algoAutoSearchPair: fullBinanceReboundScanEnabled,
+            fullBinanceReboundScan: fullBinanceReboundScanEnabled,
+            reboundMinStrength: reboundAutoEnterMinStrength,
+            reboundTimeframe: reboundRadarTimeframe,
+            tradingHorizon,
+            horizonOverrides,
+            activeSymbol: activePair?.symbol || "BTC/USDT",
+            symbols: pairsRef.current.map((p) => p.symbol),
+            telegramBotToken: apiConnection.telegramBotToken || "",
+            telegramChatId: apiConnection.telegramChatId || "",
+          }),
+        });
+        if (!cancelled && res.ok) {
+          const data = await res.json();
+          setServerAutopilotSynced(Boolean(data?.active));
+        } else if (!cancelled) {
+          setServerAutopilotSynced(false);
+        }
+      } catch {
+        if (!cancelled) setServerAutopilotSynced(false);
+      }
+    };
+
+    syncRadarToServer();
+    const hb = setInterval(syncRadarToServer, 60000);
+    const onOnline = () => { void syncRadarToServer(); };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") void syncRadarToServer();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      cancelled = true;
+      clearInterval(hb);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    quickScalpScannerEnabled,
+    isLiveTrading,
+    apiConnection?.isConnected,
+    apiConnection?.apiKey,
+    apiConnection?.apiSecret,
+    apiConnection?.useTestnet,
+    apiConnection?.exchange,
+    apiConnection?.telegramBotToken,
+    apiConnection?.telegramChatId,
+    manualLeverage,
+    fullBinanceReboundScanEnabled,
+    reboundAutoEnterMinStrength,
+    reboundRadarTimeframe,
+    tradingHorizon,
+    horizonOverrides,
+    activePair?.symbol,
+  ]);
+
   // Calculate and simulate offline elapsed time profits automatically
   // Heartbeat to save online time every 5 seconds
   useEffect(() => {
@@ -6719,14 +7221,24 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     </div>
   );
 
-  if ((loading && !hasWarmCachedSession) || isTransitioningSession) {
+  const [authResolveTimedOut, setAuthResolveTimedOut] = useState<boolean>(false);
+  useEffect(() => {
+    if (loading && !hasWarmCachedSession) {
+      const t = setTimeout(() => {
+        setAuthResolveTimedOut(true);
+      }, 1000);
+      return () => clearTimeout(t);
+    }
+  }, [loading, hasWarmCachedSession]);
+
+  if (((loading && !hasWarmCachedSession) || isTransitioningSession) && !authResolveTimedOut) {
     return (
-      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center">
-        <div className="w-12 h-12 border-4 border-slate-800 border-t-emerald-500 rounded-full animate-spin mb-4"></div>
-        <p className="text-slate-400 font-bold">
+      <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
+        <div className="w-10 h-10 border-4 border-slate-800 border-t-emerald-500 rounded-full animate-spin mb-3"></div>
+        <p className="text-slate-400 font-bold text-xs tracking-wide">
           {lang === "ar"
-            ? "جاري تهيئة المساحة الآمنة..."
-            : "Initializing Secure Environment..."}
+            ? "جاري فتح منصة التداول..."
+            : "Opening Trading Terminal..."}
         </p>
       </div>
     );
@@ -7466,6 +7978,30 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
                 {/* Control Toggle Switch */}
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setFullBinanceReboundScanEnabled((prev) => !prev)}
+                    className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center gap-1.5 ${
+                      fullBinanceReboundScanEnabled
+                        ? "bg-indigo-500/20 text-indigo-300 border-indigo-500/50 shadow-sm shadow-indigo-500/10"
+                        : "bg-slate-900 text-slate-400 border-slate-700 hover:border-slate-600"
+                    }`}
+                    title={lang === "ar" ? "تفعيل مسح كل عملات بينانس لاختيار أقوى ارتداد مؤكد والدخول التلقائي" : "Scan ALL Binance USDT Futures for strongest confirmed rebound"}
+                  >
+                    <span>{lang === "ar" ? (fullBinanceReboundScanEnabled ? "بينانس كامل ✓" : "قائمة المراقبة") : (fullBinanceReboundScanEnabled ? "All Binance ✓" : "Watchlist")}</span>
+                  </button>
+                  <select
+                    value={reboundAutoEnterMinStrength}
+                    onChange={(e) => setReboundAutoEnterMinStrength(Number(e.target.value))}
+                    className="bg-slate-900 border border-slate-700 text-emerald-300 text-xs rounded-lg px-2 py-1.5 outline-none font-mono font-bold cursor-pointer hover:border-slate-600 transition"
+                    title={lang === "ar" ? "الحد الأدنى لنسبة قوة الارتداد المؤكد للدخول التلقائي (حتى 98%)" : "Minimum confirmed rebound strength % for auto-entry (up to 98%)"}
+                  >
+                    <option value={72}>≥72%</option>
+                    <option value={75}>≥75%</option>
+                    <option value={78}>≥78%</option>
+                    <option value={82}>≥82%</option>
+                    <option value={88}>≥88%</option>
+                  </select>
                   <select
                     value={reboundRadarTimeframe}
                     onChange={(e) => setReboundRadarTimeframe(e.target.value as any)}
@@ -7483,10 +8019,20 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   </select>
                   <button
                     type="button"
+                    disabled={fullScanLoading}
                     onClick={async () => {
+                      if (fullBinanceReboundScanEnabled) {
+                        await runFullBinanceReboundHunt({ force: true, autoEnter: false });
+                        return;
+                      }
                       if (reboundRadarTimeframe === "1d" || reboundRadarTimeframe === "1w") {
                         await hydrateMacroKlines(reboundRadarTimeframe);
                       }
+                      const btcPairScan = pairs.find((p) => p.symbol === "BTC/USDT");
+                      const btcTrendScan: "UP" | "DOWN" | "SIDEWAYS" = btcPairScan
+                        ? ((btcPairScan.change24h || 0) >= 1.2 ? "UP" : (btcPairScan.change24h || 0) <= -1.2 ? "DOWN" : "SIDEWAYS")
+                        : "SIDEWAYS";
+
                       const bestCoin = pairs.reduce((best, coin) => {
                         let hist = priceHistory5mRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
@@ -7497,73 +8043,84 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                         if (reboundRadarTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
                         if (reboundRadarTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
-                        
-                        if (hist.length < 2) return best;
-                        const pCurrent = coin.currentPrice;
-                        const pMin = Math.min(...hist.map(h => h.price));
-                        const pMax = Math.max(...hist.map(h => h.price));
-                        
-                        // Bullish rebound: Current price moved up from minimum
-                        const bullishScore = pMin > 0 ? (pCurrent - pMin) / pMin : 0;
-                        // Bearish rebound (rejection): Current price moved down from maximum
-                        const bearishScore = pMax > 0 ? (pMax - pCurrent) / pMax : 0;
-                        
-                        const currentScore = Math.max(bullishScore, bearishScore);
-                        const currentType = bullishScore > bearishScore ? "BULLISH" : "BEARISH";
-                        
-                        // Heuristic confidence: Dynamic base + Price movement + RSI Alignment
-                        let confidence = 45 + (currentScore * 4000); 
-                        if (coin.rsi) {
-                          // Bonus for RSI alignment: 
-                          // Bullish + Low RSI = High Bonus | Bearish + High RSI = High Bonus
-                          const rsiWeight = currentType === "BULLISH" 
-                            ? Math.max(0, (50 - coin.rsi) * 0.8) 
-                            : Math.max(0, (coin.rsi - 50) * 0.8);
-                          confidence += rsiWeight;
-                        } else {
-                          confidence += 15;
-                        }
-                        
-                        const finalConfidence = Math.min(98, Math.max(35, Math.floor(confidence)));
 
-                        if (!best || currentScore > best.score) {
-                          return { symbol: coin.symbol, score: currentScore, type: currentType, confidence: finalConfidence };
+                        const hist15m = priceHistory15mRef.current[coin.symbol] || [];
+                        const hist1h = priceHistory1hRef.current[coin.symbol] || [];
+                        if (hist.length < 6 && hist15m.length < 6) return best;
+
+                        const rb = detectFirstCandleRebound({
+                          symbol: coin.symbol,
+                          currentPrice: coin.currentPrice,
+                          hist5m: hist.length >= 6 ? hist : hist15m,
+                          hist15m,
+                          hist1h,
+                          volume24h: coin.volume24h,
+                          change24h: coin.change24h,
+                          rsi: coin.rsi,
+                          btcTrend: btcTrendScan,
+                          horizon: tradingHorizonRef.current,
+                        });
+                        if (rb.quality === "NONE" && rb.strengthPct <= 0) return best;
+
+                        const rankScore = rb.isStrongConfirmed ? rb.strengthPct + 100 : rb.strengthPct;
+                        if (!best || rankScore > best.rankScore) {
+                          return { symbol: coin.symbol, rb, rankScore };
                         }
                         return best;
-                      }, null as { symbol: string, score: number, type: string, confidence: number } | null);
+                      }, null as { symbol: string; rb: ReturnType<typeof detectFirstCandleRebound>; rankScore: number } | null);
 
+                      const now = Date.now();
+                      const scanHorizon = classifyOpportunityHorizon(reboundRadarTimeframe, undefined, tradingHorizonRef.current);
                       if (bestCoin) {
-                        const now = Date.now();
-                        const typeAr = bestCoin.type === "BULLISH" ? "صعودي (ارتداد من القاع)" : "هبوطي (ارتداد من القمة)";
-                        const typeEn = bestCoin.type === "BULLISH" ? "Bullish (Rebound from Bottom)" : "Bearish (Rejection from Top)";
-                        const scanHorizon = classifyOpportunityHorizon(reboundRadarTimeframe, undefined, tradingHorizonRef.current);
-                        
+                        const { rb } = bestCoin;
+                        const isConfirmed = rb.isStrongConfirmed;
                         setQuickScalpScannerLog(prev => [{
                           id: `log-${now}-${Math.random()}`,
                           timestamp: now,
                           symbol: bestCoin.symbol,
-                          type: "INFO",
+                          type: isConfirmed ? (rb.direction === "BULLISH" ? "BUY" : "SELL") : "INFO",
                           horizon: scanHorizon.id,
                           horizonLabelAr: scanHorizon.labelAr,
                           horizonLabelEn: scanHorizon.labelEn,
                           timeframe: reboundRadarTimeframe,
-                          msgAr: `🔎 [أفضل فرصة - ${reboundRadarTimeframe} • ${scanHorizon.labelAr}] تم العثور على ${bestCoin.symbol} كأفضل مرشح!\n⏳ المدى الزمني: ${scanHorizon.labelAr}\n📈 نوع الارتداد: ${typeAr}\n🛡️ نسبة الثقة: ${bestCoin.confidence}%`,
-                          msgEn: `🔎 [Best Opportunity - ${reboundRadarTimeframe} • ${scanHorizon.labelEn}] ${bestCoin.symbol} identified as best candidate!\n⏳ Horizon: ${scanHorizon.labelEn}\n📈 Rebound Type: ${typeEn}\n🛡️ Confidence: ${bestCoin.confidence}%`
+                          msgAr: isConfirmed
+                            ? `✅ [ارتداد قوي ومؤكد - ${reboundRadarTimeframe} • ${scanHorizon.labelAr}] ${bestCoin.symbol}\n📌 النوع: ${rb.directionLabelAr}\n🛡️ نسبة الارتداد/القوة: ${rb.strengthPct}%\n💡 النصيحة: ${rb.adviceAr}`
+                            : `🛡️ [فحص صارم - ${reboundRadarTimeframe}] لا يوجد ارتداد حقيقي قوي ومؤكد حالياً (تم رفض الارتدادات الكاذبة).\nالأقرب: ${bestCoin.symbol} — ${rb.directionLabelAr} (${rb.strengthPct}%)\n💡 النصيحة: ${rb.adviceAr}`,
+                          msgEn: isConfirmed
+                            ? `✅ [Confirmed Rebound - ${reboundRadarTimeframe} • ${scanHorizon.labelEn}] ${bestCoin.symbol}\n📌 Type: ${rb.directionLabelEn}\n🛡️ Rebound Strength: ${rb.strengthPct}%\n💡 Advice: ${rb.adviceEn}`
+                            : `🛡️ [Strict Scan - ${reboundRadarTimeframe}] No strong confirmed rebound right now (weak/fake bounces filtered).\nClosest: ${bestCoin.symbol} — ${rb.directionLabelEn} (${rb.strengthPct}%)\n💡 Advice: ${rb.adviceEn}`
                         }, ...prev]);
-                        
+
                         handleTriggerToast({
                           id: Date.now().toString(),
                           botId: "rebound-radar",
                           symbol: bestCoin.symbol,
                           timestamp: Date.now(),
-                          isMilestone: true,
+                          isMilestone: isConfirmed,
                           horizon: scanHorizon.id,
                           horizonLabelAr: scanHorizon.labelAr,
                           horizonLabelEn: scanHorizon.labelEn,
                           timeframe: reboundRadarTimeframe,
-                          aiExplanationAr: `🔎 [رادار الارتدادات • ${scanHorizon.labelAr} (${reboundRadarTimeframe})] أفضل فرصة: ${bestCoin.symbol} (${typeAr}) بثقة ${bestCoin.confidence}%`,
-                          aiExplanationEn: `🔎 [Rebound Radar • ${scanHorizon.labelEn} (${reboundRadarTimeframe})] Best opportunity: ${bestCoin.symbol} (${typeEn}) with ${bestCoin.confidence}% confidence`,
+                          aiExplanationAr: isConfirmed
+                            ? `✅ ${bestCoin.symbol}: ${rb.directionLabelAr} (${rb.strengthPct}%) — ${rb.adviceAr}`
+                            : `🛡️ لا يوجد ارتداد قوي مؤكد — الأقرب ${bestCoin.symbol} (${rb.directionLabelAr} ${rb.strengthPct}%)، يُنصح بالانتظار`,
+                          aiExplanationEn: isConfirmed
+                            ? `✅ ${bestCoin.symbol}: ${rb.directionLabelEn} (${rb.strengthPct}%) — ${rb.adviceEn}`
+                            : `🛡️ No confirmed rebound — closest ${bestCoin.symbol} (${rb.directionLabelEn} ${rb.strengthPct}%), stay patient`,
                         });
+                      } else {
+                        setQuickScalpScannerLog(prev => [{
+                          id: `log-${now}-${Math.random()}`,
+                          timestamp: now,
+                          symbol: "MARKET",
+                          type: "INFO",
+                          horizon: scanHorizon.id,
+                          horizonLabelAr: scanHorizon.labelAr,
+                          horizonLabelEn: scanHorizon.labelEn,
+                          timeframe: reboundRadarTimeframe,
+                          msgAr: `🛡️ [فحص صارم - ${reboundRadarTimeframe}] السوق عرضي ولا يوجد أي ارتداد صعودي أو هبوطي قوي ومؤكد حالياً. يُنصح بعدم الدخول العشوائي.`,
+                          msgEn: `🛡️ [Strict Scan - ${reboundRadarTimeframe}] No strong confirmed bullish or bearish rebound right now. Avoid random entries.`
+                        }, ...prev]);
                       }
                     }}
                     className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-500/10 text-amber-400 border border-amber-500/30 hover:bg-amber-500/15 cursor-pointer flex items-center gap-1.5 transition"
@@ -7630,26 +8187,77 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                     {quickScalpScannerEnabled ? (
                       <>
                         <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-ping"></span>
-                        {lang === "ar" ? "كافة العملات" : "Scanning All"}
+                        {fullBinanceReboundScanEnabled
+                          ? (lang === "ar"
+                              ? `بينانس كامل${lastFullScanStats ? ` (${lastFullScanStats.scannedTotal} عملة)` : ""}`
+                              : `All Binance${lastFullScanStats ? ` (${lastFullScanStats.scannedTotal})` : ""}`)
+                          : (lang === "ar" ? "قائمة المراقبة" : "Watchlist")}
                       </>
-                    ) : "---"}
+                    ) : (
+                      lastFullScanStats
+                        ? (lang === "ar" ? `${lastFullScanStats.scannedTotal} عملة (آخر مسح)` : `${lastFullScanStats.scannedTotal} scanned`)
+                        : "---"
+                    )}
                   </span>
                 </div>
                 <div className="flex flex-col justify-center border-t md:border-t-0 md:border-l border-slate-800/60 md:pl-3">
-                  <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">{lang === "ar" ? "حالة المستشعر:" : "SENSOR STATE:"}</span>
+                  <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">{lang === "ar" ? "شرط الدخول التلقائي:" : "AUTO-ENTRY GATE:"}</span>
                   <span className={`text-xs font-bold font-mono ${quickScalpScannerEnabled ? "text-emerald-400" : "text-slate-500"}`}>
-                    {quickScalpScannerEnabled 
-                      ? (lang === "ar" ? "🟢 يبحث عن بوادر ارتداد" : "🟢 SEEKING BOUNCE SIGNALS") 
+                    {quickScalpScannerEnabled
+                      ? (lang === "ar" ? `🟢 مؤكد ${reboundAutoEnterMinStrength}%–98%` : `🟢 Confirmed ${reboundAutoEnterMinStrength}%–98%`)
                       : (lang === "ar" ? "💤 خامل" : "💤 SLEEPING")}
                   </span>
                 </div>
                 <div className="flex flex-col justify-center border-t md:border-t-0 md:border-l border-slate-800/60 md:pl-3">
                   <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">{lang === "ar" ? "فريمات المسح:" : "SCAN FRAMES:"}</span>
                   <span className="text-[11px] font-bold text-indigo-400 font-mono">
-                    ⏱️ {reboundRadarTimeframe} / 15m
+                    ⏱️ {reboundRadarTimeframe} / 15m / 1h {lastFullScanStats ? `• BTC:${lastFullScanStats.btcTrend}` : ""}
                   </span>
                 </div>
               </div>
+
+              {/* 24/7 Server Background Execution Status */}
+              {quickScalpScannerEnabled && (
+                <div
+                  className={`flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-[10px] font-bold ${
+                    isLiveTrading && apiConnection?.isConnected && serverAutopilotSynced
+                      ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                      : isLiveTrading && apiConnection?.isConnected
+                        ? "bg-sky-500/10 border-sky-500/30 text-sky-300"
+                        : "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isLiveTrading && apiConnection?.isConnected && serverAutopilotSynced
+                          ? "bg-emerald-400 animate-pulse"
+                          : isLiveTrading && apiConnection?.isConnected
+                            ? "bg-sky-400 animate-pulse"
+                            : "bg-amber-400"
+                      }`}
+                    />
+                    {isLiveTrading && apiConnection?.isConnected && serverAutopilotSynced
+                      ? (lang === "ar"
+                          ? "☁️ 24/7 على السيرفر نشط — يبقى شغالاً ومرتبطاً بالنت حتى لو أغلقت الصفحة أو خرجت من التطبيق"
+                          : "☁️ 24/7 Server Active — keeps scanning, trading & alerting even after closing the app")
+                      : isLiveTrading && apiConnection?.isConnected
+                        ? (lang === "ar"
+                            ? "⏳ جاري تفعيل المزامنة السحابية 24/7 مع السيرفر..."
+                            : "⏳ Syncing 24/7 background engine with server...")
+                        : (lang === "ar"
+                            ? "⚠️ وضع تجريبي/غير مربوط: يعمل أثناء فتح الصفحة فقط. اربط API وفعّل الحقيقي للعمل 24/7 بالخلفية"
+                            : "⚠️ Demo/unlinked: runs while open. Link API & enable Live mode for 24/7 server execution")}
+                  </span>
+                  {isLiveTrading && apiConnection?.isConnected && serverAutopilotSynced && (
+                    <span className="text-[9px] font-mono text-emerald-400/90">
+                      {apiConnection?.telegramBotToken && apiConnection?.telegramChatId
+                        ? (lang === "ar" ? "تنبيهات تيليجرام ✓" : "Telegram Alerts ✓")
+                        : (lang === "ar" ? "محفوظ ومشفر ✓" : "Encrypted ✓")}
+                    </span>
+                  )}
+                </div>
+              )}
 
               {/* Glowing Console Realtime Log Stream */}
               <div className="flex flex-col gap-1.5">
@@ -8148,209 +8756,213 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
         {/* Tab route triggers switcher */}
         <div className="transition-all duration-305">
-          {activeTab === "dashboard" && (
-            <>
-              <CommandPerformanceDashboard
-                lang={lang}
-                isLiveTrading={isLiveTrading}
-                hasApiKeys={hasValidApiConnection}
-                hasTelegramConfig={Boolean(apiConnection.telegramBotToken && apiConnection.telegramChatId)}
-                totalEquityUsdt={totalEquityUsdt}
-                spotUsdt={Number(portfolio.usdt) || 0}
-                futuresUsdt={futuresPrimaryBalance}
-                activeBotsCount={activeBots.filter((b) => b.status === "RUNNING").length}
-                openPositionsCount={futuresPositions.length}
-                metrics={performanceMetrics}
-                protection={protectionSettings}
-                onUpdateProtection={handleUpdateProtection}
-                onEmergencyPauseAll={handleEmergencyPauseAll}
-                onResetCircuitBreaker={handleResetCircuitBreaker}
-                onSendTestWhaleTelegram={handleSendTestWhaleTelegram}
-                onOpenSecurityTab={() => setActiveTab("security")}
-                onToggleLiveTrading={handleToggleLiveTrading}
-              />
-              <AdvancedRiskAndIntelligenceHub
-                lang={lang}
-                protection={protectionSettings}
-                onUpdateProtection={handleUpdateProtection}
-                futuresPositions={futuresPositions}
-                pairs={pairs}
-                totalEquityUsdt={totalEquityUsdt}
-                onEmergencyPauseAll={handleEmergencyPauseAll}
-                onResetCircuitBreaker={handleResetCircuitBreaker}
-                onOpenSecurityTab={() => setActiveTab("security")}
-              />
-              <HamzaLiveMarkets
-                lang={lang}
-                pairs={pairs}
-                onAddPair={handleAddPair}
-                onRemovePair={handleRemovePairBySymbol}
-              />
-            </>
-          )}
+          <React.Suspense fallback={<TabSuspenseFallback />}>
+            {activeTab === "dashboard" && (
+              <>
+                <CommandPerformanceDashboard
+                  lang={lang}
+                  isLiveTrading={isLiveTrading}
+                  hasApiKeys={hasValidApiConnection}
+                  hasTelegramConfig={Boolean(apiConnection.telegramBotToken && apiConnection.telegramChatId)}
+                  totalEquityUsdt={totalEquityUsdt}
+                  spotUsdt={Number(portfolio.usdt) || 0}
+                  futuresUsdt={futuresPrimaryBalance}
+                  activeBotsCount={activeBots.filter((b) => b.status === "RUNNING").length}
+                  openPositionsCount={futuresPositions.length}
+                  metrics={performanceMetrics}
+                  protection={protectionSettings}
+                  onUpdateProtection={handleUpdateProtection}
+                  onEmergencyPauseAll={handleEmergencyPauseAll}
+                  onResetCircuitBreaker={handleResetCircuitBreaker}
+                  onSendTestWhaleTelegram={handleSendTestWhaleTelegram}
+                  onOpenSecurityTab={() => setActiveTab("security")}
+                  onToggleLiveTrading={handleToggleLiveTrading}
+                />
+                <AdvancedRiskAndIntelligenceHub
+                  lang={lang}
+                  protection={protectionSettings}
+                  onUpdateProtection={handleUpdateProtection}
+                  futuresPositions={futuresPositions}
+                  pairs={pairs}
+                  totalEquityUsdt={totalEquityUsdt}
+                  onEmergencyPauseAll={handleEmergencyPauseAll}
+                  onResetCircuitBreaker={handleResetCircuitBreaker}
+                  onOpenSecurityTab={() => setActiveTab("security")}
+                />
+                <HamzaLiveMarkets
+                  lang={lang}
+                  pairs={pairs}
+                  onAddPair={handleAddPair}
+                  onRemovePair={handleRemovePairBySymbol}
+                />
+              </>
+            )}
 
-          {activeTab === "owner" && isOwner && (
-            <OwnerDashboard
-              lang={lang}
-              onEnterSubscriberAccount={handleEnterSubscriberAccount}
-              activeSupportUserId={supportTargetUserId}
-            />
-          )}
+            {activeTab === "owner" && isOwner && (
+              <OwnerDashboard
+                lang={lang}
+                onEnterSubscriberAccount={handleEnterSubscriberAccount}
+                activeSupportUserId={supportTargetUserId}
+              />
+            )}
 
-          <div className={activeTab === "futures" ? "block" : "hidden"}>
-            {!canTrade ? (
-              renderTradingSuspended()
-            ) : (
-              <FuturesTrading
+            <div className={activeTab === "futures" ? "block" : "hidden"}>
+              {!canTrade ? (
+                renderTradingSuspended()
+              ) : (
+                <FuturesTrading
+                  lang={lang}
+                  activePair={activePair}
+                  allPairs={pairs}
+                  portfolio={portfolio}
+                  positions={futuresPositions}
+                  setPositions={setFuturesPositions}
+                  onUpdatePortfolio={handleFuturesUpdatePortfolio}
+                  onSyncFuturesBalances={handleSyncFuturesBalances}
+                  onTriggerToast={handleTriggerToast}
+                  apiConnection={apiConnection}
+                  isLiveTrading={isLiveTrading}
+                  futuresApiError={futuresApiError}
+                  setFuturesApiError={handleSetFuturesApiError}
+                  priceHistory15m={priceHistory15mRef.current}
+                  activeBots={activeBots}
+                  onCreateBot={handleCreateBot}
+                  onDeleteBot={handleDeleteBot}
+                  onToggleStatus={handleToggleBotStatus}
+                  onResumeAllBots={handleResumeAllBots}
+                  onUpdateBotConfig={handleUpdateBotConfig}
+                  onSelectPair={handleSelectPairBySymbol}
+                  tradingHorizon={tradingHorizon}
+                  onChangeTradingHorizon={setTradingHorizon}
+                  horizonOverrides={horizonOverrides}
+                  onChangeHorizonOverrides={setHorizonOverrides}
+                  manualLeverage={manualLeverage}
+                  onChangeManualLeverage={setManualLeverage}
+                />
+              )}
+            </div>
+
+            
+            <div className={activeTab === "spot" ? "space-y-6 block" : "hidden"}>
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <div className="lg:col-span-2">
+                  <InteractiveChart lang={lang} activePair={activePair} />
+                </div>
+                <div className="lg:col-span-1 flex flex-col gap-6">
+                  <MarketGauge lang={lang} activePair={activePair} />
+                  <PriceAlertManager
+                    lang={lang}
+                    activePair={activePair}
+                    priceAlerts={priceAlerts}
+                    onAddAlert={handleAddPriceAlert}
+                    onDeleteAlert={handleDeletePriceAlert}
+                  />
+                  <MarketSentimentIndicator lang={lang} activePair={activePair} />
+                </div>
+              </div>
+              {!canTrade ? (
+                renderTradingSuspended()
+              ) : (
+                <SpotTrading
+                  lang={lang}
+                  activePair={activePair.symbol}
+                  pairs={pairs}
+                  onSubmitOrder={handleAddNewOrder}
+                  orders={orders}
+                  portfolio={portfolio}
+                />
+              )}
+            </div>
+
+            <div className={activeTab === "bots" ? "space-y-6 block" : "hidden"}>
+              <BotTrading
                 lang={lang}
                 activePair={activePair}
-                allPairs={pairs}
-                portfolio={portfolio}
-                positions={futuresPositions}
-                setPositions={setFuturesPositions}
-                onUpdatePortfolio={handleFuturesUpdatePortfolio}
-                onSyncFuturesBalances={handleSyncFuturesBalances}
-                onTriggerToast={handleTriggerToast}
-                apiConnection={apiConnection}
-                isLiveTrading={isLiveTrading}
-                futuresApiError={futuresApiError}
-                setFuturesApiError={handleSetFuturesApiError}
-                priceHistory15m={priceHistory15mRef.current}
                 activeBots={activeBots}
                 onCreateBot={handleCreateBot}
                 onDeleteBot={handleDeleteBot}
                 onToggleStatus={handleToggleBotStatus}
                 onResumeAllBots={handleResumeAllBots}
-                onUpdateBotConfig={handleUpdateBotConfig}
-                onSelectPair={handleSelectPairBySymbol}
-                tradingHorizon={tradingHorizon}
-                onChangeTradingHorizon={setTradingHorizon}
-                horizonOverrides={horizonOverrides}
-                onChangeHorizonOverrides={setHorizonOverrides}
-              />
-            )}
-          </div>
-
-          
-          <div className={activeTab === "spot" ? "space-y-6 block" : "hidden"}>
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-              <div className="lg:col-span-2">
-                <InteractiveChart lang={lang} activePair={activePair} />
-              </div>
-              <div className="lg:col-span-1 flex flex-col gap-6">
-                <MarketGauge lang={lang} activePair={activePair} />
-                <PriceAlertManager
-                  lang={lang}
-                  activePair={activePair}
-                  priceAlerts={priceAlerts}
-                  onAddAlert={handleAddPriceAlert}
-                  onDeleteAlert={handleDeletePriceAlert}
-                />
-                <MarketSentimentIndicator lang={lang} activePair={activePair} />
-              </div>
-            </div>
-            {!canTrade ? (
-              renderTradingSuspended()
-            ) : (
-              <SpotTrading
-                lang={lang}
-                activePair={activePair.symbol}
-                pairs={pairs}
-                onSubmitOrder={handleAddNewOrder}
-                orders={orders}
                 portfolio={portfolio}
+                onUpdateBotConfig={handleUpdateBotConfig}
+                pairs={pairs}
+                isLiveTrading={isLiveTrading}
+                isVisible={activeTab === "bots"}
+              />
+            </div>
+            {activeTab === "backtest" && (<Backtester lang={lang} activePair={activePair} />)}
+
+            {activeTab === "history" && (
+              <OrderHistory
+                lang={lang}
+                connection={apiConnection}
+                isLiveTrading={isLiveTrading}
+                localOrders={orders}
+                supportTargetUserId={supportTargetUserId}
               />
             )}
-          </div>
 
-          <div className={activeTab === "bots" ? "space-y-6 block" : "hidden"}>
-            <BotTrading
-              lang={lang}
-              activePair={activePair}
-              activeBots={activeBots}
-              onCreateBot={handleCreateBot}
-              onDeleteBot={handleDeleteBot}
-              onToggleStatus={handleToggleBotStatus}
-              onResumeAllBots={handleResumeAllBots}
-              portfolio={portfolio}
-              onUpdateBotConfig={handleUpdateBotConfig}
-              pairs={pairs}
-              isLiveTrading={isLiveTrading}
-              isVisible={activeTab === "bots"}
-            />
-          </div>
-{activeTab === "backtest" && (<Backtester lang={lang} activePair={activePair} />)}
+            {activeTab === "notifications" && (
+              <NotificationCenter
+                lang={lang}
+                notificationsHistory={notificationsHistory}
+                onClearNotifications={handleClearNotificationsHistory}
+              />
+            )}
 
-          {activeTab === "history" && (
-            <OrderHistory
-              lang={lang}
-              connection={apiConnection}
-              isLiveTrading={isLiveTrading}
-              localOrders={orders}
-              supportTargetUserId={supportTargetUserId}
-            />
-          )}
-
-          {activeTab === "notifications" && (
-            <NotificationCenter
-              lang={lang}
-              notificationsHistory={notificationsHistory}
-              onClearNotifications={handleClearNotificationsHistory}
-            />
-          )}
-
-          {activeTab === "security" && (
-            <SecurityManager
-              lang={lang}
-              connection={apiConnection}
-              onUpdateConnection={(conn) => {
-                if (conn.isConnected === false) {
-                  fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
-                }
-                setApiConnection((prev) => ({ ...prev, ...conn }));
-                if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
-                  if (!supportTargetUserIdRef.current) {
-                    localStorage.setItem("almoharif_user_forced_demo", "false");
-                    localStorage.setItem("almoharif_is_live_trading", "true");
+            {activeTab === "security" && (
+              <SecurityManager
+                lang={lang}
+                connection={apiConnection}
+                onUpdateConnection={(conn) => {
+                  if (conn.isConnected === false) {
+                    fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
                   }
-                  setIsLiveTrading(true);
-                  pendingImmediateSyncRef.current = true;
-                  setSettingsDirtyBump((n) => n + 1);
-                  setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
-                } else if (conn.isConnected === false) {
-                  pendingImmediateSyncRef.current = true;
-                  setSettingsDirtyBump((n) => n + 1);
-                }
-              }}
-              userData={effectiveUserData}
-              supportTargetUserId={supportTargetUserId}
-              isLiveTrading={isLiveTrading}
-              onToggleLiveTrading={handleToggleLiveTrading}
-            />
-          )}
+                  setApiConnection((prev) => ({ ...prev, ...conn }));
+                  if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
+                    if (!supportTargetUserIdRef.current) {
+                      localStorage.setItem("almoharif_user_forced_demo", "false");
+                      localStorage.setItem("almoharif_is_live_trading", "true");
+                    }
+                    setIsLiveTrading(true);
+                    pendingImmediateSyncRef.current = true;
+                    setSettingsDirtyBump((n) => n + 1);
+                    setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
+                  } else if (conn.isConnected === false) {
+                    pendingImmediateSyncRef.current = true;
+                    setSettingsDirtyBump((n) => n + 1);
+                  }
+                }}
+                userData={effectiveUserData}
+                supportTargetUserId={supportTargetUserId}
+                isLiveTrading={isLiveTrading}
+                onToggleLiveTrading={handleToggleLiveTrading}
+              />
+            )}
 
-          {activeTab === "ai" && (
-            <AIAnalyst
-              lang={lang}
-              activeBots={activeBots}
-              allPairs={pairs}
-              tradingHorizon={tradingHorizon}
-              horizonOverrides={horizonOverrides}
-            />
-          )}
+            {activeTab === "ai" && (
+              <AIAnalyst
+                lang={lang}
+                activeBots={activeBots}
+                allPairs={pairs}
+                tradingHorizon={tradingHorizon}
+                horizonOverrides={horizonOverrides}
+              />
+            )}
 
-          
-          <div className={activeTab === "whales" ? "block" : "hidden"}>
-            <WhaleTracker
-              lang={lang}
-              pairs={pairs}
-              isVisible={activeTab === "whales"}
-              tradingHorizon={tradingHorizon}
-              whaleTradingEnabled={whaleTradingEnabled}
-              onWhaleSignal={handleWhaleSignal}
-              onOpenCoinTab={handleOpenSymbolFromWhale}
-            />
-          </div>
+            
+            <div className={activeTab === "whales" ? "block" : "hidden"}>
+              <WhaleTracker
+                lang={lang}
+                pairs={pairs}
+                isVisible={activeTab === "whales"}
+                tradingHorizon={tradingHorizon}
+                whaleTradingEnabled={whaleTradingEnabled}
+                onWhaleSignal={handleWhaleSignal}
+                onOpenCoinTab={handleOpenSymbolFromWhale}
+              />
+            </div>
+          </React.Suspense>
         </div>
       </main>
 
@@ -8467,12 +9079,14 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                       ? "🌐 جميع عملات بينانس المباشرة (فوري وعقود آجلة):"
                       : "🌐 Live Binance USDT Pairs (Spot & Futures):"}
                   </span>
-                  <BinanceCoinCatalog
-                    lang={lang}
-                    searchQuery={addCoinSearchQuery}
-                    existingPairs={pairs}
-                    onAddCoin={handleAddCatalogCoin}
-                  />
+                  <React.Suspense fallback={<div className="p-4 text-center text-xs text-slate-500">جاري تحميل العملات...</div>}>
+                    <BinanceCoinCatalog
+                      lang={lang}
+                      searchQuery={addCoinSearchQuery}
+                      existingPairs={pairs}
+                      onAddCoin={handleAddCatalogCoin}
+                    />
+                  </React.Suspense>
                 </div>
 
                 {/* Currently managed coins list */}

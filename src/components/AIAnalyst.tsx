@@ -640,8 +640,8 @@ export default function AIAnalyst({
             type="button"
             onClick={() => {
               const reportPrompt = lang === 'ar'
-                ? `أعطني رداً مختصراً وشفافاً جداً عن زوج ${inspectedPair.symbol} (السعر: $${inspectedPair.currentPrice.toLocaleString()}) على مدى (${activeHorizonProfile.labelAr} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) كلام مختصر عن العملة، 2) هل بترتد أم لا؟ (مؤكد/مبدئي)، 3) على أي مدى الارتداد (قصير/متوسط/طويل)، 4) نطاق الدخول والأهداف TP1/TP2/TP3 ووقف الخسارة SL.`
-                : `Give a concise, transparent summary for ${inspectedPair.symbol} (Price: $${inspectedPair.currentPrice.toLocaleString()}) on (${activeHorizonProfile.labelEn} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) brief coin snapshot, 2) will it rebound? (confirmed/preliminary), 3) rebound horizon (short/medium/long), 4) entry zone, TP1/TP2/TP3, and SL.`;
+                ? `أعطني فحصاً مختصراً وصارماً ضد الارتدادات الكاذبة لزوج ${inspectedPair.symbol} (السعر: $${inspectedPair.currentPrice.toLocaleString()}) على مدى (${activeHorizonProfile.labelAr} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) ملخص سريع للسعر واتجاه البيتكوين، 2) هل يوجد ارتداد حقيقي قوي ومؤكد؟ وحدد نوعه بدقة (ارتداد صعودي / ارتداد هبوطي / لا يوجد أو ضعيف كاذب لا تدخل)، 3) نسبة الارتداد والقوة (%)، 4) ماذا أفعل الآن؟ (نصيحة عملية واضحة)، 5) نطاق الدخول والأهداف TP1/TP2/TP3 ووقف الخسارة SL.`
+                : `Give a strict, concise anti-fakeout check for ${inspectedPair.symbol} (Price: $${inspectedPair.currentPrice.toLocaleString()}) on (${activeHorizonProfile.labelEn} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) brief snapshot & BTC trend, 2) is there a strong confirmed rebound? specify exact type (bullish rebound / bearish rejection / none or weak fakeout — stay out), 3) rebound strength (%), 4) exact actionable advice on what to do now, 5) entry zone, TP1/TP2/TP3, and SL.`;
               handleSubmitMessage(reportPrompt);
             }}
             disabled={loading}

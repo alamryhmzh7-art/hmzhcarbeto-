@@ -1,12 +1,19 @@
 import React from 'react';
 import { FuturesPosition } from '../types';
-import { X, TrendingUp, TrendingDown, Cpu, Sparkles, Target, ShieldCheck, BarChart2 } from 'lucide-react';
+import { X, TrendingUp, TrendingDown, Cpu, Sparkles, Target, ShieldCheck, BarChart2, AlertTriangle } from 'lucide-react';
 
 interface ActivePositionsListProps {
   positions: FuturesPosition[];
   onClosePosition: (id: string) => void;
   onSelectSymbol?: (symbol: string, currentPrice?: number) => void;
   lang: 'ar' | 'en';
+}
+
+function formatPriceSmart(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '0.00';
+  if (price >= 100) return price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (price >= 1) return price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+  return price.toLocaleString(undefined, { minimumFractionDigits: 4, maximumFractionDigits: 6 });
 }
 
 export default function ActivePositionsList({ positions, onClosePosition, onSelectSymbol, lang }: ActivePositionsListProps) {
@@ -22,7 +29,23 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
     <div className="space-y-2" id="active-positions-list">
       {positions.map((p) => {
         const isPositive = p.unrealizedPnl >= 0;
-        
+
+        // Liquidation price (live from Binance or exact fallback formula matching FuturesTrading.tsx)
+        const hasLiveLiq = Number.isFinite(p.liquidationPrice) && p.liquidationPrice > 0;
+        const safeLev = Math.max(1, Number(p.leverage) || 1);
+        const safetyBuffer = 0.005;
+        const computedLiq = p.side === 'LONG'
+          ? Math.max(0, p.entryPrice * (1 - 1 / safeLev + safetyBuffer))
+          : p.entryPrice * (1 + 1 / safeLev - safetyBuffer);
+        const liqPrice = hasLiveLiq ? p.liquidationPrice : computedLiq;
+        const liqDistPct = p.currentPrice > 0
+          ? (p.side === 'LONG'
+            ? ((p.currentPrice - liqPrice) / p.currentPrice) * 100
+            : ((liqPrice - p.currentPrice) / p.currentPrice) * 100)
+          : 100;
+        const isLiqCritical = liqDistPct <= 5;
+        const isLiqWarning = !isLiqCritical && liqDistPct <= 12;
+
         // Smart Trailing Calculation
         const isSmart = p.isSmartTrailing && p.activationPrice;
         const isActivated = isSmart && (p.side === 'LONG' ? p.currentPrice >= p.activationPrice! : p.currentPrice <= p.activationPrice!);
@@ -36,10 +59,15 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
         }
 
         return (
-          <div key={p.id} className="bg-slate-900 border border-slate-700 p-3 rounded-lg flex flex-col gap-3">
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="flex items-center gap-2">
+          <div
+            key={p.id}
+            className={`bg-slate-900 border p-3 rounded-lg flex flex-col gap-3 transition-colors ${
+              isLiqCritical ? 'border-rose-500/70 shadow-sm shadow-rose-950/60' : 'border-slate-700'
+            }`}
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center flex-wrap gap-2">
                   <button
                     type="button"
                     onClick={() => onSelectSymbol?.(p.symbol, p.currentPrice)}
@@ -49,7 +77,7 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                     <span className="group-hover:underline underline-offset-4">{p.symbol}</span>
                     <BarChart2 className="w-3.5 h-3.5 text-slate-400 group-hover:text-[#f0b90b] transition-colors" />
                   </button>
-                  <span className={`text-[9px] px-1.5 rounded ${p.side === 'LONG' ? 'bg-emerald-900/50 text-emerald-300' : 'bg-rose-900/50 text-rose-300'}`}>
+                  <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${p.side === 'LONG' ? 'bg-emerald-900/50 text-emerald-300' : 'bg-rose-900/50 text-rose-300'}`}>
                     {p.side} {p.leverage}x
                   </span>
                   {p.isSmartTrailing && (
@@ -58,17 +86,56 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                       AI
                     </span>
                   )}
+                  <span
+                    className={`inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded border font-mono font-bold ${
+                      isLiqCritical
+                        ? 'bg-rose-950/80 border-rose-500/70 text-rose-300 animate-pulse'
+                        : isLiqWarning
+                        ? 'bg-amber-950/60 border-amber-500/50 text-amber-300'
+                        : 'bg-slate-950/70 border-slate-700 text-amber-300'
+                    }`}
+                    title={
+                      lang === 'ar'
+                        ? hasLiveLiq
+                          ? 'سعر التصفية المباشر من بينانس'
+                          : 'سعر التصفية التقديري محسوب من سعر الدخول والرافعة'
+                        : hasLiveLiq
+                        ? 'Live Binance liquidation price'
+                        : 'Estimated liquidation price from entry & leverage'
+                    }
+                  >
+                    {isLiqCritical && <AlertTriangle className="w-2.5 h-2.5 text-rose-400" />}
+                    <span>{lang === 'ar' ? 'التصفية:' : 'Liq:'}</span>
+                    <span>${formatPriceSmart(liqPrice)}</span>
+                    <span className="text-[8px] opacity-80">
+                      ({Math.max(0, liqDistPct).toFixed(1)}%{!hasLiveLiq ? (lang === 'ar' ? ' تقديري' : ' est') : ''})
+                    </span>
+                  </span>
                 </div>
-                <div className="text-[10px] text-slate-400 flex flex-col gap-0.5 mt-1">
-                  <div>{lang === 'ar' ? 'سعر الدخول:' : 'Entry:'} ${p.entryPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}</div>
-                  <div className="text-slate-500">
-                    {p.id.startsWith('pos-live-') ? (lang === 'ar' ? 'السعر (Mark):' : 'Mark Price:') : (lang === 'ar' ? 'السعر:' : 'Price:')} 
-                    ${p.currentPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 6 })}
+                <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-0.5 mt-1.5 font-mono">
+                  <div>
+                    <span className="text-slate-500">{lang === 'ar' ? 'الدخول:' : 'Entry:'}</span> ${formatPriceSmart(p.entryPrice)}
                   </div>
+                  <div className="text-slate-400">
+                    <span className="text-slate-500">
+                      {p.id.startsWith('pos-live-') ? (lang === 'ar' ? 'Mark:' : 'Mark:') : (lang === 'ar' ? 'الحالي:' : 'Price:')}{' '}
+                    </span>
+                    ${formatPriceSmart(p.currentPrice)}
+                  </div>
+                  {p.takeProfit && p.takeProfit > 0 ? (
+                    <div className="text-emerald-400/90">
+                      <span className="text-emerald-600">TP:</span> ${formatPriceSmart(p.takeProfit)}
+                    </div>
+                  ) : null}
+                  {p.stopLoss && p.stopLoss > 0 ? (
+                    <div className="text-rose-400/90">
+                      <span className="text-rose-600">SL:</span> ${formatPriceSmart(p.stopLoss)}
+                    </div>
+                  ) : null}
                 </div>
               </div>
               
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-3 shrink-0">
                 <div className="text-right">
                   <div className={`flex items-center justify-end gap-1 font-mono text-xs font-bold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {isPositive ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}

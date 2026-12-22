@@ -99,6 +99,9 @@ export function deriveMarketMetrics(inputs: EngineInputs): {
   };
 }
 
+export type ReboundDirection = 'BULLISH' | 'BEARISH' | 'NONE';
+export type ReboundQuality = 'CONFIRMED_STRONG' | 'WEAK_FAKEOUT' | 'LATE' | 'NONE';
+
 export interface FirstCandleReboundResult {
   signal: 'BUY' | 'SELL' | 'NONE';
   isFirstCandle: boolean;
@@ -108,6 +111,17 @@ export interface FirstCandleReboundResult {
   bounceFromLowPct: number;
   dropFromHighPct: number;
   reason: string | null;
+  direction: ReboundDirection;
+  quality: ReboundQuality;
+  strengthPct: number;
+  isStrongConfirmed: boolean;
+  isFakeoutWarning: boolean;
+  directionLabelAr: string;
+  directionLabelEn: string;
+  verdictAr: string;
+  verdictEn: string;
+  adviceAr: string;
+  adviceEn: string;
 }
 
 interface NormalizedBar {
@@ -119,8 +133,10 @@ interface NormalizedBar {
 }
 
 /**
- * Detects whether the market is currently printing the VERY FIRST bounce/rejection candle
- * after a pullback/rally (for instant early entry) vs already 3+ candles late into a move.
+ * Strict rebound & rejection detector with anti-fakeout filtering.
+ * Marks a move as `isFirstCandle: true` / `isStrongConfirmed: true` ONLY when
+ * price action, candle anatomy, volume (when available), RSI zone, structure (S/R),
+ * and BTC/1H alignment confirm a genuine strong rebound rather than a micro-bounce trap.
  */
 export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleReboundResult {
   const empty: FirstCandleReboundResult = {
@@ -132,6 +148,17 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
     bounceFromLowPct: 0,
     dropFromHighPct: 0,
     reason: null,
+    direction: 'NONE',
+    quality: 'NONE',
+    strengthPct: 0,
+    isStrongConfirmed: false,
+    isFakeoutWarning: false,
+    directionLabelAr: 'لا يوجد ارتداد واضح',
+    directionLabelEn: 'No clear rebound',
+    verdictAr: 'لا يوجد ارتداد حقيقي حالياً — الحركة غير حاسمة',
+    verdictEn: 'No confirmed rebound right now — price action is indecisive',
+    adviceAr: 'انتظر تكوّن شمعة ارتداد واضحة مع سيولة أعلى ودعم/مقاومة متماسك قبل الدخول.',
+    adviceEn: 'Wait for a decisive reversal candle with stronger volume at a clean support/resistance level before entering.',
   };
 
   const pCurrent = inputs.currentPrice;
@@ -166,7 +193,6 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
 
   if (bars.length < 6) return empty;
 
-  // Update the active/latest bar with the live tick price
   const lastIdx = bars.length - 1;
   const curr: NormalizedBar = {
     ...bars[lastIdx],
@@ -177,7 +203,6 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
   const closed = bars.slice(0, lastIdx);
   const prev = closed[closed.length - 1];
 
-  // Count consecutive directional closed candles immediately preceding current bar
   let consecGreenClosed = 0;
   for (let i = closed.length - 1; i >= 0; i--) {
     const c = closed[i];
@@ -206,13 +231,11 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
   const bounceFromLowPct = swingLow > 0 ? ((pCurrent - swingLow) / swingLow) * 100 : 0;
   const dropFromHighPct = swingHigh > 0 ? ((swingHigh - pCurrent) / swingHigh) * 100 : 0;
 
-  // Check if current move is already late (2+ consecutive candles or already moved > 0.75%)
-  const currIsGreen = curr.close > curr.open || curr.close > prev.close * 1.0001;
-  const currIsRed = curr.close < curr.open || curr.close < prev.close * 0.9999;
-  const isLateBuy = consecGreenClosed >= 2 && currIsGreen || bounceFromLowPct > 0.75;
-  const isLateSell = consecRedClosed >= 2 && currIsRed || dropFromHighPct > 0.75;
+  const currIsGreen = curr.close > curr.open || curr.close > prev.close * 1.0002;
+  const currIsRed = curr.close < curr.open || curr.close < prev.close * 0.9998;
+  const isLateBuy = (consecGreenClosed >= 2 && currIsGreen) || bounceFromLowPct > 1.25;
+  const isLateSell = (consecRedClosed >= 2 && currIsRed) || dropFromHighPct > 1.25;
 
-  // Prior pullback / rally context
   const last4Closed = closed.slice(-4);
   const redInLast4 = last4Closed.filter((c) => c.close <= c.open).length;
   const greenInLast4 = last4Closed.filter((c) => c.close >= c.open).length;
@@ -223,28 +246,253 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
   const closeCloses = bars.map((b) => b.close);
   const localRsi = calculateWilderRsi(closeCloses, 14) ?? rsi;
 
-  const candleRange = curr.high - curr.low;
+  // Volume confirmation: avoid false fakeout rejection on brand-new unclosed candles
+  // (e.g. 30s into a 5m bar, curr.volume is ~0.05x of a completed candle!).
+  const prevClosedBars = closed.slice(0, -1);
+  const volSample = closed.slice(-10).map((b) => b.volume).filter((v) => v > 0);
+  const avgVol = volSample.length >= 3 ? volSample.reduce((s, v) => s + v, 0) / volSample.length : 0;
+  const prevVolSample = prevClosedBars.slice(-10).map((b) => b.volume).filter((v) => v > 0);
+  const prevAvgVol = prevVolSample.length >= 3 ? prevVolSample.reduce((s, v) => s + v, 0) / prevVolSample.length : avgVol;
+  const liveVolRatio = avgVol > 0 && curr.volume > 0 ? curr.volume / avgVol : 1;
+  const prevVolRatio = prevAvgVol > 0 && prev.volume > 0 ? prev.volume / prevAvgVol : 1;
+
+  // Detect if current live bar is still early/forming (tiny volume & hasn't broken back)
+  const currIsStillForming = avgVol > 0 && curr.volume < avgVol * 0.65;
+  const effectiveVolRatio = currIsStillForming ? Math.max(liveVolRatio, prevVolRatio) : liveVolRatio;
+  const hasVolumeData = (avgVol > 0 && curr.volume > 0) || (prevAvgVol > 0 && prev.volume > 0);
+  const volRatio = effectiveVolRatio;
+
+  // Higher-timeframe 1H alignment
+  let h1Trend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
+  const h1Closes = (inputs.hist1h || []).map((b) => Number(b.price)).filter((p) => Number.isFinite(p) && p > 0);
+  if (h1Closes.length >= 12) {
+    const ema9_1h = calculateEma(h1Closes, 9);
+    const ema21_1h = calculateEma(h1Closes, Math.min(21, h1Closes.length));
+    if (ema9_1h && ema21_1h) {
+      if (pCurrent > ema9_1h && ema9_1h >= ema21_1h) h1Trend = 'UP';
+      else if (pCurrent < ema9_1h && ema9_1h <= ema21_1h) h1Trend = 'DOWN';
+    }
+  }
+
+  // Structural S/R guards
+  const srBuy = evaluateSupportResistanceGuard(inputs, 'BUY');
+  const srSell = evaluateSupportResistanceGuard(inputs, 'SELL');
+
+  // Candle anatomy — inspect live bar AND, when live bar is still forming, also the just-closed bar
+  const candleRange = Math.max(0, curr.high - curr.low);
+  const bodySize = Math.abs(curr.close - curr.open);
+  const bodyRatio = candleRange > 0 ? bodySize / candleRange : 0;
   const lowerWick = Math.min(curr.open, curr.close) - curr.low;
   const upperWick = curr.high - Math.max(curr.open, curr.close);
-  const isHammerRebound =
-    candleRange > 0 &&
-    lowerWick >= candleRange * 0.45 &&
-    curr.close >= curr.low + candleRange * 0.60;
-  const isShootingStarReject =
-    candleRange > 0 &&
-    upperWick >= candleRange * 0.45 &&
-    curr.close <= curr.high - candleRange * 0.60;
+  const lowerWickRatio = candleRange > 0 ? lowerWick / candleRange : 0;
+  const upperWickRatio = candleRange > 0 ? upperWick / candleRange : 0;
 
-  // FIRST-CANDLE BULLISH BOUNCE:
-  // Strict check: must be the very first candle turning up from low (bounce 0.05%..0.75%), NOT late, and not chasing an exhausted move.
-  if (
+  const prevPrev = closed.length >= 2 ? closed[closed.length - 2] : prev;
+  const prevRange = Math.max(0, prev.high - prev.low);
+  const prevBody = Math.abs(prev.close - prev.open);
+  const prevBodyRatio = prevRange > 0 ? prevBody / prevRange : 0;
+  const prevLowerWickRatio = prevRange > 0 ? (Math.min(prev.open, prev.close) - prev.low) / prevRange : 0;
+  const prevUpperWickRatio = prevRange > 0 ? (prev.high - Math.max(prev.open, prev.close)) / prevRange : 0;
+
+  const prevHeldBull = curr.close >= prev.open + prevBody * 0.25 && curr.close >= prev.low + prevRange * 0.50;
+  const prevHeldBear = curr.close <= prev.open - prevBody * 0.25 && curr.close <= prev.high - prevRange * 0.50;
+
+  const prevStrongBullBody =
+    currIsStillForming &&
+    prevHeldBull &&
+    prev.close > prev.open &&
+    prev.close > prevPrev.close * 1.0005 &&
+    prevBodyRatio >= 0.40;
+  const prevStrongHammer =
+    currIsStillForming &&
+    prevHeldBull &&
+    prevRange > 0 &&
+    prevLowerWickRatio >= 0.50 &&
+    prev.close >= prev.low + prevRange * 0.60;
+  const prevStrongBearBody =
+    currIsStillForming &&
+    prevHeldBear &&
+    prev.close < prev.open &&
+    prev.close < prevPrev.close * 0.9995 &&
+    prevBodyRatio >= 0.40;
+  const prevStrongShootingStar =
+    currIsStillForming &&
+    prevHeldBear &&
+    prevRange > 0 &&
+    prevUpperWickRatio >= 0.50 &&
+    prev.close <= prev.high - prevRange * 0.60;
+
+  const strongBullBody = (curr.close > curr.open && curr.close > prev.close * 1.0005 && bodyRatio >= 0.40) || prevStrongBullBody;
+  const strongHammer =
+    (candleRange > 0 && lowerWickRatio >= 0.50 && curr.close >= curr.low + candleRange * 0.60) || prevStrongHammer;
+  const strongBearBody = (curr.close < curr.open && curr.close < prev.close * 0.9995 && bodyRatio >= 0.40) || prevStrongBearBody;
+  const strongShootingStar =
+    (candleRange > 0 && upperWickRatio >= 0.50 && curr.close <= curr.high - candleRange * 0.60) || prevStrongShootingStar;
+
+  const priorBearContext = prevWasRed || redInLast4 >= 2 || localRsi <= 46;
+  const priorBullContext = prevWasGreen || greenInLast4 >= 2 || localRsi >= 54;
+
+  // Score Bullish Rebound Candidate (0–98%)
+  const bullCandidate =
     !isLateBuy &&
+    priorBearContext &&
+    bounceFromLowPct >= 0.08 &&
+    (currIsGreen || lowerWickRatio >= 0.35 || prevStrongBullBody || prevStrongHammer);
+  let bullStrength = 0;
+  const bullFailReasonsAr: string[] = [];
+  const bullFailReasonsEn: string[] = [];
+  if (bullCandidate) {
+    if (bounceFromLowPct >= 0.25) bullStrength += 22;
+    else if (bounceFromLowPct >= 0.16) bullStrength += 12;
+    else {
+      bullStrength += 3;
+      bullFailReasonsAr.push(`حجم الارتداد ضعيف (+${bounceFromLowPct.toFixed(2)}%)`);
+      bullFailReasonsEn.push(`tiny bounce (+${bounceFromLowPct.toFixed(2)}%)`);
+    }
+
+    if (strongHammer) bullStrength += 22;
+    else if (strongBullBody) bullStrength += 20;
+    else if (curr.close > curr.open && bodyRatio >= 0.25) bullStrength += 9;
+    else {
+      bullStrength += 2;
+      bullFailReasonsAr.push('غياب شمعة ابتلاع أو ذيل رفض سفلي قوي');
+      bullFailReasonsEn.push('no decisive bullish body or rejection wick');
+    }
+
+    if (hasVolumeData) {
+      if (volRatio >= 1.35) bullStrength += 20;
+      else if (volRatio >= 1.05) bullStrength += 14;
+      else if (volRatio >= 0.85) bullStrength += 6;
+      else {
+        bullStrength -= 10;
+        bullFailReasonsAr.push(`سيولة منخفضة (${volRatio.toFixed(2)}x) — احتمال فخ كاذب`);
+        bullFailReasonsEn.push(`weak volume (${volRatio.toFixed(2)}x) — fakeout risk`);
+      }
+    } else {
+      bullStrength += 8;
+    }
+
+    if (localRsi <= 34) bullStrength += 18;
+    else if (localRsi <= 46) bullStrength += 12;
+    else if (localRsi <= 55) bullStrength += 4;
+    else {
+      bullStrength -= 14;
+      bullFailReasonsAr.push(`RSI مرتفع (${localRsi.toFixed(1)}) غير مثالي للشراء`);
+      bullFailReasonsEn.push(`RSI elevated (${localRsi.toFixed(1)})`);
+    }
+
+    if (srBuy.passed) bullStrength += 10;
+    else {
+      bullStrength -= 25;
+      bullFailReasonsAr.push('السعر يضغط على دعم هش/مكسور');
+      bullFailReasonsEn.push('support breakdown/weakness');
+    }
+
+    if (inputs.btcTrend === 'UP') bullStrength += 10;
+    else if (inputs.btcTrend === 'DOWN') {
+      bullStrength -= 16;
+      bullFailReasonsAr.push('اتجاه البيتكوين هابط حالياً');
+      bullFailReasonsEn.push('BTC trend is bearish');
+    }
+
+    if (h1Trend === 'UP') bullStrength += 8;
+    else if (h1Trend === 'DOWN') bullStrength -= 8;
+
+    bullStrength = Math.max(8, Math.min(98, Math.round(bullStrength)));
+  }
+
+  const isStrongBull =
+    bullCandidate &&
     consecGreenClosed <= 1 &&
-    (prevWasRed || redInLast4 >= 2 || localRsi <= 48) &&
-    bounceFromLowPct >= 0.05 &&
-    bounceFromLowPct <= 0.75 &&
-    ((curr.close > curr.open && curr.close > prev.close * 1.0001) || isHammerRebound)
-  ) {
+    bullStrength >= 68 &&
+    bounceFromLowPct >= 0.20 &&
+    srBuy.passed &&
+    !(hasVolumeData && volRatio < 0.85) &&
+    (strongBullBody || strongHammer) &&
+    !(inputs.btcTrend === 'DOWN' && localRsi > 34);
+
+  // Score Bearish Rejection / Rebound Candidate (0–98%)
+  const bearCandidate =
+    !isLateSell &&
+    priorBullContext &&
+    dropFromHighPct >= 0.08 &&
+    (currIsRed || upperWickRatio >= 0.35 || prevStrongBearBody || prevStrongShootingStar);
+  let bearStrength = 0;
+  const bearFailReasonsAr: string[] = [];
+  const bearFailReasonsEn: string[] = [];
+  if (bearCandidate) {
+    if (dropFromHighPct >= 0.25) bearStrength += 22;
+    else if (dropFromHighPct >= 0.16) bearStrength += 12;
+    else {
+      bearStrength += 3;
+      bearFailReasonsAr.push(`مقدار الهبوط ضعيف (-${dropFromHighPct.toFixed(2)}%)`);
+      bearFailReasonsEn.push(`tiny drop (-${dropFromHighPct.toFixed(2)}%)`);
+    }
+
+    if (strongShootingStar) bearStrength += 22;
+    else if (strongBearBody) bearStrength += 20;
+    else if (curr.close < curr.open && bodyRatio >= 0.25) bearStrength += 9;
+    else {
+      bearStrength += 2;
+      bearFailReasonsAr.push('غياب شمعة بيع قوية أو ذيل رفض علوي واضح');
+      bearFailReasonsEn.push('no decisive bearish body or upper rejection wick');
+    }
+
+    if (hasVolumeData) {
+      if (volRatio >= 1.35) bearStrength += 20;
+      else if (volRatio >= 1.05) bearStrength += 14;
+      else if (volRatio >= 0.85) bearStrength += 6;
+      else {
+        bearStrength -= 10;
+        bearFailReasonsAr.push(`سيولة منخفضة (${volRatio.toFixed(2)}x) — احتمال فخ بيعي كاذب`);
+        bearFailReasonsEn.push(`weak volume (${volRatio.toFixed(2)}x) — fakeout risk`);
+      }
+    } else {
+      bearStrength += 8;
+    }
+
+    if (localRsi >= 66) bearStrength += 18;
+    else if (localRsi >= 54) bearStrength += 12;
+    else if (localRsi >= 45) bearStrength += 4;
+    else {
+      bearStrength -= 14;
+      bearFailReasonsAr.push(`RSI منخفض (${localRsi.toFixed(1)}) غير مثالي للبيع`);
+      bearFailReasonsEn.push(`RSI low (${localRsi.toFixed(1)})`);
+    }
+
+    if (srSell.passed) bearStrength += 10;
+    else {
+      bearStrength -= 25;
+      bearFailReasonsAr.push('السعر يخترق مقاومة صعوداً');
+      bearFailReasonsEn.push('resistance breakout risk');
+    }
+
+    if (inputs.btcTrend === 'DOWN') bearStrength += 10;
+    else if (inputs.btcTrend === 'UP') {
+      bearStrength -= 16;
+      bearFailReasonsAr.push('اتجاه البيتكوين صاعد حالياً');
+      bearFailReasonsEn.push('BTC trend is bullish');
+    }
+
+    if (h1Trend === 'DOWN') bearStrength += 8;
+    else if (h1Trend === 'UP') bearStrength -= 8;
+
+    bearStrength = Math.max(8, Math.min(98, Math.round(bearStrength)));
+  }
+
+  const isStrongBear =
+    bearCandidate &&
+    consecRedClosed <= 1 &&
+    bearStrength >= 68 &&
+    dropFromHighPct >= 0.20 &&
+    srSell.passed &&
+    !(hasVolumeData && volRatio < 0.85) &&
+    (strongBearBody || strongShootingStar) &&
+    !(inputs.btcTrend === 'UP' && localRsi < 66);
+
+  // Return ONLY genuinely confirmed strong rebound first
+  if (isStrongBull && (!isStrongBear || bullStrength >= bearStrength + 4)) {
+    const confirmTag = strongHammer ? 'ذيل رفض سفلي قوي (Hammer)' : 'شمعة شراء حاسمة';
     return {
       signal: 'BUY',
       isFirstCandle: true,
@@ -253,22 +501,23 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
       consecutiveSameDir: consecGreenClosed + 1,
       bounceFromLowPct,
       dropFromHighPct,
-      reason: `First-Candle Bullish Rebound (+${bounceFromLowPct.toFixed(2)}% off $${swingLow.toFixed(4)})`,
+      reason: `Confirmed Strong Bullish Rebound ${bullStrength}% (+${bounceFromLowPct.toFixed(2)}% off $${swingLow.toFixed(4)}, vol ${volRatio.toFixed(2)}x)`,
+      direction: 'BULLISH',
+      quality: 'CONFIRMED_STRONG',
+      strengthPct: bullStrength,
+      isStrongConfirmed: true,
+      isFakeoutWarning: false,
+      directionLabelAr: 'ارتداد صعودي قوي ومؤكد',
+      directionLabelEn: 'Strong Confirmed Bullish Rebound',
+      verdictAr: `نعم — ارتداد صعودي حقيقي ومؤكد بنسبة ${bullStrength}% (+${bounceFromLowPct.toFixed(2)}% من القاع $${swingLow.toFixed(4)} عبر ${confirmTag})`,
+      verdictEn: `YES — Strong confirmed bullish rebound (${bullStrength}%, +${bounceFromLowPct.toFixed(2)}% off $${swingLow.toFixed(4)})`,
+      adviceAr: `يمكن دراسة دخول شراء (LONG) بحذر عند نطاق الدخول مع وقف خسارة أسفل $${swingLow.toFixed(4)} والالتزام بالأهداف المحددة دون ملاحقة السعر إذا ابتعد.`,
+      adviceEn: `Consider a disciplined LONG near the entry zone with SL below $${swingLow.toFixed(4)}, taking stepped profits at TP1/TP2 without chasing.`,
     };
   }
 
-  // FIRST-CANDLE BEARISH REJECTION:
-  // Prior push (prev candle green or >=2 green in last 4 or overbought RSI >= 55),
-  // NOT late (<= 1 closed red candle before live candle, fresh 0.06%..0.90% off swing high),
-  // and current candle has turned bearish or printed a clear upper-wick rejection off the high.
-  if (
-    !isLateSell &&
-    consecRedClosed <= 1 &&
-    (prevWasGreen || greenInLast4 >= 2 || localRsi >= 55) &&
-    dropFromHighPct >= 0.06 &&
-    dropFromHighPct <= 0.90 &&
-    ((curr.close < curr.open && curr.close < prev.close * 0.9999) || isShootingStarReject)
-  ) {
+  if (isStrongBear && (!isStrongBull || bearStrength >= bullStrength + 4)) {
+    const confirmTag = strongShootingStar ? 'ذيل رفض علوي قوي (Shooting Star)' : 'شمعة بيع حاسمة';
     return {
       signal: 'SELL',
       isFirstCandle: true,
@@ -277,33 +526,110 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
       consecutiveSameDir: consecRedClosed + 1,
       bounceFromLowPct,
       dropFromHighPct,
-      reason: `First-Candle Bearish Rejection (-${dropFromHighPct.toFixed(2)}% off $${swingHigh.toFixed(4)})`,
+      reason: `Confirmed Strong Bearish Rejection ${bearStrength}% (-${dropFromHighPct.toFixed(2)}% off $${swingHigh.toFixed(4)}, vol ${volRatio.toFixed(2)}x)`,
+      direction: 'BEARISH',
+      quality: 'CONFIRMED_STRONG',
+      strengthPct: bearStrength,
+      isStrongConfirmed: true,
+      isFakeoutWarning: false,
+      directionLabelAr: 'ارتداد هبوطي قوي ومؤكد',
+      directionLabelEn: 'Strong Confirmed Bearish Rejection',
+      verdictAr: `نعم — ارتداد هبوطي (رفض سعري) حقيقي ومؤكد بنسبة ${bearStrength}% (-${dropFromHighPct.toFixed(2)}% من القمة $${swingHigh.toFixed(4)} عبر ${confirmTag})`,
+      verdictEn: `YES — Strong confirmed bearish rejection (${bearStrength}%, -${dropFromHighPct.toFixed(2)}% off $${swingHigh.toFixed(4)})`,
+      adviceAr: `تجنب الشراء الآن؛ يمكن دراسة بيع/شورت (SHORT) بحذر للعقود الآجلة بوقف خسارة فوق $${swingHigh.toFixed(4)} أو جني أرباح الصفقات الشرائية المفتوحة.`,
+      adviceEn: `Avoid buying here; consider a cautious SHORT with SL above $${swingHigh.toFixed(4)} or take profit on open LONG positions.`,
     };
   }
 
-  if (isLateBuy) {
+  // Flag late extended moves clearly so users do not chase exhausted candles
+  if (isLateBuy && !isLateSell) {
+    const latePct = Math.min(45, Math.max(15, Math.round(bounceFromLowPct * 20)));
     return {
-      signal: 'NONE',
-      isFirstCandle: false,
+      ...empty,
       isLateMultiCandle: true,
       lateDirection: 'BUY',
       consecutiveSameDir: consecGreenClosed + (currIsGreen ? 1 : 0),
       bounceFromLowPct,
       dropFromHighPct,
+      direction: 'BULLISH',
+      quality: 'LATE',
+      strengthPct: latePct,
+      isFakeoutWarning: true,
+      directionLabelAr: 'صعود متأخر (فوَّت نقطة الارتداد الأولى)',
+      directionLabelEn: 'Late Bullish Extension',
       reason: `Late BUY Move (${consecGreenClosed + 1} candles, +${bounceFromLowPct.toFixed(2)}% off swing low)`,
+      verdictAr: `لا تدخل الآن — الحركة الصعودية متأخرة (+${bounceFromLowPct.toFixed(2)}% بعد ${consecGreenClosed + 1} شموع)، احتمال تصحيح أو فخ مرتفع`,
+      verdictEn: `DO NOT CHASE — Bullish move is already extended (+${bounceFromLowPct.toFixed(2)}% after ${consecGreenClosed + 1} candles)`,
+      adviceAr: 'لا تلاحق السعر من الأعلى؛ انتظر إعادة اختبار دعم قريب أو تصحيح هادئ ثم افحص مرة أخرى.',
+      adviceEn: 'Do not chase highs; wait for a healthy pullback/retest before reassessing entry.',
     };
   }
 
-  if (isLateSell) {
+  if (isLateSell && !isLateBuy) {
+    const latePct = Math.min(45, Math.max(15, Math.round(dropFromHighPct * 20)));
     return {
-      signal: 'NONE',
-      isFirstCandle: false,
+      ...empty,
       isLateMultiCandle: true,
       lateDirection: 'SELL',
       consecutiveSameDir: consecRedClosed + (currIsRed ? 1 : 0),
       bounceFromLowPct,
       dropFromHighPct,
+      direction: 'BEARISH',
+      quality: 'LATE',
+      strengthPct: latePct,
+      isFakeoutWarning: true,
+      directionLabelAr: 'هبوط متأخر (ممتد بيعياً)',
+      directionLabelEn: 'Late Bearish Extension',
       reason: `Late SELL Move (${consecRedClosed + 1} candles, -${dropFromHighPct.toFixed(2)}% off swing high)`,
+      verdictAr: `لا تدخل بيع الآن — الهبوط ممتد (-${dropFromHighPct.toFixed(2)}% بعد ${consecRedClosed + 1} شموع)، خطر ارتداد مفاجئ ضدك`,
+      verdictEn: `DO NOT CHASE — Bearish move is already extended (-${dropFromHighPct.toFixed(2)}% after ${consecRedClosed + 1} candles)`,
+      adviceAr: 'لا تفتح شورت من القاع؛ انتظر ارتداداً واضحاً لمقاومة أعلى أو تأكيد كسر حقيقي بحجم تداول قوي.',
+      adviceEn: 'Do not short into lows; wait for a relief bounce into resistance or confirmed breakdown retest.',
+    };
+  }
+
+  // Explicitly report weak/unconfirmed fakeout attempts instead of calling them real rebounds
+  if (bullCandidate && bullStrength >= bearStrength) {
+    const whyAr = bullFailReasonsAr.slice(0, 2).join(' + ') || 'التأكيد الفني غير مكتمل';
+    const whyEn = bullFailReasonsEn.slice(0, 2).join(' + ') || 'incomplete technical confirmation';
+    return {
+      ...empty,
+      consecutiveSameDir: consecGreenClosed + (currIsGreen ? 1 : 0),
+      bounceFromLowPct,
+      dropFromHighPct,
+      direction: 'BULLISH',
+      quality: 'WEAK_FAKEOUT',
+      strengthPct: bullStrength,
+      isFakeoutWarning: true,
+      directionLabelAr: 'محاولة ارتداد صعودي ضعيفة / محتمل كاذبة',
+      directionLabelEn: 'Weak / Likely Fake Bullish Bounce',
+      reason: `Weak/Fakeout Bullish Bounce ${bullStrength}% (${whyEn})`,
+      verdictAr: `تحذير: لا يُعد ارتداداً حقيقياً (ارتداد صعودي ضعيف/كاذب بقوة ${bullStrength}% فقط — ${whyAr})`,
+      verdictEn: `WARNING: Not a confirmed rebound (weak/likely fake bullish bounce ${bullStrength}% — ${whyEn})`,
+      adviceAr: 'لا تدخل شراء الآن لتجنب الوقوع في ارتداد كاذب؛ انتظر إغلاق شمعة صعود قوية بسيولة أعلى وتماسك الدعم.',
+      adviceEn: 'Stay out of LONG entries to avoid a fakeout; wait for a strong closing candle with higher volume holding support.',
+    };
+  }
+
+  if (bearCandidate && bearStrength > bullStrength) {
+    const whyAr = bearFailReasonsAr.slice(0, 2).join(' + ') || 'التأكيد الفني غير مكتمل';
+    const whyEn = bearFailReasonsEn.slice(0, 2).join(' + ') || 'incomplete technical confirmation';
+    return {
+      ...empty,
+      consecutiveSameDir: consecRedClosed + (currIsRed ? 1 : 0),
+      bounceFromLowPct,
+      dropFromHighPct,
+      direction: 'BEARISH',
+      quality: 'WEAK_FAKEOUT',
+      strengthPct: bearStrength,
+      isFakeoutWarning: true,
+      directionLabelAr: 'محاولة ارتداد هبوطي ضعيفة / محتمل كاذبة',
+      directionLabelEn: 'Weak / Likely Fake Bearish Rejection',
+      reason: `Weak/Fakeout Bearish Rejection ${bearStrength}% (${whyEn})`,
+      verdictAr: `تحذير: لا يُعد ارتداداً حقيقياً (رفض هبوطي ضعيف/كاذب بقوة ${bearStrength}% فقط — ${whyAr})`,
+      verdictEn: `WARNING: Not a confirmed rebound (weak/likely fake bearish rejection ${bearStrength}% — ${whyEn})`,
+      adviceAr: 'لا تدخل بيع (SHORT) الآن لتجنب ضرب الوقف بفخ سعري؛ انتظر إغلاق شمعة هبوط واضحة بسيولة أعلى أسفل المقاومة.',
+      adviceEn: 'Stay out of SHORT entries to avoid a fakeout squeeze; wait for a decisive bearish close with strong volume below resistance.',
     };
   }
 

@@ -89,25 +89,25 @@ export function calculateScore(inputs: EngineInputs): { score: number, reasons: 
     }
   }
 
-  // 2. Momentum (RSI) - max 15 points
+  // 2. Momentum (RSI) - trend-aligned (never catch falling knives blindly in strong trends)
   const rsi = derivedRsi;
-  if (rsi < 40) {
+  if (rsi < 40 && currentTrend !== 'DOWN') {
     const rsiScore = Math.min(15, Math.round((40 - rsi) / 2) + 5);
     score += rsiScore;
     factors['rsi'] = rsiScore;
-    reasons.push(`Oversold/Discount Zone (RSI: ${rsi.toFixed(1)})`);
-  } else if (rsi > 60) {
+    reasons.push(`Oversold/Discount Zone with Support (RSI: ${rsi.toFixed(1)})`);
+  } else if (rsi > 60 && currentTrend !== 'UP') {
     const rsiScore = Math.min(15, Math.round((rsi - 60) / 2) + 5);
     score -= rsiScore;
     factors['rsi'] = -rsiScore;
-    reasons.push(`Overbought/Premium Zone (RSI: ${rsi.toFixed(1)})`);
-  } else if (rsi >= 51 && currentTrend === 'UP') {
-    score += 10;
-    factors['rsi'] = 10;
+    reasons.push(`Overbought/Premium Zone facing Resistance (RSI: ${rsi.toFixed(1)})`);
+  } else if (rsi >= 50 && rsi <= 64 && currentTrend === 'UP') {
+    score += 12;
+    factors['rsi'] = 12;
     reasons.push(`Healthy Bullish Momentum (RSI: ${rsi.toFixed(1)})`);
-  } else if (rsi <= 49 && currentTrend === 'DOWN') {
-    score -= 10;
-    factors['rsi'] = -10;
+  } else if (rsi <= 50 && rsi >= 36 && currentTrend === 'DOWN') {
+    score -= 12;
+    factors['rsi'] = -12;
     reasons.push(`Healthy Bearish Momentum (RSI: ${rsi.toFixed(1)})`);
   }
 
@@ -148,18 +148,17 @@ export function calculateScore(inputs: EngineInputs): { score: number, reasons: 
     reasons.push("Negative AI Sentiment & News");
   }
 
-  // 6. First-Candle Bounce Sniper Bonus / Late Multi-Candle Penalty
+  // 6. First-Candle Bounce Confirmation (boosts WITH trend or neutral; NEVER erases a strong opposing trend)
   if (rebound.signal === 'BUY' && rebound.isFirstCandle) {
-    // Neutralize lagging downtrend EMA drag when catching the exact 1st reversal candle
-    if (score < 0) score = Math.round(score * 0.15);
-    score += 52;
-    factors['firstCandleRebound'] = 52;
-    reasons.push(rebound.reason || "First-Candle Bullish Rebound Detected (Candle #1)");
+    const bonus = currentTrend === 'DOWN' ? 10 : 22;
+    score += bonus;
+    factors['firstCandleRebound'] = bonus;
+    reasons.push(rebound.reason || "First-Candle Bullish Rebound Confirmed");
   } else if (rebound.signal === 'SELL' && rebound.isFirstCandle) {
-    if (score > 0) score = Math.round(score * 0.15);
-    score -= 52;
-    factors['firstCandleRebound'] = -52;
-    reasons.push(rebound.reason || "First-Candle Bearish Rejection Detected (Candle #1)");
+    const bonus = currentTrend === 'UP' ? 10 : 22;
+    score -= bonus;
+    factors['firstCandleRebound'] = -bonus;
+    reasons.push(rebound.reason || "First-Candle Bearish Rejection Confirmed");
   } else if (rebound.isLateMultiCandle) {
     if (rebound.lateDirection === 'BUY' && score > 0) {
       score -= 30;
@@ -172,16 +171,16 @@ export function calculateScore(inputs: EngineInputs): { score: number, reasons: 
     }
   }
 
-  // Direction resolution (neutral if score is weak)
+  // Direction resolution (strict neutral zone to prevent random/noisy entries)
   let direction: 'BUY' | 'SELL' | 'NEUTRAL' = 'NEUTRAL';
-  if (score >= 12) {
+  if (score >= 22) {
     direction = 'BUY';
-  } else if (score <= -12) {
+  } else if (score <= -22) {
     direction = 'SELL';
   }
 
   const absoluteScore = Math.min(Math.abs(score), 100);
-  const normalizedScore = Math.min(Math.round((absoluteScore / 58) * 100), 100);
+  const normalizedScore = Math.min(Math.round((absoluteScore / 62) * 100), 100);
 
   return {
     score: normalizedScore,
