@@ -74,6 +74,10 @@ export default function TopOpportunities({
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<number>(0);
 
+  // Local horizon & timeframe state for complete scanning (Short, Medium, Long)
+  const [activeHorizon, setActiveHorizon] = useState<string>(tradingHorizon || 'SHORT_TERM');
+  const currentTf = activeHorizon === 'LONG_TERM' ? '4h' : activeHorizon === 'MEDIUM_TERM' ? '1h' : '5m';
+
   const isAr = lang === 'ar';
   const excludeKey = excludeSymbols.join('|');
 
@@ -84,9 +88,9 @@ export default function TopOpportunities({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          timeframe: reboundTimeframe,
+          timeframe: currentTf,
           minStrength: reboundMinStrength,
-          horizon: tradingHorizon,
+          horizon: activeHorizon,
           excludeSymbols,
           force,
         }),
@@ -112,7 +116,7 @@ export default function TopOpportunities({
       setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reboundTimeframe, reboundMinStrength, tradingHorizon, excludeKey]);
+  }, [currentTf, reboundMinStrength, activeHorizon, excludeKey]);
 
   useEffect(() => {
     void fetchVerifiedOpportunities(false);
@@ -120,34 +124,63 @@ export default function TopOpportunities({
     return () => clearInterval(timer);
   }, [fetchVerifiedOpportunities]);
 
+  const horizonLabels: Record<string, { ar: string; en: string; tf: string }> = {
+    SHORT_TERM: { ar: 'قصير المدى', en: 'Short-Term', tf: '5m' },
+    MEDIUM_TERM: { ar: 'متوسط المدى', en: 'Medium-Term', tf: '1h' },
+    LONG_TERM: { ar: 'طويل المدى', en: 'Long-Term', tf: '4h' },
+  };
+
   return (
-    <div className="bg-slate-950/60 p-4 md:p-6 rounded-2xl border border-slate-800">
-      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+    <div className="bg-slate-950/60 p-4 md:p-6 rounded-2xl border border-slate-800 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 shadow-[0_0_20px_rgba(99,102,241,0.15)]">
             <BrainCircuit className="w-5 h-5 text-indigo-400" />
           </div>
           <div>
             <h2 className="text-lg font-black text-slate-100 flex items-center gap-2">
-              {isAr ? 'الفرص المؤكدة (مطابقة للمستشار الذكي)' : 'Verified Opportunities (Advisor-Synced)'}
+              {isAr ? 'مسح الارتدادات الشاملة (قصير، متوسط، طويل المدى)' : 'Complete Rebound Scan (Short, Medium, Long)'}
             </h2>
             <p className="text-xs text-slate-400 font-medium">
               {isAr
-                ? `فريم ${reboundTimeframe} • حد القوة ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • فُحصت ${scannedTotal} عملة` : ''}`
-                : `${reboundTimeframe} frame • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
+                ? `المسح على فريم ${currentTf} • الحد الأدنى للقوة ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • تم فحص ${scannedTotal} عملة` : ''}`
+                : `${currentTf} frame • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
             </p>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void fetchVerifiedOpportunities(true)}
-          disabled={loading}
-          className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>{isAr ? 'تحديث الفحص' : 'Refresh'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          {/* Horizon Switcher Tabs */}
+          <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-800">
+            {(['SHORT_TERM', 'MEDIUM_TERM', 'LONG_TERM'] as const).map((h) => {
+              const active = activeHorizon === h;
+              return (
+                <button
+                  key={h}
+                  type="button"
+                  onClick={() => setActiveHorizon(h)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                    active
+                      ? 'bg-indigo-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {isAr ? horizonLabels[h].ar : horizonLabels[h].en} ({horizonLabels[h].tf})
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void fetchVerifiedOpportunities(true)}
+            disabled={loading}
+            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-bold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+          </button>
+        </div>
       </div>
 
       {confirmed.length === 0 ? (

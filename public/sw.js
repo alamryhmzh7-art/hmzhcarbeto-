@@ -3,7 +3,7 @@
  * Specialized for always-fresh platform shell updates & API bypass.
  */
 
-const CACHE_NAME = 'hamza-crypto-v4';
+const CACHE_NAME = 'hamza-crypto-v5';
 const ASSETS_TO_CACHE = [
   '/manifest.json',
 ];

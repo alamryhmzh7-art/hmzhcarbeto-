@@ -7119,13 +7119,14 @@ Communication Guidelines:
   } else {
     // Production serving static dist build
     const distPath = path.join(process.cwd(), 'www');
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (req, res, next) => {
       if (req.originalUrl.startsWith('/api')) {
         return res.status(404).json({ error: 'API route not found' });
       }
       const prodIndexPath = path.join(distPath, 'index.html');
       const devIndexPath = path.join(process.cwd(), 'index.html');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       
       if (fs.existsSync(prodIndexPath)) {
         res.sendFile(prodIndexPath);
