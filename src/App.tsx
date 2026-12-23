@@ -9684,6 +9684,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   portfolio={portfolio}
                   isLiveTrading={isLiveTrading}
                   onResetDemoBalance={handleResetDemoBalance}
+                  apiConnection={apiConnection}
+                  onTriggerToast={handleTriggerToast}
+                  onSelectPair={handleSelectPairBySymbol}
                 />
               )}
             </div>
