@@ -11,6 +11,8 @@ interface SpotTradingProps {
   onSubmitOrder: (order: Omit<TradeOrder, 'id' | 'timestamp' | 'status'>) => Promise<boolean> | boolean | void;
   orders: TradeOrder[];
   portfolio: UserPortfolio;
+  isLiveTrading?: boolean;
+  onResetDemoBalance?: () => void;
 }
 
 export default function SpotTrading(props: SpotTradingProps) {
@@ -21,9 +23,12 @@ export default function SpotTrading(props: SpotTradingProps) {
       <ManualTrading
         lang={props.lang}
         activePair={activePairObj}
+        pairs={props.pairs}
         onSubmitOrder={props.onSubmitOrder}
         orders={props.orders}
         portfolio={props.portfolio}
+        isLiveTrading={props.isLiveTrading}
+        onResetDemoBalance={props.onResetDemoBalance}
       />
     </div>
   );

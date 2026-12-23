@@ -61,8 +61,8 @@ const ARABIC_AND_ENGLISH_ALIASES: [string, string][] = [
   ['البتكوين', 'BTC/USDT'],
   ['سولانا', 'SOL/USDT'],
   ['السولانا', 'SOL/USDT'],
-  ['بينانس', 'BNB/USDT'],
-  ['بايننس', 'BNB/USDT'],
+  ['عملة بينانس', 'BNB/USDT'],
+  ['عملة بايننس', 'BNB/USDT'],
   ['ريبل', 'XRP/USDT'],
   ['الريبل', 'XRP/USDT'],
   ['كاردانو', 'ADA/USDT'],
@@ -217,10 +217,15 @@ export function resolveCoinIntentFromPrompt(
     };
   }
 
-  // 6. Check if prompt intends price/technical analysis of currently active/selected coin
+  // 6. Check if prompt intends market-wide scan (e.g. Top 5 rebounds) vs analyzing currently selected coin
+  const isMarketScanIntent =
+    /(أفضل|افضل|أقوى|اقوى|خمس|5|top\s*5|best)\s*(?:خمس\s*)?(?:عملات|عملة|العملات|فرص|فرصة|ارتداد|ارتدادات|coins?|pairs?|rebounds?|opportunities)/i.test(raw) ||
+    /(ابحث\s*لي|ابحثلي|ابحث\s*عن|رشح|ترشيح|دور\s*لي|فحص\s*السوق|افحص\s*السوق|scan\s*(?:all|binance|market|top))/i.test(raw) ||
+    (/(أفضل|افضل|أقوى|اقوى|best|top)/i.test(raw) && /(ارتداد|ارتدادات|السوق|فرص|rebound|opportunit)/i.test(raw));
+
   const analysisKeywords = [
     'تحليل', 'حلل', 'فحص', 'افحص', 'دعم', 'مقاومة', 'سعر', 'اتجاه', 'توصية',
-    'تقييم', 'العملة الحالية', 'هذه العملة', 'الزوج الحالي', 'فرصة', 'دخول',
+    'تقييم', 'العملة الحالية', 'هذه العملة', 'هاذي العمله', 'هاذي العملة', 'هذي العمله', 'هذي العملة', 'ذي العملة', 'ذي العمله', 'الزوج الحالي', 'فرصة', 'دخول', 'ارتداد',
     'analyze', 'analysis', 'inspect', 'support', 'resistance', 'target', 'entry',
     'technical', 'volatility', 'chart', 'current coin', 'selected coin', 'selected pair',
   ];
@@ -238,7 +243,7 @@ export function resolveCoinIntentFromPrompt(
     lower.includes('كيف يعمل') ||
     lower.includes('how it works');
 
-  const isAnalysisIntent = !hasPlatformFaqOnly && analysisKeywords.some((kw) => lower.includes(kw));
+  const isAnalysisIntent = !isMarketScanIntent && !hasPlatformFaqOnly && analysisKeywords.some((kw) => lower.includes(kw));
 
   if (isAnalysisIntent && selectedSymbol) {
     return {

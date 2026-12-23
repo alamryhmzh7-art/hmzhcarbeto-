@@ -1584,28 +1584,89 @@ export async function handleNativeApiRequest(
         return jsonResponse({ reply, nativeQuant: true });
       }
 
-      // B. Top Market Opportunities / Watchlist Ranking when asked for best coin / market scan (Real ATR + Horizon-aware)
+      // B. Top 5 Bullish & Bearish Rebound Scanner (Real ATR + Horizon-aware + Balanced Directions)
       if (
         !resolvedCoin.symbol &&
         (lPrompt.includes('أفضل') ||
+          lPrompt.includes('افضل') ||
+          lPrompt.includes('أقوى') ||
+          lPrompt.includes('اقوى') ||
+          lPrompt.includes('ارتداد') ||
+          lPrompt.includes('خمس') ||
+          /\b5\b/.test(lPrompt) ||
+          lPrompt.includes('ابحث') ||
           lPrompt.includes('فرص') ||
           lPrompt.includes('فرصة') ||
           lPrompt.includes('ترشيح') ||
           lPrompt.includes('توصية') ||
           lPrompt.includes('السوق') ||
           lPrompt.includes('best') ||
+          lPrompt.includes('rebound') ||
           lPrompt.includes('opportunity') ||
           lPrompt.includes('compare') ||
+          lPrompt.includes('scan') ||
           lPrompt.includes('ماسح'))
       ) {
         const horizonId = normalizeTradingHorizon(body.tradingHorizon);
         const hProfile = resolveEffectiveHorizonProfile(horizonId, body.horizonOverrides);
-        const candidates = watchlistSummary.length > 0
-          ? watchlistSummary.slice(0, 5)
-          : ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'XRP/USDT'].map((s) => ({ symbol: s, price: 0, change24h: 0, volatility: 2.5 }));
-        const cards: string[] = [];
-        for (const item of candidates.slice(0, 3)) {
-          const sym = String(item.symbol || 'BTC/USDT');
+        const majorDefaults = [
+          'BTC/USDT',
+          'ETH/USDT',
+          'SOL/USDT',
+          'XRP/USDT',
+          'DOGE/USDT',
+          'BNB/USDT',
+          'ADA/USDT',
+          'AVAX/USDT',
+          'SUI/USDT',
+          'PEPE/USDT',
+          'LINK/USDT',
+          'NEAR/USDT',
+        ];
+        const mergedMap = new Map<string, { symbol: string; price: number; change24h: number; volume24h: number }>();
+        for (const item of watchlistSummary) {
+          const sym = String(item?.symbol || '').trim();
+          if (sym && !mergedMap.has(sym)) {
+            mergedMap.set(sym, {
+              symbol: sym,
+              price: Number(item.price) || 0,
+              change24h: Number(item.change24h) || 0,
+              volume24h: Number((item as any).volume24h) || 25000000,
+            });
+          }
+        }
+        for (const sym of majorDefaults) {
+          if (!mergedMap.has(sym)) {
+            mergedMap.set(sym, { symbol: sym, price: 0, change24h: 0, volume24h: 25000000 });
+          }
+        }
+        const candidates = Array.from(mergedMap.values()).slice(0, 10);
+
+        interface NativeScanItem {
+          sym: string;
+          tf: '5m' | '15m';
+          direction: 'BULLISH' | 'BEARISH';
+          confirmed: boolean;
+          strengthPct: number;
+          score: number;
+          price: number;
+          change24h: number;
+          rsi15: number;
+          rsi1h: number;
+          volRatio: number;
+          support: number;
+          resistance: number;
+          directionLabelAr: string;
+          directionLabelEn: string;
+          verdictAr: string;
+          verdictEn: string;
+          adviceAr: string;
+          adviceEn: string;
+          plan: ReturnType<typeof computeHorizonTradePlan>;
+        }
+
+        const evalPair = async (item: { symbol: string; price: number; change24h: number; volume24h: number }): Promise<NativeScanItem | null> => {
+          const sym = item.symbol;
           try {
             const [k5Raw, k15Raw, k1hRaw] = await Promise.all([
               fetchPublicKlines(sym, '5m', 30, 'futures'),
@@ -1626,64 +1687,142 @@ export async function handleNativeApiRequest(
             const bars15m = toBars(k15Raw);
             const bars1h = toBars(k1hRaw);
             const primary = bars5m.length >= 6 ? bars5m : bars15m;
-            if (primary.length < 6) continue;
-            const lastP = primary[primary.length - 1].price || Number(item.price) || 0;
-            if (lastP <= 0) continue;
-            const preIn: EngineInputs = {
-              symbol: sym,
-              currentPrice: lastP,
-              hist5m: primary,
-              hist15m: bars15m.length >= 6 ? bars15m : primary,
-              hist1h: bars1h,
-              volume24h: Number((item as any).volume24h) || 25000000,
-              change24h: Number(item.change24h) || 0,
-              btcTrend: 'SIDEWAYS',
-              horizon: horizonId,
-            };
-            const der = deriveMarketMetrics(preIn);
-            const enr = { ...preIn, rsi: der.rsi, whaleActivity: der.whaleActivity, horizon: horizonId };
-            const rb = detectFirstCandleRebound(enr);
-            const rbSide: 'BUY' | 'SELL' = rb.direction === 'BEARISH' ? 'SELL' : 'BUY';
-            const sr = evaluateSupportResistanceGuard(enr, rbSide);
-            const confirmed = rb.isStrongConfirmed && !rb.isFakeoutWarning && rb.signal === rbSide && sr.passed;
-            const dir: 'LONG' | 'SHORT' = rbSide === 'SELL' ? 'SHORT' : 'LONG';
-            const plan = computeHorizonTradePlan({
-              horizon: horizonId,
-              direction: dir,
-              currentPrice: lastP,
-              bars: bars15m.length >= 8 ? bars15m : primary,
-              leverage: hProfile.risk.recommendedLeverage,
-              overrides: body.horizonOverrides,
-              confirmationStatus: confirmed ? 'CONFIRMED' : 'PRELIMINARY',
-            });
-            const volSamples = primary.slice(-11, -1).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
-            const avgVol = volSamples.length >= 3 ? volSamples.reduce((s: number, v: number) => s + v, 0) / volSamples.length : 0;
-            const lastVol = primary[primary.length - 1]?.volume || 0;
-            const prevVol = primary.length >= 2 ? (primary[primary.length - 2]?.volume || 0) : 0;
-            const prevSamples = primary.slice(-12, -2).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
-            const prevAvg = prevSamples.length >= 3 ? prevSamples.reduce((s: number, v: number) => s + v, 0) / prevSamples.length : avgVol;
-            const isForming = avgVol > 0 && lastVol < avgVol * 0.65;
-            const volRatio = Number((isForming ? Math.max(avgVol > 0 ? lastVol / avgVol : 1, prevAvg > 0 ? prevVol / prevAvg : 1) : (avgVol > 0 ? lastVol / avgVol : 1)).toFixed(2));
+            if (primary.length < 6) return null;
+            const lastP = primary[primary.length - 1].price || item.price || 0;
+            if (lastP <= 0) return null;
 
-            const confirmLabel = confirmed
-              ? (lang === 'ar' ? `مؤكد وقوي (${rb.strengthPct}%)` : `CONFIRMED (${rb.strengthPct}%)`)
-              : (lang === 'ar' ? `غير مؤكد / احذر الفخ (${rb.strengthPct}%)` : `UNCONFIRMED / CAUTION (${rb.strengthPct}%)`);
-            const verdictLine = lang === 'ar' ? rb.verdictAr : rb.verdictEn;
-            const adviceLine = lang === 'ar' ? rb.adviceAr : rb.adviceEn;
-            cards.push(`
-### 💎 **${sym}** — ${lang === 'ar' ? rb.directionLabelAr : rb.directionLabelEn}
-* **الحالة:** \`$${plan.currentPrice}\` | **${confirmLabel}** | RSI15: **${der.rsi.toFixed(1)}** | فوليوم: **${volRatio}x**
-* **النتيجة:** ${verdictLine}
-* **النصيحة:** ${adviceLine}
-* **نطاق الدخول:** \`$${plan.entryMin} – $${plan.entryMax}\` | **SL:** \`$${plan.stopLoss.price}\` (${plan.stopLoss.pct}%) | **TP1/TP2:** \`$${plan.targets[0].price}\` / \`$${plan.targets[1].price}\`
----`);
+            const closes1h = bars1h.map((b: any) => b.price);
+            const rsi1h = closes1h.length >= 15 ? Number((calculateWilderRsi(closes1h, 14) ?? 50).toFixed(1)) : 50;
+
+            const evalTf = (tf: '5m' | '15m', activeBars: any[]): NativeScanItem | null => {
+              if (activeBars.length < 6) return null;
+              const preIn: EngineInputs = {
+                symbol: sym,
+                currentPrice: lastP,
+                hist5m: activeBars,
+                hist15m: bars15m.length >= 6 ? bars15m : activeBars,
+                hist1h: bars1h,
+                volume24h: item.volume24h,
+                change24h: item.change24h,
+                btcTrend: 'SIDEWAYS',
+                horizon: horizonId,
+              };
+              const der = deriveMarketMetrics(preIn);
+              const enr = { ...preIn, rsi: der.rsi, whaleActivity: der.whaleActivity, horizon: horizonId };
+              const dec = evaluateTradeDecision(enr);
+              const rb = detectFirstCandleRebound(enr);
+              const rbDir: 'BULLISH' | 'BEARISH' = rb.direction === 'BEARISH' ? 'BEARISH' : rb.direction === 'BULLISH' ? 'BULLISH' : (der.rsi >= 60 ? 'BEARISH' : 'BULLISH');
+              const rbSide: 'BUY' | 'SELL' = rbDir === 'BEARISH' ? 'SELL' : 'BUY';
+              const sr = evaluateSupportResistanceGuard(enr, rbSide);
+              const confirmed = rb.isStrongConfirmed && !rb.isFakeoutWarning && rb.signal === rbSide && sr.passed;
+              const dir: 'LONG' | 'SHORT' = rbSide === 'SELL' ? 'SHORT' : 'LONG';
+              const plan = computeHorizonTradePlan({
+                horizon: horizonId,
+                direction: dir,
+                currentPrice: lastP,
+                bars: bars15m.length >= 8 ? bars15m : activeBars,
+                leverage: hProfile.risk.recommendedLeverage,
+                overrides: body.horizonOverrides,
+                confirmationStatus: confirmed ? 'CONFIRMED' : 'PRELIMINARY',
+              });
+              const volSamples = activeBars.slice(-11, -1).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+              const avgVol = volSamples.length >= 3 ? volSamples.reduce((s: number, v: number) => s + v, 0) / volSamples.length : 0;
+              const lastVol = activeBars[activeBars.length - 1]?.volume || 0;
+              const prevVol = activeBars.length >= 2 ? (activeBars[activeBars.length - 2]?.volume || 0) : 0;
+              const prevSamples = activeBars.slice(-12, -2).map((b: any) => b.volume || 0).filter((v: number) => v > 0);
+              const prevAvg = prevSamples.length >= 3 ? prevSamples.reduce((s: number, v: number) => s + v, 0) / prevSamples.length : avgVol;
+              const isForming = avgVol > 0 && lastVol < avgVol * 0.65;
+              const volRatio = Number((isForming ? Math.max(avgVol > 0 ? lastVol / avgVol : 1, prevAvg > 0 ? prevVol / prevAvg : 1) : (avgVol > 0 ? lastVol / avgVol : 1)).toFixed(2));
+              return {
+                sym,
+                tf,
+                direction: rbDir,
+                confirmed,
+                strengthPct: rb.strengthPct,
+                score: dec.score,
+                price: lastP,
+                change24h: item.change24h,
+                rsi15: der.rsi,
+                rsi1h,
+                volRatio,
+                support: sr.support,
+                resistance: sr.resistance,
+                directionLabelAr: rb.directionLabelAr,
+                directionLabelEn: rb.directionLabelEn,
+                verdictAr: rb.verdictAr,
+                verdictEn: rb.verdictEn,
+                adviceAr: rb.adviceAr,
+                adviceEn: rb.adviceEn,
+                plan,
+              };
+            };
+
+            const c5 = evalTf('5m', bars5m);
+            const c15 = evalTf('15m', bars15m);
+            if (!c5) return c15;
+            if (!c15) return c5;
+            if (c15.confirmed && !c5.confirmed) return c15;
+            if (c5.confirmed && !c15.confirmed) return c5;
+            return c15.strengthPct >= c5.strengthPct ? c15 : c5;
           } catch {
-            // skip item on error
+            return null;
+          }
+        };
+
+        const evalResults: NativeScanItem[] = [];
+        for (let i = 0; i < candidates.length; i += 5) {
+          const batch = candidates.slice(i, i + 5);
+          const res = await Promise.all(batch.map(evalPair));
+          for (const r of res) if (r) evalResults.push(r);
+        }
+
+        evalResults.sort(
+          (a, b) =>
+            Number(b.confirmed) - Number(a.confirmed) ||
+            b.strengthPct - a.strengthPct ||
+            b.score - a.score
+        );
+
+        const picked: NativeScanItem[] = [];
+        const usedSyms = new Set<string>();
+        const topBull = evalResults.find((c) => c.direction === 'BULLISH' && c.confirmed) || evalResults.find((c) => c.direction === 'BULLISH');
+        const topBear = evalResults.find((c) => c.direction === 'BEARISH' && c.confirmed) || evalResults.find((c) => c.direction === 'BEARISH');
+        if (topBull) {
+          picked.push(topBull);
+          usedSyms.add(topBull.sym);
+        }
+        if (topBear && !usedSyms.has(topBear.sym)) {
+          picked.push(topBear);
+          usedSyms.add(topBear.sym);
+        }
+        for (const c of evalResults) {
+          if (picked.length >= 5) break;
+          if (!usedSyms.has(c.sym)) {
+            picked.push(c);
+            usedSyms.add(c.sym);
           }
         }
+        picked.sort(
+          (a, b) =>
+            Number(b.confirmed) - Number(a.confirmed) ||
+            b.strengthPct - a.strengthPct ||
+            b.score - a.score
+        );
+
+        const cards = picked.slice(0, 5).map((r, idx) => {
+          const dirTagAr = r.direction === 'BEARISH'
+            ? (r.confirmed ? '🔴 ارتداد هبوطي قوي ومؤكد (SHORT)' : '🟠 ارتداد هبوطي قيد التشكّل (SHORT)')
+            : (r.confirmed ? '🟢 ارتداد صعودي قوي ومؤكد (LONG)' : '🟡 ارتداد صعودي قيد التشكّل (LONG)');
+          const dirTagEn = r.direction === 'BEARISH'
+            ? (r.confirmed ? '🔴 Strong Confirmed Bearish Rejection (SHORT)' : '🟠 Developing Bearish Setup (SHORT)')
+            : (r.confirmed ? '🟢 Strong Confirmed Bullish Rebound (LONG)' : '🟡 Developing Bullish Setup (LONG)');
+          return lang === 'ar'
+            ? `**${idx + 1}. ${r.sym}** [${r.tf}] — ${dirTagAr}\n* **السعر:** \`$${r.plan.currentPrice}\` | **القوة:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **فوليوم:** ${r.volRatio}x\n* **الشرح والأسباب:** ${r.verdictAr} — ${r.adviceAr} (دعم: \`$${r.support}\` | مقاومة: \`$${r.resistance}\`)\n* **الدخول:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``
+            : `**${idx + 1}. ${r.sym}** [${r.tf}] — ${dirTagEn}\n* **Price:** \`$${r.plan.currentPrice}\` | **Strength:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **Vol:** ${r.volRatio}x\n* **Reasons & Analysis:** ${r.verdictEn} — ${r.adviceEn} (Support: \`$${r.support}\` | Resistance: \`$${r.resistance}\`)\n* **Entry:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``;
+        });
         const reply = lang === 'ar'
-          ? `### 📡 ملخص فرص الماسح (${hProfile.labelAr} — ${hProfile.timeframes.scannerLabel})\n${cards.join('\n')}\n\n* **تنبيه:** لا تخاطر بأكثر من 2% من الرصيد والتزم بوقف الخسارة.`
-          : `### 📡 Scanner Opportunities Summary (${hProfile.labelEn} — ${hProfile.timeframes.scannerLabel})\n${cards.join('\n')}\n\n* **Note:** Cap risk at 2% per trade and always enforce the stop-loss.`;
+          ? `### 🎯 أفضل ${cards.length} عملات ارتداد الآن (صعودي + هبوطي) — ${hProfile.labelAr}\n${cards.join('\n\n')}\n\n* **تنبيه:** لا تخاطر بأكثر من 2% من الرصيد والتزم بوقف الخسارة.`
+          : `### 🎯 Top ${cards.length} Bullish & Bearish Rebound Coins — ${hProfile.labelEn}\n${cards.join('\n\n')}\n\n* **Note:** Cap risk at 2% per trade and always enforce the stop-loss.`;
         return jsonResponse({ reply, nativeQuant: true });
       }
 
@@ -1859,6 +1998,11 @@ export async function handleNativeApiRequest(
       const srBuy = evaluateSupportResistanceGuard(engineInputs, 'BUY');
       const rebound = detectFirstCandleRebound({ ...engineInputs, rsi: rsi15, whaleActivity: derived.whaleActivity });
 
+      const srSell = evaluateSupportResistanceGuard(engineInputs, 'SELL');
+      const rbDirSide: 'BUY' | 'SELL' = rebound.direction === 'BEARISH' ? 'SELL' : 'BUY';
+      const srActive = rbDirSide === 'SELL' ? srSell : srBuy;
+      const strictlyConfirmed = rebound.isStrongConfirmed && !rebound.isFakeoutWarning && srActive.passed;
+
       const trendUp = ema9 >= ema21 && price >= ema21;
       const trend1hUp = ema9_1h > 0 && ema21_1h > 0 ? ema9_1h >= ema21_1h && price >= ema21_1h : trendUp;
       const support = srBuy.support > 0 ? srBuy.support : low24 > 0 ? low24 : price * 0.97;
@@ -1874,11 +2018,11 @@ export async function handleNativeApiRequest(
 
       const horizonId = normalizeTradingHorizon(body.tradingHorizon);
       const hProfile = resolveEffectiveHorizonProfile(horizonId, body.horizonOverrides);
-      const planDir: 'LONG' | 'SHORT' = rebound.isStrongConfirmed
+      const planDir: 'LONG' | 'SHORT' = strictlyConfirmed
         ? (rebound.direction === 'BULLISH' ? 'LONG' : 'SHORT')
         : decision.action === 'SELL'
           ? 'SHORT'
-          : (rsi15 <= 46 || trendUp ? 'LONG' : 'SHORT');
+          : (rsi15 >= 65 ? 'SHORT' : (rsi15 <= 46 || trendUp ? 'LONG' : 'SHORT'));
       const coinPlan = computeHorizonTradePlan({
         horizon: horizonId,
         direction: planDir,
@@ -1888,26 +2032,49 @@ export async function handleNativeApiRequest(
         low24h: low24,
         leverage: hProfile.risk.recommendedLeverage,
         overrides: body.horizonOverrides,
-        confirmationStatus: rebound.isStrongConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
+        confirmationStatus: strictlyConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
       });
 
-      const willReboundAr = rebound.verdictAr;
-      const willReboundEn = rebound.verdictEn;
-      const adviceLineAr = !rebound.isStrongConfirmed && !rebound.isFakeoutWarning && !srBuy.passed
-        ? 'لا تدخل شراء الآن؛ الدعم هش ومهدد بالكسر — انتظر تماسكاً واضحاً بسيولة قوية.'
-        : rebound.adviceAr;
-      const adviceLineEn = !rebound.isStrongConfirmed && !rebound.isFakeoutWarning && !srBuy.passed
-        ? 'Avoid LONG entries; support is weak — wait for a strong volume hold.'
-        : rebound.adviceEn;
+      let willReboundAr = rebound.verdictAr;
+      let willReboundEn = rebound.verdictEn;
+      let adviceLineAr = rebound.adviceAr;
+      let adviceLineEn = rebound.adviceEn;
+      if (rebound.isStrongConfirmed && !srActive.passed) {
+        willReboundAr = rbDirSide === 'SELL'
+          ? 'لا يوجد ارتداد هبوطي مؤكد — السعر يخترق مقاومة صعوداً (خطر استمرار الصعود)'
+          : 'لا يوجد ارتداد صعودي مؤكد — السعر يضغط على دعم هش (خطر كسر هبوطي)';
+        willReboundEn = rbDirSide === 'SELL'
+          ? 'NO confirmed bearish rejection — price breaking resistance upwards'
+          : 'NO confirmed bullish rebound — price pressuring weak support';
+        adviceLineAr = 'لا تدخل الآن؛ انتظر تأكيد إغلاق شمعة انعكاس واضحة مع احترام مستوى الدعم/المقاومة.';
+        adviceLineEn = 'Stay out until candle close confirms respect of key S/R.';
+      } else if (!strictlyConfirmed && !rebound.isFakeoutWarning) {
+        if (!srSell.passed) {
+          willReboundAr = 'لا يوجد ارتداد هبوطي مؤكد — السعر يضغط/يخترق مقاومة صعوداً';
+          willReboundEn = 'NO bearish rejection — price pressuring/breaking resistance upwards';
+          adviceLineAr = 'لا تدخل بيع (SHORT) الآن؛ راقب إما ثبات الاختراق الصعودي أو ظهور شمعة رفض بيعي واضحة من المقاومة.';
+          adviceLineEn = 'Avoid SHORT entries here; wait for breakout confirmation or a clear bearish rejection candle at resistance.';
+        } else if (!srBuy.passed) {
+          willReboundAr = 'كسر دعم هبوطي قيد التشكّل — لا يوجد ارتداد صعودي (احذر الشراء)';
+          willReboundEn = 'Bearish support breakdown forming — NO bullish rebound (avoid LONG)';
+          adviceLineAr = 'لا تدخل شراء الآن؛ الدعم مكسور — إما انتظار تماسك قاع جديد أو دراسة بيع (SHORT) إذا تأكد الكسر بفوليوم عالٍ.';
+          adviceLineEn = 'Avoid LONG entries; support is weak/broken — wait for reclaim or confirmed bearish breakdown for SHORT.';
+        } else if (rsi15 >= 65) {
+          willReboundAr = 'منطقة تشبع شرائي عند مقاومة — ترقّب احتمال ارتداد هبوطي (تصحيح)';
+          willReboundEn = 'Overbought zone near resistance — watch for potential bearish rejection/pullback';
+          adviceLineAr = 'تجنب الشراء من القمة؛ راقب إغلاق شمعة حمراء انعكاسية أو ذيل علوي لدراسة بيع (SHORT) أو جني أرباح الشراء.';
+          adviceLineEn = 'Do not chase highs; watch for a bearish reversal candle/wick for SHORT or take LONG profits.';
+        }
+      }
 
-      const confirmAr = rebound.isStrongConfirmed
+      const confirmAr = strictlyConfirmed
         ? 'مؤكد وقوي (اجتاز فلاتر الارتداد الكاذب)'
-        : rebound.isFakeoutWarning
+        : rebound.isFakeoutWarning || !srActive.passed
           ? 'تحذير: ضعيف / محتمل كاذب — لا تدخل'
           : 'غير مؤكد (انتظر إغلاق شمعة تأكيد)';
-      const confirmEn = rebound.isStrongConfirmed
+      const confirmEn = strictlyConfirmed
         ? 'Confirmed Strong (passed anti-fakeout filters)'
-        : rebound.isFakeoutWarning
+        : rebound.isFakeoutWarning || !srActive.passed
           ? 'Warning: Weak / Likely Fakeout — stay out'
           : 'Unconfirmed (await candle close)';
 

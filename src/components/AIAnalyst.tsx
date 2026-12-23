@@ -115,6 +115,8 @@ export default function AIAnalyst({
   const [reviewsLoading, setReviewsLoading] = useState<boolean>(false);
   const [isVolDropdownOpen, setIsVolDropdownOpen] = useState<boolean>(false);
   const [volOrderSymbols, setVolOrderSymbols] = useState<string[]>([]);
+  const volOrderSymbolsRef = useRef<string[]>(volOrderSymbols);
+  volOrderSymbolsRef.current = volOrderSymbols;
   const lastVolOrderRefreshRef = useRef<number>(0);
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
   const [savedTargetsVersion, setSavedTargetsVersion] = useState<number>(0);
@@ -254,17 +256,18 @@ export default function AIAnalyst({
   useEffect(() => {
     if (isVolDropdownOpen || parsedPairs.length === 0) return;
     const now = Date.now();
-    const knownSet = new Set(volOrderSymbols);
+    const curOrder = volOrderSymbolsRef.current;
+    const knownSet = new Set(curOrder);
     const hasNewSymbol = parsedPairs.some((p) => !knownSet.has(p.symbol));
-    if (volOrderSymbols.length === 0 || hasNewSymbol || now - lastVolOrderRefreshRef.current >= 30_000) {
+    if (curOrder.length === 0 || hasNewSymbol || now - lastVolOrderRefreshRef.current >= 30_000) {
       lastVolOrderRefreshRef.current = now;
       const nextOrder = [...parsedPairs].sort((a, b) => b.volatility - a.volatility).map((p) => p.symbol);
       setVolOrderSymbols(nextOrder);
-      if (!selectedSymbol && nextOrder[0]) {
-        setSelectedSymbol(nextOrder[0]);
+      if (nextOrder[0]) {
+        setSelectedSymbol((prev) => prev || nextOrder[0]);
       }
     }
-  }, [parsedPairs, isVolDropdownOpen, volOrderSymbols, selectedSymbol]);
+  }, [parsedPairs, isVolDropdownOpen]);
 
   const sortedPairsByVol = useMemo(() => {
     if (volOrderSymbols.length === 0) {
@@ -1040,14 +1043,16 @@ export default function AIAnalyst({
             <div className="flex flex-wrap gap-1.5">
               {(lang === 'ar'
                 ? [
-                    'ابحث عن أفضل عملة للارتداد الآن',
+                    'ابحث عن أفضل 5 عملات ارتداد (صعودي وهبوطي)',
+                    'حللي هذه العملة (صعودي / هبوطي)',
                     'شغّل رادار الارتداد',
                     'افتح العقود الآجلة',
                     'اضبط الرافعة على 8x',
                     'خلّي نسبة الارتداد 80%',
                   ]
                 : [
-                    'Scan best Binance rebound now',
+                    'Find top 5 bullish & bearish rebounds',
+                    'Analyze this coin (Bullish / Bearish)',
                     'Enable Rebound Radar',
                     'Open Futures page',
                     'Set leverage to 8x',

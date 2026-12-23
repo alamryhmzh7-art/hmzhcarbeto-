@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { History, TrendingUp, TrendingDown, Zap } from 'lucide-react';
+import { History, TrendingUp, TrendingDown, Zap, Clock, Calendar } from 'lucide-react';
+import { formatOpenDuration, formatTradeDateTime, useNowTick } from '../utils/tradeTime';
 
 interface Trade {
   id: string;
@@ -10,6 +11,7 @@ interface Trade {
   margin: number;
   leverage: number;
   realizedPnl: number;
+  isDemo?: boolean;
   timestamp: string;
 }
 
@@ -20,6 +22,7 @@ interface BotTradesHistoryProps {
 export default function BotTradesHistory({ lang }: BotTradesHistoryProps) {
   const [trades, setTrades] = useState<Trade[]>([]);
   const [botEnabled, setBotEnabled] = useState(true);
+  const nowMs = useNowTick(15000, trades.length > 0);
 
   useEffect(() => {
     fetch('/api/health')
@@ -106,8 +109,20 @@ export default function BotTradesHistory({ lang }: BotTradesHistoryProps) {
                     <span className={`px-1.5 rounded font-black text-[9px] ${trade.side?.includes('LONG') ? 'bg-emerald-950/80 text-emerald-400 border border-emerald-900/50' : 'bg-rose-950/80 text-rose-400 border border-rose-900/50'}`}>
                       {trade.side ? trade.side.replace('_SCALP', '') : trade.side} {trade.leverage}x
                     </span>
+                    <span className={`px-1.5 py-0.5 rounded text-[8px] font-bold border ${trade.isDemo !== false ? 'bg-amber-950/50 text-amber-300 border-amber-500/30' : 'bg-indigo-950/50 text-indigo-300 border-indigo-500/30'}`}>
+                      {trade.isDemo !== false ? (lang === 'ar' ? 'تجريبي 🧪' : 'DEMO 🧪') : (lang === 'ar' ? 'حقيقي ⚡' : 'LIVE ⚡')}
+                    </span>
                  </div>
-                 <span className="text-[9px] text-slate-500">{new Date(trade.timestamp).toLocaleString()}</span>
+                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[9.5px] font-mono text-slate-400">
+                   <span className="inline-flex items-center gap-1">
+                     <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                     <span dir="ltr">{formatTradeDateTime(trade.timestamp, lang)}</span>
+                   </span>
+                   <span className="inline-flex items-center gap-1 text-sky-300 font-bold">
+                     <Clock className="w-2.5 h-2.5" />
+                     <span>{lang === 'ar' ? 'منذ:' : ''} {formatOpenDuration(trade.timestamp, nowMs, lang)}{lang === 'en' ? ' ago' : ''}</span>
+                   </span>
+                 </div>
                </div>
                
                <div className="flex flex-col text-right">

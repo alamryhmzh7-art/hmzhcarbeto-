@@ -1,6 +1,7 @@
 import React from 'react';
 import { FuturesPosition } from '../types';
-import { X, TrendingUp, TrendingDown, Cpu, Sparkles, Target, ShieldCheck, BarChart2, AlertTriangle } from 'lucide-react';
+import { X, TrendingUp, TrendingDown, Cpu, Sparkles, Target, ShieldCheck, BarChart2, AlertTriangle, Clock, Calendar } from 'lucide-react';
+import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 
 interface ActivePositionsListProps {
   positions: FuturesPosition[];
@@ -17,6 +18,8 @@ function formatPriceSmart(price: number): string {
 }
 
 export default function ActivePositionsList({ positions, onClosePosition, onSelectSymbol, lang }: ActivePositionsListProps) {
+  const nowMs = useNowTick(1000, positions.length > 0);
+
   if (positions.length === 0) {
     return (
       <div className="text-center p-6 text-slate-500 text-xs">
@@ -133,16 +136,41 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                     </div>
                   ) : null}
                 </div>
+                {(() => {
+                  const openTs = parseTradeTimestamp(p.timestamp ?? (p as any).openTime);
+                  const ageHours = openTs ? (nowMs - openTs) / 3600000 : 0;
+                  const isLongOpen = ageHours >= 24;
+                  return (
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 mt-1.5 text-[10px] font-mono">
+                      <span className="inline-flex items-center gap-1 text-slate-400">
+                        <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                        <span className="text-slate-500 font-sans">{lang === 'ar' ? 'تاريخ الفتح:' : 'Opened:'}</span>
+                        <span dir="ltr">{formatTradeDateTime(openTs, lang)}</span>
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold ${
+                          isLongOpen
+                            ? 'bg-amber-950/60 border-amber-500/40 text-amber-300'
+                            : 'bg-sky-950/50 border-sky-500/30 text-sky-300'
+                        }`}
+                      >
+                        <Clock className="w-2.5 h-2.5" />
+                        <span>{lang === 'ar' ? 'مفتوحة منذ:' : 'Open:'}</span>
+                        <span>{formatOpenDuration(openTs, nowMs, lang)}</span>
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
               
               <div className="flex items-center gap-3 shrink-0">
                 <div className="text-right">
                   <div className={`flex items-center justify-end gap-1 font-mono text-xs font-bold ${isPositive ? 'text-emerald-400' : 'text-rose-400'}`}>
                     {isPositive ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}
-                    ${p.unrealizedPnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
+                    ${(Number(p.unrealizedPnl) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}
                   </div>
                   <div className={`text-[10px] font-mono ${isPositive ? 'text-emerald-500' : 'text-rose-500'}`}>
-                    {p.unrealizedPnlPercent.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
+                    {(Number(p.unrealizedPnlPercent) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%
                   </div>
                 </div>
 

@@ -231,10 +231,18 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
   const bounceFromLowPct = swingLow > 0 ? ((pCurrent - swingLow) / swingLow) * 100 : 0;
   const dropFromHighPct = swingHigh > 0 ? ((swingHigh - pCurrent) / swingHigh) * 100 : 0;
 
+  // Volatility-aware extension threshold so higher timeframes (1h/4h) and clean breakouts aren't wrongly killed at 1.25%
+  const rangeSample = closed.slice(-10).filter((b) => b.low > 0);
+  const avgBarRangePct =
+    rangeSample.length >= 3
+      ? rangeSample.reduce((s, b) => s + ((b.high - b.low) / b.low) * 100, 0) / rangeSample.length
+      : 0.45;
+  const extendedThresholdPct = Math.min(6.5, Math.max(1.8, avgBarRangePct * 4.2));
+
   const currIsGreen = curr.close > curr.open || curr.close > prev.close * 1.0002;
   const currIsRed = curr.close < curr.open || curr.close < prev.close * 0.9998;
-  const isLateBuy = (consecGreenClosed >= 2 && currIsGreen) || bounceFromLowPct > 1.25;
-  const isLateSell = (consecRedClosed >= 2 && currIsRed) || dropFromHighPct > 1.25;
+  const isLateBuy = (consecGreenClosed >= 4 && currIsGreen) || bounceFromLowPct > extendedThresholdPct;
+  const isLateSell = (consecRedClosed >= 4 && currIsRed) || dropFromHighPct > extendedThresholdPct;
 
   const last4Closed = closed.slice(-4);
   const redInLast4 = last4Closed.filter((c) => c.close <= c.open).length;
@@ -403,13 +411,13 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
 
   const isStrongBull =
     bullCandidate &&
-    consecGreenClosed <= 1 &&
+    (consecGreenClosed <= 1 || (consecGreenClosed === 2 && bounceFromLowPct >= 0.25 && volRatio >= 1.15)) &&
     bullStrength >= 68 &&
     bounceFromLowPct >= 0.20 &&
     srBuy.passed &&
     !(hasVolumeData && volRatio < 0.85) &&
     (strongBullBody || strongHammer) &&
-    !(inputs.btcTrend === 'DOWN' && localRsi > 34);
+    !(inputs.btcTrend === 'DOWN' && localRsi > 40);
 
   // Score Bearish Rejection / Rebound Candidate (0–98%)
   const bearCandidate =
@@ -482,13 +490,13 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
 
   const isStrongBear =
     bearCandidate &&
-    consecRedClosed <= 1 &&
+    (consecRedClosed <= 1 || (consecRedClosed === 2 && dropFromHighPct >= 0.25 && volRatio >= 1.15)) &&
     bearStrength >= 68 &&
     dropFromHighPct >= 0.20 &&
     srSell.passed &&
     !(hasVolumeData && volRatio < 0.85) &&
     (strongBearBody || strongShootingStar) &&
-    !(inputs.btcTrend === 'UP' && localRsi < 66);
+    !(inputs.btcTrend === 'UP' && localRsi < 60);
 
   // Return ONLY genuinely confirmed strong rebound first
   if (isStrongBull && (!isStrongBear || bullStrength >= bearStrength + 4)) {
@@ -538,6 +546,128 @@ export function detectFirstCandleRebound(inputs: EngineInputs): FirstCandleRebou
       verdictEn: `YES — Strong confirmed bearish rejection (${bearStrength}%, -${dropFromHighPct.toFixed(2)}% off $${swingHigh.toFixed(4)})`,
       adviceAr: `تجنب الشراء الآن؛ يمكن دراسة بيع/شورت (SHORT) بحذر للعقود الآجلة بوقف خسارة فوق $${swingHigh.toFixed(4)} أو جني أرباح الصفقات الشرائية المفتوحة.`,
       adviceEn: `Avoid buying here; consider a cautious SHORT with SL above $${swingHigh.toFixed(4)} or take profit on open LONG positions.`,
+    };
+  }
+
+  // Confirmed Trend Breakout / Momentum Continuation (catches market-wide rallies & BTC breakouts cleanly!)
+  const priorBarsForBreak = closed.slice(-14);
+  const priorBreakHigh = priorBarsForBreak.length >= 4 ? Math.max(...priorBarsForBreak.map((b) => b.high)) : 0;
+  const priorBreakLow = priorBarsForBreak.length >= 4 ? Math.min(...priorBarsForBreak.map((b) => b.low)) : 0;
+  const ema9Local = calculateEma(closeCloses, 9);
+  const ema21Local = calculateEma(closeCloses, Math.min(21, closeCloses.length));
+  const bullishTrendStack = Boolean(ema9Local && ema21Local && pCurrent > ema9Local && ema9Local >= ema21Local);
+  const bearishTrendStack = Boolean(ema9Local && ema21Local && pCurrent < ema9Local && ema9Local <= ema21Local);
+  const brokeSwingHigh = priorBreakHigh > 0 && pCurrent >= priorBreakHigh * 1.0005;
+  const brokeSwingLow = priorBreakLow > 0 && pCurrent <= priorBreakLow * 0.9995;
+
+  let bullBreakoutStrength = 0;
+  const bullBreakoutCandidate =
+    !isLateBuy &&
+    (brokeSwingHigh || (bullishTrendStack && currIsGreen)) &&
+    (strongBullBody || (currIsGreen && bodyRatio >= 0.35)) &&
+    localRsi >= 46 &&
+    localRsi <= 72 &&
+    !(hasVolumeData && volRatio < 1.05) &&
+    inputs.btcTrend !== 'DOWN' &&
+    h1Trend !== 'DOWN';
+
+  if (bullBreakoutCandidate) {
+    bullBreakoutStrength = 34;
+    if (brokeSwingHigh) bullBreakoutStrength += 16;
+    if (bullishTrendStack) bullBreakoutStrength += 12;
+    if (strongBullBody) bullBreakoutStrength += 10;
+    if (hasVolumeData) {
+      if (volRatio >= 1.5) bullBreakoutStrength += 16;
+      else if (volRatio >= 1.2) bullBreakoutStrength += 12;
+      else bullBreakoutStrength += 6;
+    } else {
+      bullBreakoutStrength += 8;
+    }
+    if (inputs.btcTrend === 'UP') bullBreakoutStrength += 10;
+    if (h1Trend === 'UP') bullBreakoutStrength += 8;
+    if (localRsi > 66) bullBreakoutStrength -= 6;
+    bullBreakoutStrength = Math.max(50, Math.min(95, Math.round(bullBreakoutStrength)));
+  }
+
+  let bearBreakoutStrength = 0;
+  const bearBreakoutCandidate =
+    !isLateSell &&
+    (brokeSwingLow || (bearishTrendStack && currIsRed)) &&
+    (strongBearBody || (currIsRed && bodyRatio >= 0.35)) &&
+    localRsi <= 54 &&
+    localRsi >= 28 &&
+    !(hasVolumeData && volRatio < 1.05) &&
+    inputs.btcTrend !== 'UP' &&
+    h1Trend !== 'UP';
+
+  if (bearBreakoutCandidate) {
+    bearBreakoutStrength = 34;
+    if (brokeSwingLow) bearBreakoutStrength += 16;
+    if (bearishTrendStack) bearBreakoutStrength += 12;
+    if (strongBearBody) bearBreakoutStrength += 10;
+    if (hasVolumeData) {
+      if (volRatio >= 1.5) bearBreakoutStrength += 16;
+      else if (volRatio >= 1.2) bearBreakoutStrength += 12;
+      else bearBreakoutStrength += 6;
+    } else {
+      bearBreakoutStrength += 8;
+    }
+    if (inputs.btcTrend === 'DOWN') bearBreakoutStrength += 10;
+    if (h1Trend === 'DOWN') bearBreakoutStrength += 8;
+    if (localRsi < 34) bearBreakoutStrength -= 6;
+    bearBreakoutStrength = Math.max(50, Math.min(95, Math.round(bearBreakoutStrength)));
+  }
+
+  const isStrongBullBreakout = bullBreakoutCandidate && bullBreakoutStrength >= 68 && srBuy.passed;
+  const isStrongBearBreakout = bearBreakoutCandidate && bearBreakoutStrength >= 68 && srSell.passed;
+
+  if (isStrongBullBreakout && (!isStrongBearBreakout || bullBreakoutStrength >= bearBreakoutStrength + 4)) {
+    const breakTag = brokeSwingHigh ? `اختراق القمة السابقة $${priorBreakHigh.toFixed(4)}` : 'زخم صعودي متسارع فوق EMA9/EMA21';
+    return {
+      signal: 'BUY',
+      isFirstCandle: true,
+      isLateMultiCandle: false,
+      lateDirection: 'NONE',
+      consecutiveSameDir: consecGreenClosed + 1,
+      bounceFromLowPct,
+      dropFromHighPct,
+      reason: `Confirmed Bullish Breakout ${bullBreakoutStrength}% (${brokeSwingHigh ? 'range breakout' : 'trend continuation'}, vol ${volRatio.toFixed(2)}x, RSI ${localRsi.toFixed(1)})`,
+      direction: 'BULLISH',
+      quality: 'CONFIRMED_STRONG',
+      strengthPct: bullBreakoutStrength,
+      isStrongConfirmed: true,
+      isFakeoutWarning: false,
+      directionLabelAr: 'اختراق صعودي قوي ومؤكد (مع الاتجاه)',
+      directionLabelEn: 'Confirmed Bullish Breakout (Trend Continuation)',
+      verdictAr: `نعم — فرصة شراء مع الاتجاه بنسبة ${bullBreakoutStrength}% (${breakTag} | فوليوم ${volRatio.toFixed(2)}x | RSI ${localRsi.toFixed(1)})`,
+      verdictEn: `YES — Confirmed bullish breakout/momentum (${bullBreakoutStrength}%, vol ${volRatio.toFixed(2)}x, RSI ${localRsi.toFixed(1)})`,
+      adviceAr: `الاتجاه العام صاعد والزخم مؤكد؛ يمكن دراسة دخول شراء (LONG) عند أقرب إعادة اختبار لمستوى الاختراق مع وقف خسارة أسفل $${swingLow.toFixed(4)} وتأمين الأرباح تدريجياً عند TP1/TP2.`,
+      adviceEn: `Momentum and trend are aligned upward; consider a disciplined LONG on pullback/retest with SL below $${swingLow.toFixed(4)} and stepped exits at TP1/TP2.`,
+    };
+  }
+
+  if (isStrongBearBreakout && (!isStrongBullBreakout || bearBreakoutStrength >= bullBreakoutStrength + 4)) {
+    const breakTag = brokeSwingLow ? `كسر القاع السابق $${priorBreakLow.toFixed(4)}` : 'زخم هبوطي متسارع أسفل EMA9/EMA21';
+    return {
+      signal: 'SELL',
+      isFirstCandle: true,
+      isLateMultiCandle: false,
+      lateDirection: 'NONE',
+      consecutiveSameDir: consecRedClosed + 1,
+      bounceFromLowPct,
+      dropFromHighPct,
+      reason: `Confirmed Bearish Breakdown ${bearBreakoutStrength}% (${brokeSwingLow ? 'range breakdown' : 'trend continuation'}, vol ${volRatio.toFixed(2)}x, RSI ${localRsi.toFixed(1)})`,
+      direction: 'BEARISH',
+      quality: 'CONFIRMED_STRONG',
+      strengthPct: bearBreakoutStrength,
+      isStrongConfirmed: true,
+      isFakeoutWarning: false,
+      directionLabelAr: 'كسر هبوطي قوي ومؤكد (مع الاتجاه)',
+      directionLabelEn: 'Confirmed Bearish Breakdown (Trend Continuation)',
+      verdictAr: `نعم — فرصة بيع (SHORT) مع الاتجاه بنسبة ${bearBreakoutStrength}% (${breakTag} | فوليوم ${volRatio.toFixed(2)}x | RSI ${localRsi.toFixed(1)})`,
+      verdictEn: `YES — Confirmed bearish breakdown/momentum (${bearBreakoutStrength}%, vol ${volRatio.toFixed(2)}x, RSI ${localRsi.toFixed(1)})`,
+      adviceAr: `الزخم الهبوطي مؤكد؛ تجنب الشراء الآن ويمكن دراسة شورت (SHORT) بحذر مع وقف خسارة فوق $${swingHigh.toFixed(4)} وجني الأرباح تدريجياً عند TP1/TP2.`,
+      adviceEn: `Bearish momentum is confirmed; avoid buying and consider a cautious SHORT with SL above $${swingHigh.toFixed(4)} and stepped exits at TP1/TP2.`,
     };
   }
 
@@ -713,8 +843,16 @@ export function evaluateSupportResistanceGuard(
       };
     }
   } else if (direction === 'SELL') {
-    // 1. Price breaking above structural resistance
-    if (priorResistance > 0 && pCurrent > priorResistance * 1.0015) {
+    const lastRange = Math.max(0, lastClosed.high - lastClosed.low);
+    const lastUpperWickRatio =
+      lastRange > 0 ? (lastClosed.high - Math.max(lastClosed.open, lastClosed.close)) / lastRange : 0;
+    const isBearishSweepRejection =
+      (lastClosed.close < lastClosed.open || lastUpperWickRatio >= 0.45) &&
+      pCurrent <= lastClosed.open &&
+      pCurrent < lastClosed.high * 0.9975;
+
+    // 1. Price holding a genuine bullish breakout above structural resistance
+    if (priorResistance > 0 && pCurrent > priorResistance * 1.0015 && !isBearishSweepRejection) {
       return {
         passed: false,
         reason: `Resistance Breakout Guard: Price ($${pCurrent.toFixed(4)}) broke above resistance ($${priorResistance.toFixed(4)})`,
@@ -726,7 +864,7 @@ export function evaluateSupportResistanceGuard(
     // 2. Price pressing against resistance under consecutive bullish candles without rejection
     const nearResistance = priorResistance > 0 && pCurrent >= priorResistance * 0.997;
     const stillPushing = pCurrent >= prevClosed.close && lastClosed.close >= prevClosed.close;
-    if (nearResistance && consecGreen >= 2 && stillPushing) {
+    if (nearResistance && consecGreen >= 2 && stillPushing && !isBearishSweepRejection) {
       return {
         passed: false,
         reason: `Resistance Pressure Guard: Testing resistance ($${priorResistance.toFixed(4)}) under ${consecGreen} bullish candles without rejection`,

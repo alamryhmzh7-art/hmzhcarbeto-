@@ -24,7 +24,7 @@ export default function ToastList({ lang, toasts, onDismiss }: ToastListProps) {
       style={{ direction: lang === 'ar' ? 'rtl' : 'ltr' }}
       id="arbitrage-toast-hub"
     >
-      <AnimatePresence mode="popLayout">
+      <AnimatePresence>
         {toasts.map((toast) => (
           <ToastItem
             key={toast.id}

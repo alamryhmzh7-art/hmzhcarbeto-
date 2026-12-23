@@ -7,15 +7,16 @@ import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import BotTradesHistory from './BotTradesHistory';
 import { PostMortemAnalysis } from './PostMortemAnalysis';
 import { BotTradingErrorBoundary } from './BotTradingErrorBoundary';
-import { MarketPair, TradingBot, BotType, GridBotConfig, DcaBotConfig, AdvisorTargetPlan } from '../types';
+import { MarketPair, TradingBot, BotType, GridBotConfig, DcaBotConfig, AdvisorTargetPlan, FuturesPosition, TradeOrder } from '../types';
 import { ARABIC_DICT, INITIAL_PAIRS } from '../utils/marketData';
-import { Play, Pause, Trash2, Cpu, Sparkles, TrendingUp, DollarSign, Layers, Wallet, Percent, ShieldAlert, AlertTriangle, TrendingDown, BarChart3, Sliders, Search, Activity, Zap, CheckCircle2, Compass, Crosshair, Award, ChevronLeft, ChevronRight, Target } from 'lucide-react';
+import { Play, Pause, Trash2, Cpu, Sparkles, TrendingUp, DollarSign, Layers, Wallet, Percent, ShieldAlert, AlertTriangle, TrendingDown, BarChart3, Sliders, Search, Activity, Zap, CheckCircle2, Compass, Crosshair, Award, ChevronLeft, ChevronRight, Target, Clock, Calendar } from 'lucide-react';
 import {
   ADVISOR_TARGET_UPDATED_EVENT,
   formatAdvisorPrice,
   getAdvisorTarget,
 } from '../utils/advisorTargets';
 import { emitSettingsDirty } from '../utils/cloudSyncBus';
+import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Cell, CartesianGrid } from 'recharts';
 
 const WEEKLY_BAR_MARGIN = { top: 10, right: 10, left: -25, bottom: 0 };
@@ -32,13 +33,14 @@ const formatUsdTick = (val: any) => `$${val}`;
 const WeeklyProfitTooltip = React.memo(({ active, payload, lang }: any) => {
   if (active && payload && payload.length) {
     const data = payload[0].payload;
+    const val = Number(data.profit ?? 0);
     return (
       <div className="bg-slate-950/95 border border-slate-800 p-2.5 rounded-lg text-right sm:text-left text-[11px] space-y-1 shadow-[0_4px_12px_rgba(0,0,0,0.5)]">
         <span className="font-bold text-slate-300 block text-[10px]">
           {data.name} {data.isToday ? (lang === 'ar' ? '(اليوم)' : '(Today)') : ''}
         </span>
-        <div className="flex items-center gap-1 text-emerald-400 font-bold font-mono">
-          <span>+{Number(data.profit ?? 0).toFixed(1)} USDT</span>
+        <div className={`flex items-center gap-1 font-bold font-mono ${val >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+          <span>{val >= 0 ? '+' : ''}{val.toFixed(2)} USDT</span>
         </div>
       </div>
     );
@@ -81,6 +83,8 @@ interface BotTradingProps {
   pairs?: MarketPair[];
   isLiveTrading?: boolean;
   isVisible?: boolean;
+  futuresPositions?: FuturesPosition[];
+  orders?: TradeOrder[];
 }
 
 export default function BotTrading({
@@ -96,6 +100,8 @@ export default function BotTrading({
   pairs,
   isLiveTrading = false,
   isVisible = true,
+  futuresPositions = [],
+  orders = [],
 }: BotTradingProps) {
   const d = ARABIC_DICT;
 
@@ -115,7 +121,6 @@ export default function BotTrading({
       ? savedBuilderPrefs.rightPanelTab
       : 'bots'
   );
-  const [deployedSymbols, setDeployedSymbols] = useState<string[]>([]);
   const [scannerFilter, setScannerFilter] = useState<'ALL' | 'STRONG'>(() =>
     savedBuilderPrefs.scannerFilter === 'STRONG' ? 'STRONG' : 'ALL'
   );
@@ -141,15 +146,14 @@ export default function BotTrading({
     const logInterval = setInterval(() => {
       const activePairsList = pairsRef.current || INITIAL_PAIRS;
       const randomPair = activePairsList[Math.floor(Math.random() * activePairsList.length)];
-      const isOversold = Math.random() > 0.45;
-      const fakeRsi = isOversold ? Math.floor(21 + Math.random() * 14) : Math.floor(66 + Math.random() * 12);
+      const liveRsiVal = Math.min(Math.max(Math.round(50 + ((Number(randomPair.change24h) || 0) * 3.8)), 14), 86);
       
       const actions_ar = [
-        `🦅 الصقر الكاسر رصد انحرافاً إيجابياً لزوج ${randomPair.symbol} عند RSI = ${fakeRsi}... تهيئة الانقضاض لشراء القاع الموعود!`,
+        `🦅 الصقر الكاسر رصد انحرافاً إيجابياً لزوج ${randomPair.symbol} عند RSI = ${liveRsiVal}... تهيئة الانقضاض لشراء القاع الموعود!`,
         `🎯 الصقر الجارح رصد كسر هابط واختبار للدعم الصخري عند $${randomPair.currentPrice.toLocaleString()}... تأمين الصفقات قيد المراقبة اللحظية!`,
-        `⚡ هجوم مباغت! صقر "قناص الفرص" يحصد أرباح ارتداد فوري على زوج ${randomPair.symbol}، مع تمرير الصفقات الحية بنجاح!`,
-        `📡 رادار صيد السوق: جميع صقور المنصة تدور في سماء بينانس واصلة بلا انقطاع لرؤية أي ارتعاد حجم فوري (Volume Surge).`,
-        `🏆 [حصاد الصيد اللحظي] بوتات التداول تحقق عائداً تراكمياً وتستشعر صعوداً إيجابياً مذهلاً لزوج ${randomPair.symbol} الآن!`
+        `⚡ هجوم مباغت! صقر "قناص الفرص" يفحص سيولة زوج ${randomPair.symbol}، مع تمرير الإشارات الحية بنجاح!`,
+        `📡 رادار صيد السوق: جميع صقور المنصة تراقب بيانات بينانس الحية بلا انقطاع لرؤية أي انعكاس زخم فوري.`,
+        `🏆 [مراقبة اللحظة] بوتات التداول تتابع حركة السعر الفورية لزوج ${randomPair.symbol} الآن!`
       ];
 
       const newLog = `[${new Date().toLocaleTimeString('ar-EG', { hour12: false })}] ${actions_ar[Math.floor(Math.random() * actions_ar.length)]}`;
@@ -157,9 +161,9 @@ export default function BotTrading({
       
       setActiveEagleHunt({
         symbol: randomPair.symbol,
-        rsi: fakeRsi,
+        rsi: liveRsiVal,
         targetPrice: randomPair.currentPrice,
-        signalStrength: Math.floor(82 + Math.random() * 17)
+        signalStrength: Math.min(99, Math.max(55, Math.round(55 + Math.abs(50 - liveRsiVal) * 1.4)))
       });
     }, 4200);
 
@@ -170,7 +174,10 @@ export default function BotTrading({
 
   const handleQuickDeployBot = (item: { symbol: string; rsi: number; volatility: number; recBotType: BotType }) => {
     const coinObj = (pairs || INITIAL_PAIRS).find(p => p.symbol === item.symbol) || INITIAL_PAIRS[0];
-    const cp = coinObj.currentPrice;
+    const rawCp = Number(coinObj?.currentPrice);
+    const cp = Number.isFinite(rawCp) && rawCp > 0 ? rawCp : 100;
+    const futBal = Number(portfolio?.futuresUsdt);
+    const safeFut = Number.isFinite(futBal) ? futBal : 500;
 
     let botConfig: any = {};
     if (item.recBotType === 'GRID') {
@@ -187,8 +194,8 @@ export default function BotTrading({
       };
     } else if (item.recBotType === 'DCA') {
       botConfig = {
-        baseOrderSize: parseFloat((portfolio?.futuresUsdt !== undefined && portfolio.futuresUsdt <= 15 ? 1.0 : 2.0).toFixed(1)),
-        safetyOrderSize: parseFloat((portfolio?.futuresUsdt !== undefined && portfolio.futuresUsdt <= 15 ? 1.0 : 4.0).toFixed(1)),
+        baseOrderSize: parseFloat((safeFut <= 15 ? 1.0 : 2.0).toFixed(1)),
+        safetyOrderSize: parseFloat((safeFut <= 15 ? 1.0 : 4.0).toFixed(1)),
         priceDeviation: 1.5,
         maxSafetyOrders: 4,
         investmentInterval: '2H',
@@ -222,7 +229,6 @@ export default function BotTrading({
     };
 
     onCreateBot(newBot as any);
-    setDeployedSymbols(prev => [...prev, item.symbol]);
   };
 
 
@@ -324,15 +330,47 @@ export default function BotTrading({
 
   const handleDeployOnMostVolatile = () => {
     if (!mostVolatileCoin) return;
-    const botConfig = {
-      symbol: mostVolatileCoin.symbol,
-      type: mostVolatileCoin.recBotType,
-      isSmartMode: true,
-      gridLines: 12,
-      lowerPrice: mostVolatileCoin.currentPrice * 0.90,
-      upperPrice: mostVolatileCoin.currentPrice * 1.10,
-      investment: 50,
-    };
+    const rawCp = Number(mostVolatileCoin.currentPrice);
+    const cp = Number.isFinite(rawCp) && rawCp > 0 ? rawCp : 100;
+    const dec = cp < 10 ? 4 : 1;
+    let botConfig: any;
+    if (mostVolatileCoin.recBotType === 'GRID') {
+      botConfig = {
+        lowerPrice: parseFloat((cp * 0.9).toFixed(dec)),
+        upperPrice: parseFloat((cp * 1.1).toFixed(dec)),
+        gridLines: 12,
+        investmentAmount: 25,
+        stopLoss: 6,
+        takeProfit: 10,
+        trailingStopLoss: true,
+        trailingTakeProfit: true,
+        sensitivity: 'MEDIUM',
+      };
+    } else if (mostVolatileCoin.recBotType === 'DCA') {
+      botConfig = {
+        baseOrderSize: 5,
+        safetyOrderSize: 10,
+        priceDeviation: 1.5,
+        maxSafetyOrders: 4,
+        investmentInterval: '2H',
+        totalInvestment: 25,
+        trailingStopLoss: true,
+        trailingTakeProfit: true,
+        sensitivity: 'HIGH',
+      };
+    } else {
+      botConfig = {
+        oversoldThreshold: mostVolatileCoin.rsi <= 35 ? Math.max(mostVolatileCoin.rsi - 3, 15) : 30,
+        overboughtThreshold: mostVolatileCoin.rsi >= 65 ? Math.min(mostVolatileCoin.rsi + 3, 85) : 70,
+        rsiPeriod: 14,
+        tradeAmount: 8,
+        stopLoss: 5,
+        takeProfit: 9,
+        trailingStopLoss: true,
+        trailingTakeProfit: true,
+        sensitivity: 'HIGH',
+      };
+    }
     onCreateBot({
       symbol: mostVolatileCoin.symbol,
       type: mostVolatileCoin.recBotType,
@@ -340,9 +378,8 @@ export default function BotTrading({
       isSmartMode: true,
       reboundFocusEnabled: true,
       reboundTimeframes: ['15m', '30m', '1h'],
-      minTradeAmount: 1.0
+      minTradeAmount: 1.0,
     } as any);
-    setDeployedSymbols(prev => [...prev, mostVolatileCoin.symbol]);
   };
 
   const filteredSignals = useMemo(() => {
@@ -490,19 +527,19 @@ export default function BotTrading({
   const [gridInvestment, setGridInvestment] = useState<string>(() =>
     typeof savedBuilderPrefs.gridInvestment === 'string' && savedBuilderPrefs.gridInvestment !== ''
       ? savedBuilderPrefs.gridInvestment
-      : '500'
+      : '50'
   );
 
   // DCA States
   const [baseOrderSize, setBaseOrderSize] = useState<string>(() =>
     typeof savedBuilderPrefs.baseOrderSize === 'string' && savedBuilderPrefs.baseOrderSize !== ''
       ? savedBuilderPrefs.baseOrderSize
-      : '50'
+      : '10'
   );
   const [safetyOrderSize, setSafetyOrderSize] = useState<string>(() =>
     typeof savedBuilderPrefs.safetyOrderSize === 'string' && savedBuilderPrefs.safetyOrderSize !== ''
       ? savedBuilderPrefs.safetyOrderSize
-      : '100'
+      : '15'
   );
   const [priceDeviation, setPriceDeviation] = useState<string>(() =>
     typeof savedBuilderPrefs.priceDeviation === 'string' && savedBuilderPrefs.priceDeviation !== ''
@@ -522,7 +559,7 @@ export default function BotTrading({
   const [dcaInvestment, setDcaInvestment] = useState<string>(() =>
     typeof savedBuilderPrefs.dcaInvestment === 'string' && savedBuilderPrefs.dcaInvestment !== ''
       ? savedBuilderPrefs.dcaInvestment
-      : '600'
+      : '60'
   );
 
   // RSI States
@@ -544,7 +581,7 @@ export default function BotTrading({
   const [rsiTradeAmount, setRsiTradeAmount] = useState<string>(() =>
     typeof savedBuilderPrefs.rsiTradeAmount === 'string' && savedBuilderPrefs.rsiTradeAmount !== ''
       ? savedBuilderPrefs.rsiTradeAmount
-      : '150'
+      : '20'
   );
 
   // Advanced User Configurations
@@ -603,10 +640,10 @@ export default function BotTrading({
     }
   }, [activePair.currentPrice, selectedBotType]);
 
-  // Persist all Bot Builder & Radar preferences continuously
+  // Persist all Bot Builder & Radar preferences continuously only when actually changed
   useEffect(() => {
     try {
-      localStorage.setItem('almoharif_bot_builder_settings_v1', JSON.stringify({
+      const serialized = JSON.stringify({
         rightPanelTab,
         scannerFilter,
         autoPilotVolatile,
@@ -637,8 +674,11 @@ export default function BotTrading({
         stopLossPercent,
         takeProfitPercent,
         useAdvisorTargets,
-      }));
-      emitSettingsDirty();
+      });
+      if (localStorage.getItem('almoharif_bot_builder_settings_v1') !== serialized) {
+        localStorage.setItem('almoharif_bot_builder_settings_v1', serialized);
+        emitSettingsDirty();
+      }
     } catch { /* ignore storage quota errors */ }
   }, [
     rightPanelTab, scannerFilter, autoPilotVolatile, selectedBotType, isSmartMode,
@@ -669,17 +709,17 @@ export default function BotTrading({
         if (typeof p.autoRebalance === 'boolean') setAutoRebalance(p.autoRebalance);
         if (typeof p.lowerPrice === 'string') setLowerPrice(p.lowerPrice);
         if (typeof p.upperPrice === 'string') setUpperPrice(p.upperPrice);
-        if (typeof p.gridLines === 'string') setGridLines(p.gridLines);
+        if (Number.isFinite(Number(p.gridLines)) && Number(p.gridLines) >= 2) setGridLines(Math.round(Number(p.gridLines)));
         if (typeof p.gridInvestment === 'string') setGridInvestment(p.gridInvestment);
         if (typeof p.baseOrderSize === 'string') setBaseOrderSize(p.baseOrderSize);
         if (typeof p.safetyOrderSize === 'string') setSafetyOrderSize(p.safetyOrderSize);
         if (typeof p.priceDeviation === 'string') setPriceDeviation(p.priceDeviation);
-        if (typeof p.maxSafetyOrders === 'string') setMaxSafetyOrders(p.maxSafetyOrders);
-        if (typeof p.dcaInterval === 'string') setDcaInterval(p.dcaInterval);
+        if (Number.isFinite(Number(p.maxSafetyOrders)) && Number(p.maxSafetyOrders) >= 1) setMaxSafetyOrders(Math.round(Number(p.maxSafetyOrders)));
+        if (['1H', '4H', '12H', '1D', '1W'].includes(p.dcaInterval)) setDcaInterval(p.dcaInterval as any);
         if (typeof p.dcaInvestment === 'string') setDcaInvestment(p.dcaInvestment);
         if (typeof p.rsiOversold === 'string') setRsiOversold(p.rsiOversold);
         if (typeof p.rsiOverbought === 'string') setRsiOverbought(p.rsiOverbought);
-        if (typeof p.rsiPeriod === 'string') setRsiPeriod(p.rsiPeriod);
+        if (Number.isFinite(Number(p.rsiPeriod)) && Number(p.rsiPeriod) >= 2) setRsiPeriod(Math.round(Number(p.rsiPeriod)));
         if (typeof p.rsiTradeAmount === 'string') setRsiTradeAmount(p.rsiTradeAmount);
         if (p.sensitivity === 'LOW' || p.sensitivity === 'MEDIUM' || p.sensitivity === 'HIGH') setSensitivity(p.sensitivity);
         if (typeof p.trailingStopLoss === 'boolean') setTrailingStopLoss(p.trailingStopLoss);
@@ -695,13 +735,18 @@ export default function BotTrading({
 
   // Sync grid bounds ONLY when user actively swaps to a different pair after mount
   const prevPairSymbolRef = useRef<string>(activePair.symbol);
+  const activePriceRef = useRef<number>(activePair.currentPrice);
+  activePriceRef.current = activePair.currentPrice;
   useEffect(() => {
     if (prevPairSymbolRef.current !== activePair.symbol) {
       prevPairSymbolRef.current = activePair.symbol;
-      setLowerPrice((activePair.currentPrice * 0.85).toFixed(1));
-      setUpperPrice((activePair.currentPrice * 1.15).toFixed(1));
+      const cp = Number(activePriceRef.current);
+      if (Number.isFinite(cp) && cp > 0) {
+        setLowerPrice((cp * 0.85).toFixed(1));
+        setUpperPrice((cp * 1.15).toFixed(1));
+      }
     }
-  }, [activePair.symbol, activePair.currentPrice]);
+  }, [activePair.symbol]);
 
   // Adjust defaults depending on available Futures USDT ONLY if user hasn't saved custom values
   const hasInitializedDefaultsRef = useRef(Boolean(savedBuilderPrefs.gridInvestment || savedBuilderPrefs.dcaInvestment));
@@ -1001,19 +1046,30 @@ export default function BotTrading({
   // Calc of statistics for all current active bots
   const totalInvestment = activeBots.reduce((acc, bot) => {
     if (bot.type === 'GRID') {
-      const config = bot.config as GridBotConfig;
-      return acc + (config.investmentAmount || 0);
+      const config = (bot.config || {}) as GridBotConfig;
+      return acc + (Number(config.investmentAmount) || 0);
     } else if (bot.type === 'DCA') {
-      const config = bot.config as DcaBotConfig;
-      return acc + (config.totalInvestment || 0);
+      const config = (bot.config || {}) as DcaBotConfig;
+      return acc + (Number(config.totalInvestment) || 0);
     } else {
-      const config = bot.config as any; // RsiBotConfig handling
-      return acc + (config.tradeAmount * 3 || 0); // Estimate tied capital
+      const config = (bot.config || {}) as any; // RsiBotConfig handling
+      return acc + ((Number(config.tradeAmount) || 0) * 3); // Estimate tied capital
     }
   }, 0);
 
+  const liveBotPositions = useMemo(
+    () => (futuresPositions || []).filter(p => Boolean(p.botId)),
+    [futuresPositions]
+  );
+  const nowMs = useNowTick(1000, isVisible && liveBotPositions.length > 0);
+  const liveBotsFloatingPnl = useMemo(
+    () => liveBotPositions.reduce((s, p) => s + (Number(p.unrealizedPnl) || 0), 0),
+    [liveBotPositions]
+  );
+
   const totalProfit = activeBots.reduce((acc, bot) => acc + (bot.accumulatedProfit || 0), 0);
-  const aggregateRoi = totalInvestment > 0 ? (totalProfit / totalInvestment) * 100 : 0;
+  const combinedTotalProfit = totalProfit + liveBotsFloatingPnl;
+  const aggregateRoi = totalInvestment > 0 ? (combinedTotalProfit / totalInvestment) * 100 : 0;
   
   const runningBotsCount = activeBots.filter(bot => bot.status === 'RUNNING').length;
   const pausedBotsCount = activeBots.filter(bot => bot.status === 'PAUSED').length;
@@ -1021,7 +1077,7 @@ export default function BotTrading({
 
   // Internationalized Arabic/English stats dictionary
   const statsD = {
-    totalProfitTitle: lang === 'ar' ? 'إجمالي الأرباح المتراكمة' : 'Total Cumulative Profits',
+    totalProfitTitle: lang === 'ar' ? 'إجمالي أرباح البوتات (المحققة + العائمة)' : 'Total Bot PnL (Realized + Floating)',
     totalInvestmentTitle: lang === 'ar' ? 'إجمالي رأس المال المخصص' : 'Total Capital Allocated',
     totalRoiTitle: lang === 'ar' ? 'معدل العائد المرجح (ROI)' : 'Weighted Portfolio ROI',
     activeBotsTitle: lang === 'ar' ? 'خوارزميات البوتات الجارية' : 'Engaged Algorithms',
@@ -1029,12 +1085,12 @@ export default function BotTrading({
     pausedLabel: lang === 'ar' ? 'موقوف مؤقتاً' : 'Paused',
     arbitragesDesc: lang === 'ar' ? 'عملية موازنة سيولة' : 'arbitrages',
     noBotsText: lang === 'ar' ? 'لا توجد بوتات حالية' : 'No bots running',
-    positiveTrend: lang === 'ar' ? 'أداء إيجابي ممتاز ⚡' : 'Outperforming expectations ⚡',
-    negativeTrend: lang === 'ar' ? 'تراجع طفيف للأسواق ❄️' : 'Undergoing consolidation ❄️',
-    neutralTrend: lang === 'ar' ? 'بانتظار تفعيل البوتات ⏱' : 'Awaiting bot activation ⏱',
+    positiveTrend: lang === 'ar' ? 'أداء إيجابي فعلي ⚡' : 'Positive live performance ⚡',
+    negativeTrend: lang === 'ar' ? 'تراجع مؤقت في الصفقات ❄️' : 'Temporary drawdown ❄️',
+    neutralTrend: lang === 'ar' ? 'بانتظار إغلاق أو حركة الصفقات ⏱' : 'Awaiting live trade movement ⏱',
   };
 
-  // Generate daily profits for the current week (Sunday to Saturday) based on active bots and fallback historical base
+  // Compute authentic daily profits for the current week (Sunday to Saturday) from real closed orders + live floating PnL
   const weeklyProfitData = useMemo(() => {
     const daysAr = [
       { key: 'Sun', label: 'الأحد', short: 'ح' },
@@ -1057,51 +1113,92 @@ export default function BotTrading({
     ];
 
     const today = new Date();
-    const todayIndex = today.getDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+    const todayIndex = today.getDay(); // 0 = Sun, ..., 6 = Sat
+    const startOfWeek = new Date(today);
+    startOfWeek.setHours(0, 0, 0, 0);
+    startOfWeek.setDate(today.getDate() - todayIndex);
+    const startMs = startOfWeek.getTime();
 
-    // Base mock historical earnings for days leading up to today to represent historical records as requested
-    const historicalSeedGains = [12.40, 18.55, 9.20, 15.65, 22.10, 14.80, 19.35];
+    const dailySums = [0, 0, 0, 0, 0, 0, 0];
+    let matchedOrderCount = 0;
 
-    const dayItems = (lang === 'ar' ? daysAr : daysEn).map((d, index) => {
-      const isToday = index === todayIndex;
-      const isFuture = index > todayIndex;
-      
-      let dayProfit = 0;
-      
-      if (!isFuture) {
-        // If bots are running and have totalProfit, let's distribute it over completed days
-        if (totalProfit > 0) {
-          // Proportionate distribution with some beautiful deterministic noise
-          const divisor = todayIndex + 1;
-          const share = totalProfit / divisor;
-          const variance = Math.sin(index * 3) * (share * 0.25);
-          dayProfit = Math.max(0.1, share + variance);
-        } else {
-          // Use realistic historical seed gains to show a broader view
-          dayProfit = historicalSeedGains[index];
+    (orders || []).forEach((ord) => {
+      if (typeof ord.profit !== 'number' || !Number.isFinite(ord.profit)) return;
+      const isBotOrder = Boolean(ord.botId) || ord.originType === 'BOT' || String(ord.id || '').includes('bot');
+      if (!isBotOrder) return;
+      const ts = Number(ord.timestamp) || 0;
+      if (ts >= startMs) {
+        const dayIdx = new Date(ts).getDay();
+        if (dayIdx >= 0 && dayIdx <= 6) {
+          dailySums[dayIdx] += ord.profit;
+          matchedOrderCount += 1;
         }
       }
-
-      return {
-        name: d.label,
-        short: d.short,
-        profit: parseFloat(dayProfit.toFixed(1)),
-        isToday,
-      };
     });
 
-    return dayItems;
-  }, [lang, totalProfit]);
+    // Add live floating PnL on today's bar; if accumulatedProfit exists without itemized orders, reflect today's diff honestly
+    if (matchedOrderCount === 0 && totalProfit !== 0) {
+      dailySums[todayIndex] += totalProfit;
+    }
+    dailySums[todayIndex] += liveBotsFloatingPnl;
+
+    return (lang === 'ar' ? daysAr : daysEn).map((d, index) => ({
+      name: d.label,
+      short: d.short,
+      profit: parseFloat(dailySums[index].toFixed(2)),
+      isToday: index === todayIndex,
+    }));
+  }, [lang, orders, totalProfit, liveBotsFloatingPnl]);
 
   return (
     <div className="space-y-6" id="bot-trading-main-wrapper" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
+      {/* Bot Trading Mode Status Banner */}
+      <div className={`p-4 rounded-xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 shadow-lg ${
+        isLiveTrading 
+          ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-300'
+          : 'bg-amber-950/25 border-amber-500/35 text-amber-200'
+      }`}>
+        <div className="flex items-center gap-3">
+          <div className={`p-2 rounded-lg shrink-0 ${isLiveTrading ? 'bg-emerald-500/15 text-emerald-400' : 'bg-amber-500/15 text-amber-400'}`}>
+            <Cpu className="w-5 h-5 animate-pulse" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h3 className="text-xs sm:text-sm font-black text-slate-100">
+                {isLiveTrading 
+                  ? (lang === 'ar' ? '⚡ وضع تداول البوتات الحقيقي (Binance Live)' : '⚡ Live Binance Bot Trading Mode')
+                  : (lang === 'ar' ? '🧪 وضع تداول البوتات التجريبي الآمن (Demo Mode)' : '🧪 Safe Demo Bot Trading Mode')}
+              </h3>
+              <span className={`px-2 py-0.5 rounded-full text-[9px] font-black border uppercase tracking-wider ${
+                isLiveTrading 
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40' 
+                  : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+              }`}>
+                {isLiveTrading ? (lang === 'ar' ? 'حقيقي مباشر' : 'LIVE API') : (lang === 'ar' ? 'محاكاة تجريبية' : 'DEMO SIMULATION')}
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-400 mt-0.5">
+              {isLiveTrading
+                ? (lang === 'ar' ? 'البوتات تنفذ صفقات حقيقية على حساب بينانس المربوط.' : 'Bots execute real orders on your linked Binance account.')
+                : (lang === 'ar' ? 'البوتات تتداول تلقائياً ومستمرة بمحفظتك التجريبية (500 USDT). تظهر صفقاتها في سجل صفقات البوتات أدناه وسجل الصفقات العام.' : 'Bots trade autonomously with your Demo Balance (500 USDT). Captured trades appear in the log below & Order History.')}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 self-stretch sm:self-auto justify-end text-[10px] font-mono">
+          <span className="text-slate-400">{lang === 'ar' ? 'البوتات النشطة:' : 'Active Bots:'}</span>
+          <span className="font-black text-slate-100 bg-slate-900 px-2 py-1 rounded border border-slate-800">
+            {activeBots.filter(b => b.status === 'RUNNING').length} / {activeBots.length}
+          </span>
+        </div>
+      </div>
+
       {/* Top Professional Stats Overview Bar */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 animate-in fade-in duration-300" id="bot-trading-analytics-bar">
-        {/* Card 1: Total Profit */}
+        {/* Card 1: Total Profit (Realized + Live Floating) */}
         <div className={`p-4 rounded-xl border transition-all duration-300 ${
-          totalProfit > 0 
+          combinedTotalProfit > 0 
             ? 'bg-emerald-950/20 border-emerald-500/30 shadow-[0_0_15px_rgba(16,185,129,0.08)]' 
-            : totalProfit < 0 
+            : combinedTotalProfit < 0 
             ? 'bg-rose-950/20 border-rose-500/30 shadow-[0_0_15px_rgba(244,63,94,0.08)]' 
             : 'bg-slate-950/40 border-slate-800'
         }`}>
@@ -1110,19 +1207,23 @@ export default function BotTrading({
               {statsD.totalProfitTitle}
             </span>
             <div className={`p-1 rounded-lg shrink-0 ${
-              totalProfit > 0 ? 'bg-emerald-500/10 text-emerald-400' : totalProfit < 0 ? 'bg-rose-500/10 text-rose-450' : 'bg-slate-800/40 text-slate-500'
+              combinedTotalProfit > 0 ? 'bg-emerald-500/10 text-emerald-400' : combinedTotalProfit < 0 ? 'bg-rose-500/10 text-rose-400' : 'bg-slate-800/40 text-slate-500'
             }`}>
               <TrendingUp className="w-3.5 h-3.5" />
             </div>
           </div>
           <div className="space-y-0.5">
             <span className={`text-sm sm:text-base font-extrabold font-mono tracking-tight block ${
-              totalProfit > 0 ? 'text-emerald-400' : totalProfit < 0 ? 'text-rose-450' : 'text-slate-300'
+              combinedTotalProfit > 0 ? 'text-emerald-400' : combinedTotalProfit < 0 ? 'text-rose-400' : 'text-slate-300'
             }`}>
-              {totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)} USDT
+              {combinedTotalProfit >= 0 ? '+' : ''}${combinedTotalProfit.toFixed(2)} USDT
             </span>
-            <span className="text-[9px] text-slate-400 block">
-              {totalProfit > 0 ? statsD.positiveTrend : totalProfit < 0 ? statsD.negativeTrend : statsD.neutralTrend}
+            <span className="text-[9px] text-slate-400 block font-mono">
+              {liveBotPositions.length > 0
+                ? (lang === 'ar'
+                    ? `محقق: ${totalProfit >= 0 ? '+' : ''}$${totalProfit.toFixed(2)} | عائم (${liveBotPositions.length}): ${liveBotsFloatingPnl >= 0 ? '+' : ''}$${liveBotsFloatingPnl.toFixed(2)}`
+                    : `Realized: $${totalProfit.toFixed(2)} | Open (${liveBotPositions.length}): $${liveBotsFloatingPnl.toFixed(2)}`)
+                : (combinedTotalProfit > 0 ? statsD.positiveTrend : combinedTotalProfit < 0 ? statsD.negativeTrend : statsD.neutralTrend)}
             </span>
           </div>
         </div>
@@ -1142,16 +1243,18 @@ export default function BotTrading({
               ${totalInvestment.toLocaleString()} USDT
             </span>
             <span className="text-[9px] text-slate-400 block">
-              {lang === 'ar' ? 'إجمالي المخصص بالمحفظة' : 'Bot capital reservation'}
+              {liveBotPositions.length > 0
+                ? (lang === 'ar' ? `${liveBotPositions.length} صفقة بوت مفتوحة وتتحرك الآن` : `${liveBotPositions.length} live bot position(s) moving`)
+                : (lang === 'ar' ? 'إجمالي المخصص بالمحفظة' : 'Bot capital reservation')}
             </span>
           </div>
         </div>
 
         {/* Card 3: Weight ROI % */}
         <div className={`p-4 rounded-xl border transition-all duration-300 ${
-          totalProfit > 0 
+          combinedTotalProfit > 0 
             ? 'bg-emerald-950/25 border-emerald-500/25' 
-            : totalProfit < 0 
+            : combinedTotalProfit < 0 
             ? 'bg-rose-950/25 border-rose-500/25' 
             : 'bg-slate-950/40 border-slate-800'
         }`}>
@@ -1160,16 +1263,16 @@ export default function BotTrading({
               {statsD.totalRoiTitle}
             </span>
             <div className={`p-1 rounded-lg shrink-0 ${
-              totalProfit > 0 ? 'bg-emerald-500/10 text-emerald-400' : totalProfit < 0 ? 'bg-rose-500/10 text-rose-450' : 'bg-slate-800/40 text-slate-500'
+              combinedTotalProfit > 0 ? 'bg-emerald-500/10 text-emerald-400' : combinedTotalProfit < 0 ? 'bg-rose-500/10 text-rose-400' : 'bg-slate-800/40 text-slate-500'
             }`}>
               <Percent className="w-3.5 h-3.5" />
             </div>
           </div>
           <div className="space-y-0.5">
             <span className={`text-sm sm:text-base font-extrabold font-mono tracking-tight block ${
-              totalProfit > 0 ? 'text-emerald-400' : totalProfit < 0 ? 'text-rose-450' : 'text-slate-300'
+              combinedTotalProfit > 0 ? 'text-emerald-400' : combinedTotalProfit < 0 ? 'text-rose-400' : 'text-slate-300'
             }`}>
-              {totalProfit >= 0 ? '+' : ''}{aggregateRoi.toFixed(2)}%
+              {aggregateRoi >= 0 ? '+' : ''}{aggregateRoi.toFixed(2)}%
             </span>
             <span className="text-[9px] text-slate-400 block">
               {activeBots.length > 0 ? `${totalExecutedArbitrages} ${statsD.arbitragesDesc}` : statsD.noBotsText}
@@ -1270,7 +1373,7 @@ export default function BotTrading({
                   return (
                     <Cell
                       key={`cell-${index}`}
-                      fill={isCurrent ? 'url(#activeDayColor)' : 'url(#normalDayColor)'}
+                      fill={entry.profit < 0 ? '#f43f5e' : isCurrent ? 'url(#activeDayColor)' : 'url(#normalDayColor)'}
                       className="transition-all duration-300 hover:opacity-85 cursor-pointer"
                     />
                   );
@@ -2252,9 +2355,12 @@ export default function BotTrading({
               {activeBots.map((bot) => {
                 const isGrid = bot.type === 'GRID';
                 const isDca = bot.type === 'DCA';
-                const gridConf = bot.config as GridBotConfig;
-                const dcaConf = bot.config as DcaBotConfig;
-                const rsiConf = bot.config as any;
+                const gridConf = (bot.config || {}) as GridBotConfig;
+                const dcaConf = (bot.config || {}) as DcaBotConfig;
+                const rsiConf = (bot.config || {}) as any;
+                const botOpenPositions = liveBotPositions.filter(p => p.botId === bot.id);
+                const botFloatingPnl = botOpenPositions.reduce((s, p) => s + (Number(p.unrealizedPnl) || 0), 0);
+                const botCombinedPnl = (bot.accumulatedProfit || 0) + botFloatingPnl;
 
                 return (
                   <div
@@ -2291,9 +2397,9 @@ export default function BotTrading({
                       
                       <div className="flex items-center gap-2">
                         <span className={`text-xs font-mono font-bold ${
-                          (bot.accumulatedProfit || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          botCombinedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
                         }`}>
-                          {((bot.accumulatedProfit || 0) >= 0 ? '+' : '')}${(bot.accumulatedProfit || 0).toFixed(2)}
+                          {botCombinedPnl >= 0 ? '+' : ''}${botCombinedPnl.toFixed(2)}
                         </span>
                         
                         <button
@@ -2324,6 +2430,95 @@ export default function BotTrading({
                       {isDca && `${lang === 'ar' ? 'الدفعة' : 'Size'}: $${dcaConf?.baseOrderSize ?? 0} | ${dcaConf?.investmentInterval ?? ''}`}
                       {!isGrid && !isDca && `${lang === 'ar' ? 'الكمية' : 'Amount'}: $${rsiConf?.tradeAmount ?? 50}`}
                     </div>
+
+                    {/* Live Open Bot Positions (Moves in real time with Market Prices) */}
+                    {botOpenPositions.length > 0 ? (
+                      <div className="space-y-2 bg-slate-900/60 border border-indigo-500/25 rounded-xl p-2.5">
+                        <div className="flex items-center justify-between text-[9.5px] font-bold">
+                          <span className="text-indigo-300 flex items-center gap-1.5">
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
+                            {lang === 'ar'
+                              ? `الصفقات الحية المفتوحة للبوت (${botOpenPositions.length})`
+                              : `Live Bot Open Positions (${botOpenPositions.length})`}
+                          </span>
+                          <span className={`font-mono ${botFloatingPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {lang === 'ar' ? 'الربح العائم:' : 'Floating:'} {botFloatingPnl >= 0 ? '+' : ''}${botFloatingPnl.toFixed(2)}
+                          </span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {botOpenPositions.map((pos) => {
+                            const isLong = pos.side === 'LONG';
+                            const posPnl = Number(pos.unrealizedPnl) || 0;
+                            const posPnlPct = Number(pos.unrealizedPnlPercent) || 0;
+                            const posMargin = Number(pos.margin) || 0;
+                            const posEntry = Number(pos.entryPrice) || 0;
+                            const posCurr = Number(pos.currentPrice) || 0;
+                            const isPosProfit = posPnl >= 0;
+                            const openTs = parseTradeTimestamp(pos.timestamp ?? (pos as any).openTime);
+                            const isLongOpen = openTs ? (nowMs - openTs) >= 86400000 : false;
+                            return (
+                              <div
+                                key={pos.id}
+                                className={`p-2 rounded-lg border text-[10px] font-mono space-y-1.5 ${
+                                  isPosProfit
+                                    ? 'bg-emerald-950/20 border-emerald-500/30'
+                                    : 'bg-rose-950/20 border-rose-500/30'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-black text-slate-100">{pos.symbol}</span>
+                                    <span className={`px-1.5 py-0.5 rounded text-[8.5px] font-black ${
+                                      isLong ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                                    }`}>
+                                      {pos.side} {pos.leverage}x
+                                    </span>
+                                    <span className="text-slate-400 text-[9px]">
+                                      (${posMargin.toFixed(2)})
+                                    </span>
+                                  </div>
+                                  <div className="text-slate-300 text-[9.5px]">
+                                    ${posEntry.toLocaleString(undefined, { maximumFractionDigits: 4 })} →{' '}
+                                    <strong className="text-white">
+                                      ${posCurr.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                                    </strong>
+                                  </div>
+                                  <div className={`font-black ${isPosProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                    {isPosProfit ? '+' : ''}${posPnl.toFixed(2)} ({isPosProfit ? '+' : ''}{posPnlPct.toFixed(2)}%)
+                                  </div>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/60 text-[9px]">
+                                  <span className="inline-flex items-center gap-1 text-slate-400">
+                                    <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                                    <span className="font-sans text-slate-500">{lang === 'ar' ? 'تاريخ الفتح:' : 'Opened:'}</span>
+                                    <span dir="ltr">{formatTradeDateTime(openTs, lang)}</span>
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border font-bold ${
+                                      isLongOpen
+                                        ? 'bg-amber-950/60 border-amber-500/40 text-amber-300'
+                                        : 'bg-sky-950/50 border-sky-500/30 text-sky-300'
+                                    }`}
+                                  >
+                                    <Clock className="w-2.5 h-2.5" />
+                                    <span>{lang === 'ar' ? 'مفتوحة منذ:' : 'Open:'}</span>
+                                    <span>{formatOpenDuration(openTs, nowMs, lang)}</span>
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/40 border border-slate-800/70 text-[9.5px] text-slate-400 flex items-center justify-between">
+                        <span>
+                          {bot.status === 'RUNNING'
+                            ? (lang === 'ar' ? '📡 البوت يراقب السوق الآن بانتظار إشارة دخول حقيقية لفتح صفقة وتخصيص رصيد.' : '📡 Scanning live market for real entry signal to allocate margin.')
+                            : (lang === 'ar' ? '⏸️ البوت متوقف مؤقتاً ولا يفتح صفقات جديدة.' : '⏸️ Bot paused; no new positions will open.')}
+                        </span>
+                      </div>
+                    )}
 
 
                     {/* Dynamic Auto-Rebalance Controller Card */}
@@ -2373,7 +2568,7 @@ export default function BotTrading({
                           </span>
                         </div>
                         <span className="text-[8.5px] font-mono font-bold bg-indigo-950 border border-indigo-900/40 text-indigo-300 px-2 py-0.5 rounded-full">
-                          {((bot.config as any).oversoldThreshold !== undefined ? (bot.config as any).oversoldThreshold : 30)} - {((bot.config as any).overboughtThreshold !== undefined ? (bot.config as any).overboughtThreshold : 70)} rsi
+                          {(rsiConf?.oversoldThreshold !== undefined ? rsiConf.oversoldThreshold : 30)} - {(rsiConf?.overboughtThreshold !== undefined ? rsiConf.overboughtThreshold : 70)} rsi
                         </span>
                       </div>
 
@@ -2382,13 +2577,13 @@ export default function BotTrading({
                         <div className="space-y-1">
                           <div className="flex justify-between text-[8px] font-bold text-slate-400">
                             <span>{lang === 'ar' ? 'الحد الأدنى للارتداد (تشبع شراء):' : 'Reversion Floor (Oversold):'}</span>
-                            <span className="text-emerald-400 font-mono">{(bot.config as any).oversoldThreshold || 30}</span>
+                            <span className="text-emerald-400 font-mono">{rsiConf?.oversoldThreshold || 30}</span>
                           </div>
                           <input
                             type="range"
                             min="10"
                             max="45"
-                            value={(bot.config as any).oversoldThreshold || 30}
+                            value={rsiConf?.oversoldThreshold || 30}
                             onChange={(e) => {
                               const val = parseInt(e.target.value);
                               if (onUpdateBotConfig) {
@@ -2403,13 +2598,13 @@ export default function BotTrading({
                         <div className="space-y-1">
                           <div className="flex justify-between text-[8px] font-bold text-slate-400">
                             <span>{lang === 'ar' ? 'الحد الأقصى للارتداد (تشبع بيع):' : 'Pullback Ceiling (Overbought):'}</span>
-                            <span className="text-rose-400 font-mono">{(bot.config as any).overboughtThreshold || 70}</span>
+                            <span className="text-rose-400 font-mono">{rsiConf?.overboughtThreshold || 70}</span>
                           </div>
                           <input
                             type="range"
                             min="55"
                             max="90"
-                            value={(bot.config as any).overboughtThreshold || 70}
+                            value={rsiConf?.overboughtThreshold || 70}
                             onChange={(e) => {
                               const val = parseInt(e.target.value);
                               if (onUpdateBotConfig) {
@@ -2432,8 +2627,8 @@ export default function BotTrading({
                             { label: lang === 'ar' ? 'نشط (20/80)' : 'Aggressive (20/80)', buy: 20, sell: 80 },
                             { label: lang === 'ar' ? 'متطرف (15/85)' : 'Ultra (15/85)', buy: 15, sell: 85 }
                           ].map((preset, pIdx) => {
-                            const curBuy = (bot.config as any).oversoldThreshold || 30;
-                            const curSell = (bot.config as any).overboughtThreshold || 70;
+                            const curBuy = rsiConf?.oversoldThreshold || 30;
+                            const curSell = rsiConf?.overboughtThreshold || 70;
                             const isSelect = curBuy === preset.buy && curSell === preset.sell;
                             return (
                               <button
@@ -2472,23 +2667,34 @@ export default function BotTrading({
                           </span>
                         </div>
                         <div>
-                          <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block">{lang === 'ar' ? 'العائد الصافي المحقق' : 'Net Profits'}</span>
+                          <span className="text-slate-500 text-[9px] uppercase font-bold tracking-wider block">{lang === 'ar' ? 'العائد الصافي (محقق + عائم)' : 'Net PnL (Realized + Open)'}</span>
                           <span className={`font-mono text-sm font-bold flex items-center gap-1 mt-0.5 ${
-                            bot.accumulatedProfit >= 0 ? 'text-emerald-400' : 'text-rose-450'
+                            botCombinedPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
                           }`}>
                             <TrendingUp className="w-3.5 h-3.5 shrink-0" />
-                            +${bot.accumulatedProfit.toFixed(2)} USDT
+                            {botCombinedPnl >= 0 ? '+' : ''}${botCombinedPnl.toFixed(2)} USDT
                           </span>
                         </div>
                       </div>
 
                       {/* Floating percentage tag */}
-                      <div className="bg-emerald-950/55 p-2 rounded-lg border border-emerald-900/40 text-center flex flex-col justify-center px-4 self-start sm:self-center">
-                        <span className="text-[8px] text-emerald-400 font-bold uppercase tracking-wider block">{lang === 'ar' ? 'معدل الربح نسبة' : 'Bot APR%'}</span>
-                        <span className="text-xs font-mono font-bold text-emerald-400 mt-0.5">
-                          +{bot.profitPercentage.toFixed(2)}%
+                      {(() => {
+                        const botProfitPct = Number(bot.profitPercentage) || 0;
+                        return (
+                      <div className={`p-2 rounded-lg border text-center flex flex-col justify-center px-4 self-start sm:self-center ${
+                        botProfitPct >= 0
+                          ? 'bg-emerald-950/55 border-emerald-900/40'
+                          : 'bg-rose-950/55 border-rose-900/40'
+                      }`}>
+                        <span className={`text-[8px] font-bold uppercase tracking-wider block ${botProfitPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {lang === 'ar' ? 'معدل الربح نسبة' : 'Bot APR%'}
+                        </span>
+                        <span className={`text-xs font-mono font-bold mt-0.5 ${botProfitPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {botProfitPct >= 0 ? '+' : ''}{botProfitPct.toFixed(2)}%
                         </span>
                       </div>
+                        );
+                      })()}
                     </div>
 
                     {/* Max Drawdown & Risk Assessment Module */}
@@ -2789,7 +2995,7 @@ export default function BotTrading({
                       const symbol = item.symbol || 'USDT';
                       const isOversold = (item.rsi ?? 50) <= 38;
                       const isOverbought = (item.rsi ?? 50) >= 62;
-                      const alreadyDeployed = deployedSymbols.includes(symbol);
+                      const alreadyDeployed = activeBots.some((b) => b.symbol === symbol);
                       const change24hVal = typeof item.change24h === 'number' ? item.change24h : 0;
 
                       return (

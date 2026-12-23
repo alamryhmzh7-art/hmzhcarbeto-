@@ -3,11 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { MarketPair, OrderType, OrderSide, TradeOrder, AdvisorTargetPlan } from '../types';
 import { generateOrderBook, ARABIC_DICT } from '../utils/marketData';
-import { ArrowDownRight, ArrowUpLeft, AlertTriangle, Play, HelpCircle, CheckCircle2, Download, Lock, Target } from 'lucide-react';
-import LeverageRiskCalculator from './LeverageRiskCalculator';
+import { ArrowDownRight, ArrowUpLeft, AlertTriangle, HelpCircle, CheckCircle2, Download, Lock, Target, Wallet, Clock, Calendar } from 'lucide-react';
 import {
   ADVISOR_TARGET_UPDATED_EVENT,
   formatAdvisorPrice,
@@ -15,29 +14,33 @@ import {
   isPlanPriceValidForSide,
 } from '../utils/advisorTargets';
 import { emitSettingsDirty } from '../utils/cloudSyncBus';
+import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 
 interface ManualTradingProps {
   lang: 'ar' | 'en';
   activePair: MarketPair;
+  pairs?: MarketPair[];
   onSubmitOrder: (order: Omit<TradeOrder, 'id' | 'timestamp' | 'status'>) => Promise<boolean> | boolean | void;
   orders: TradeOrder[];
-  portfolio: { usdt: number; btc: number };
+  portfolio: { usdt: number; btc: number; [key: string]: any };
   isLiveTrading?: boolean;
-  manualLeverage?: number;
-  setManualLeverage?: (lev: number) => void;
+  onResetDemoBalance?: () => void;
 }
 
 export default function ManualTrading({
   lang,
   activePair,
+  pairs = [],
   onSubmitOrder,
   orders,
   portfolio,
   isLiveTrading = false,
-  manualLeverage,
-  setManualLeverage,
+  onResetDemoBalance,
 }: ManualTradingProps) {
   const d = ARABIC_DICT;
+  const baseKey = String(activePair.baseAsset || '').toLowerCase();
+  const selectedBaseBalance = Number(portfolio?.[baseKey] ?? (baseKey === 'btc' ? portfolio.btc : 0)) || 0;
+  const safeSpotUsdt = Number(portfolio?.usdt) || 0;
 
   // Settings Lock State (defaults to true for maximum persistence/security)
   const [lockSettingsGlobally, setLockSettingsGlobally] = useState<boolean>(() => {
@@ -57,7 +60,7 @@ export default function ManualTrading({
     const isGlobal = (localStorage.getItem("almoharif_spot_manual_lock_global") ?? "true") === "true";
     const key = isGlobal ? "almoharif_spot_manual_global_type" : "almoharif_spot_manual_type";
     const saved = localStorage.getItem(key);
-    return (saved === 'LIMIT' || saved === 'MARKET' || saved === 'STOP_LIMIT') ? saved : 'LIMIT';
+    return (saved === 'LIMIT' || saved === 'MARKET' || saved === 'STOP_LIMIT') ? saved : 'MARKET';
   });
 
   const [price, setPrice] = useState<string>(() => {
@@ -92,7 +95,7 @@ export default function ManualTrading({
   const activePriceRef = React.useRef(activePair.currentPrice);
   React.useEffect(() => { activePriceRef.current = activePair.currentPrice; }, [activePair.currentPrice]);
   
-  const [fallbackLeverage, setFallbackLeverage] = useState<number>(1);
+  const spotLeverage = 1;
   const [useAiStopLoss, setUseAiStopLoss] = useState<boolean>(() => {
     const isGlobal = (localStorage.getItem("almoharif_spot_manual_lock_global") ?? "true") === "true";
     const key = isGlobal ? "almoharif_spot_manual_global_use_ai_sl" : `almoharif_spot_manual_use_ai_sl_${activePair.symbol}`;
@@ -111,15 +114,22 @@ export default function ManualTrading({
     getAdvisorTarget(activePair.symbol)
   );
 
-  useEffect(() => {
-    localStorage.setItem("almoharif_spot_use_advisor_targets", String(useAdvisorTargets));
-    emitSettingsDirty();
-  }, [useAdvisorTargets]);
+  const persistKeyAndDirty = React.useCallback((key: string, val: string) => {
+    try {
+      if (localStorage.getItem(key) !== val) {
+        localStorage.setItem(key, val);
+        emitSettingsDirty();
+      }
+    } catch { /* ignore */ }
+  }, []);
 
   useEffect(() => {
-    localStorage.setItem("almoharif_spot_advisor_tp_level", String(advisorTpLevel));
-    emitSettingsDirty();
-  }, [advisorTpLevel]);
+    persistKeyAndDirty("almoharif_spot_use_advisor_targets", String(useAdvisorTargets));
+  }, [useAdvisorTargets, persistKeyAndDirty]);
+
+  useEffect(() => {
+    persistKeyAndDirty("almoharif_spot_advisor_tp_level", String(advisorTpLevel));
+  }, [advisorTpLevel, persistKeyAndDirty]);
 
   useEffect(() => {
     const refresh = () => setAdvisorPlan(getAdvisorTarget(activePair.symbol));
@@ -172,69 +182,46 @@ export default function ManualTrading({
     }
   }, [useAdvisorTargets, advisorPlan, orderSide, advisorTpLevel, applyAdvisorPlanToForm]);
 
-  // Save changes to localStorage & queue cloud sync
+  // Save changes to localStorage & queue cloud sync only when actually changed
   useEffect(() => {
-    localStorage.setItem("almoharif_spot_manual_lock_global", String(lockSettingsGlobally));
-    emitSettingsDirty();
-  }, [lockSettingsGlobally]);
+    persistKeyAndDirty("almoharif_spot_manual_lock_global", String(lockSettingsGlobally));
+  }, [lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_side", orderSide);
-    } else {
-      localStorage.setItem("almoharif_spot_manual_side", orderSide);
-    }
-    emitSettingsDirty();
-  }, [orderSide, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_side" : "almoharif_spot_manual_side";
+    persistKeyAndDirty(key, orderSide);
+  }, [orderSide, lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_type", orderType);
-    } else {
-      localStorage.setItem("almoharif_spot_manual_type", orderType);
-    }
-    emitSettingsDirty();
-  }, [orderType, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_type" : "almoharif_spot_manual_type";
+    persistKeyAndDirty(key, orderType);
+  }, [orderType, lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    localStorage.setItem(`almoharif_spot_manual_price_${activePair.symbol}`, price);
+    try {
+      localStorage.setItem(`almoharif_spot_manual_price_${activePair.symbol}`, price);
+    } catch { /* ignore */ }
   }, [price, activePair.symbol]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_amount", amount);
-    } else {
-      localStorage.setItem(`almoharif_spot_manual_amount_${activePair.symbol}`, amount);
-    }
-    emitSettingsDirty();
-  }, [amount, activePair.symbol, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_amount" : `almoharif_spot_manual_amount_${activePair.symbol}`;
+    persistKeyAndDirty(key, amount);
+  }, [amount, activePair.symbol, lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_tp", takeProfit);
-    } else {
-      localStorage.setItem(`almoharif_spot_manual_tp_${activePair.symbol}`, takeProfit);
-    }
-    emitSettingsDirty();
-  }, [takeProfit, activePair.symbol, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_tp" : `almoharif_spot_manual_tp_${activePair.symbol}`;
+    persistKeyAndDirty(key, takeProfit);
+  }, [takeProfit, activePair.symbol, lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_sl", stopLoss);
-    } else {
-      localStorage.setItem(`almoharif_spot_manual_sl_${activePair.symbol}`, stopLoss);
-    }
-    emitSettingsDirty();
-  }, [stopLoss, activePair.symbol, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_sl" : `almoharif_spot_manual_sl_${activePair.symbol}`;
+    persistKeyAndDirty(key, stopLoss);
+  }, [stopLoss, activePair.symbol, lockSettingsGlobally, persistKeyAndDirty]);
 
   useEffect(() => {
-    if (lockSettingsGlobally) {
-      localStorage.setItem("almoharif_spot_manual_global_use_ai_sl", String(useAiStopLoss));
-    } else {
-      localStorage.setItem(`almoharif_spot_manual_use_ai_sl_${activePair.symbol}`, String(useAiStopLoss));
-    }
-    emitSettingsDirty();
-  }, [useAiStopLoss, activePair.symbol, lockSettingsGlobally]);
+    const key = lockSettingsGlobally ? "almoharif_spot_manual_global_use_ai_sl" : `almoharif_spot_manual_use_ai_sl_${activePair.symbol}`;
+    persistKeyAndDirty(key, String(useAiStopLoss));
+  }, [useAiStopLoss, activePair.symbol, lockSettingsGlobally, persistKeyAndDirty]);
 
   const isMountedRef = React.useRef(true);
   useEffect(() => {
@@ -315,9 +302,79 @@ export default function ManualTrading({
     };
   }, [useAiStopLoss, calculateSmartSL]);
 
-  const leverage = manualLeverage !== undefined ? manualLeverage : fallbackLeverage;
-  const setLeverage = setManualLeverage !== undefined ? setManualLeverage : setFallbackLeverage;
   const [message, setMessage] = useState<{ text: string; type: 'success' | 'refused' } | null>(null);
+
+  // Compute real-time open Spot holdings & live floating PnL from portfolio + Spot order ledger
+  const liveSpotHoldings = useMemo(() => {
+    const allMarketPairs = pairs.length > 0 ? pairs : [activePair];
+    const items: {
+      asset: string;
+      symbol: string;
+      qty: number;
+      livePrice: number;
+      avgEntry: number;
+      marketValue: number;
+      floatingPnl: number;
+      floatingPct: number;
+      openedAt: number | null;
+    }[] = [];
+
+    for (const [rawKey, rawVal] of Object.entries(portfolio || {})) {
+      const key = String(rawKey).toLowerCase();
+      if (key === 'usdt' || key === 'futuresusdt') continue;
+      const qty = Number(rawVal);
+      if (!Number.isFinite(qty) || qty <= 0.000001) continue;
+
+      const matchedPair = allMarketPairs.find(
+        p => (p.baseAsset || p.symbol.split('/')[0]).toLowerCase() === key
+      );
+      const symbol = matchedPair?.symbol || `${key.toUpperCase()}/USDT`;
+      const livePrice =
+        matchedPair && Number(matchedPair.currentPrice) > 0
+          ? Number(matchedPair.currentPrice)
+          : activePair.baseAsset.toLowerCase() === key
+          ? Number(activePair.currentPrice) || 0
+          : 0;
+
+      // Estimate weighted average Spot BUY entry price for this asset
+      const buyOrders = (orders || []).filter(
+        o =>
+          !o.isFutures &&
+          o.side === 'BUY' &&
+          o.status === 'FILLED' &&
+          (o.symbol === symbol || o.symbol.split('/')[0].toLowerCase() === key) &&
+          Number(o.price) > 0 &&
+          Number(o.amount) > 0
+      );
+      const totalBoughtQty = buyOrders.reduce((s, o) => s + Number(o.amount), 0);
+      const totalBoughtCost = buyOrders.reduce((s, o) => s + Number(o.price) * Number(o.amount), 0);
+      const avgEntry = totalBoughtQty > 0 ? totalBoughtCost / totalBoughtQty : livePrice;
+
+      const marketValue = qty * livePrice;
+      const floatingPnl = livePrice > 0 && avgEntry > 0 ? (livePrice - avgEntry) * qty : 0;
+      const floatingPct = avgEntry > 0 && livePrice > 0 ? ((livePrice - avgEntry) / avgEntry) * 100 : 0;
+
+      const openedAtCandidates = buyOrders
+        .map(o => parseTradeTimestamp(o.timestamp))
+        .filter((t): t is number => t !== null);
+      const openedAt = openedAtCandidates.length > 0 ? Math.min(...openedAtCandidates) : null;
+
+      items.push({
+        asset: key.toUpperCase(),
+        symbol,
+        qty,
+        livePrice,
+        avgEntry,
+        marketValue,
+        floatingPnl,
+        floatingPct,
+        openedAt,
+      });
+    }
+    return items.sort((a, b) => b.marketValue - a.marketValue);
+  }, [portfolio, pairs, activePair, orders]);
+
+  const nowMs = useNowTick(1000, liveSpotHoldings.length > 0);
 
   // Sync price if market order is selected or when pair switches
   // Optimized to only execute on mode change or pair swap, preventing infinite WebSocket update depth crashes
@@ -363,9 +420,43 @@ export default function ManualTrading({
         }
         const data = await response.json();
         if (isCurrent && data && Array.isArray(data.bids) && Array.isArray(data.asks)) {
-          setOrderBook(data);
-          setIsLiveBookLoading(false);
-          return;
+          const normalizeSide = (entries: any[]) => {
+            const parsed = entries
+              .map((entry) => {
+                if (Array.isArray(entry)) {
+                  const p = Number(entry[0]);
+                  const a = Number(entry[1]);
+                  if (!Number.isFinite(p) || !Number.isFinite(a) || p <= 0) return null;
+                  return { price: p, amount: a, total: parseFloat((p * a).toFixed(2)), depthPercent: 50 };
+                }
+                if (entry && typeof entry === 'object') {
+                  const p = Number(entry.price);
+                  const a = Number(entry.amount);
+                  if (!Number.isFinite(p) || !Number.isFinite(a) || p <= 0) return null;
+                  const t = Number.isFinite(Number(entry.total)) ? Number(entry.total) : parseFloat((p * a).toFixed(2));
+                  const dp = Number.isFinite(Number(entry.depthPercent)) ? Number(entry.depthPercent) : 50;
+                  return { price: p, amount: a, total: t, depthPercent: Math.min(100, Math.max(5, dp)) };
+                }
+                return null;
+              })
+              .filter(Boolean) as { price: number; amount: number; total: number; depthPercent: number }[];
+            const maxTotal = parsed.reduce((m, row) => Math.max(m, row.total), 0);
+            if (maxTotal > 0) {
+              parsed.forEach((row) => {
+                if (row.depthPercent === 50) {
+                  row.depthPercent = Math.min(100, Math.max(8, Math.round((row.total / maxTotal) * 100)));
+                }
+              });
+            }
+            return parsed;
+          };
+          const normalizedBids = normalizeSide(data.bids);
+          const normalizedAsks = normalizeSide(data.asks);
+          if (normalizedBids.length > 0 && normalizedAsks.length > 0) {
+            setOrderBook({ bids: normalizedBids, asks: normalizedAsks });
+            setIsLiveBookLoading(false);
+            return;
+          }
         }
       } catch (err) {
         console.log('[OrderBook Sync] Fetching live depth failed, using procedural generator:', err);
@@ -475,11 +566,11 @@ export default function ManualTrading({
       return;
     }
 
-    const cost = (parsedPrice * parsedAmount) / leverage;
-    
+    const cost = parsedPrice * parsedAmount;
+
     if (cost < 1) {
       setMessage({
-        text: lang === 'ar' ? 'الحد الأدنى للهامش للتداول هو 1 دولار.' : 'Minimum margin for trading is $1.',
+        text: lang === 'ar' ? 'الحد الأدنى لقيمة صفقة الشراء/البيع الفوري هو 1 دولار.' : 'Minimum spot trade value is $1.',
         type: 'refused',
       });
       return;
@@ -493,9 +584,9 @@ export default function ManualTrading({
       return;
     }
 
-    if (orderSide === 'SELL' && parsedAmount > portfolio.btc && activePair.symbol === 'BTC/USDT') {
+    if (orderSide === 'SELL' && parsedAmount > selectedBaseBalance) {
       setMessage({
-        text: lang === 'ar' ? 'عذراً! رصيد BTC غير كافٍ لإتمام عملية البيع المباشر.' : 'Insufficient BTC balance.',
+        text: lang === 'ar' ? `عذراً! رصيد ${activePair.baseAsset} غير كافٍ لإتمام عملية البيع المباشر.` : `Insufficient ${activePair.baseAsset} balance.`,
         type: 'refused',
       });
       return;
@@ -533,7 +624,7 @@ export default function ManualTrading({
       price: parsedPrice,
       amount: parsedAmount,
       total: parsedPrice * parsedAmount,
-      leverage: leverage,
+      leverage: spotLeverage,
       takeProfit: finalTp,
       stopLoss: finalSl,
       advisorTp1: matchingPlan?.tp1,
@@ -569,30 +660,19 @@ export default function ManualTrading({
     setTimeout(() => setMessage(null), 4000);
   };
 
-  const handleApplyCalculatorValues = (calcPrice: string, calcLeverage: number, calcSide: 'BUY' | 'SELL') => {
-    setPrice(calcPrice);
-    setLeverage(calcLeverage);
-    setOrderSide(calcSide);
-  };
-
   const handleQuickTrade = async (percentage: number, side: OrderSide) => {
     const currentPrice = activePair.currentPrice;
     let computedAmount = 0;
 
     if (side === 'BUY') {
-      const usdtToSpend = portfolio.usdt * percentage;
-      const leveragedPower = usdtToSpend * leverage;
-      computedAmount = leveragedPower / currentPrice;
+      const usdtToSpend = safeSpotUsdt * percentage;
+      computedAmount = usdtToSpend / currentPrice;
     } else {
-      if (activePair.symbol === 'BTC/USDT') {
-        computedAmount = portfolio.btc * percentage;
-      } else {
-        computedAmount = (portfolio.usdt * percentage * leverage) / currentPrice;
-      }
+      computedAmount = selectedBaseBalance * percentage;
     }
 
     // Round safely according to platform precision mechanics
-    computedAmount = parseFloat(computedAmount.toFixed(4));
+    computedAmount = parseFloat(computedAmount.toFixed(6));
 
     if (computedAmount <= 0) {
       setMessage({
@@ -605,11 +685,11 @@ export default function ManualTrading({
     }
 
     const totalValue = currentPrice * computedAmount;
-    const requiredMargin = totalValue / leverage;
+    const requiredMargin = totalValue;
 
     if (requiredMargin < 1) {
       setMessage({
-        text: lang === 'ar' ? 'الحد الأدنى للهامش للتداول هو 1 دولار.' : 'Minimum margin for trading is $1.',
+        text: lang === 'ar' ? 'الحد الأدنى لقيمة الصفقة الفورية هو 1 دولار.' : 'Minimum spot trade value is $1.',
         type: 'refused',
       });
       return;
@@ -623,9 +703,9 @@ export default function ManualTrading({
       return;
     }
 
-    if (side === 'SELL' && activePair.symbol === 'BTC/USDT' && computedAmount > portfolio.btc) {
+    if (side === 'SELL' && computedAmount > selectedBaseBalance) {
       setMessage({
-        text: lang === 'ar' ? 'عذراً! لا تملك رصيد كافٍ من الرمز لإجراء البيع الفوري.' : 'Insufficient BTC balance.',
+        text: lang === 'ar' ? `عذراً! لا تملك رصيد كافٍ من ${activePair.baseAsset} لإجراء البيع الفوري.` : `Insufficient ${activePair.baseAsset} balance.`,
         type: 'refused',
       });
       return;
@@ -652,7 +732,7 @@ export default function ManualTrading({
       price: currentPrice,
       amount: computedAmount,
       total: totalValue,
-      leverage: leverage,
+      leverage: spotLeverage,
       takeProfit: quickPlanTp,
       stopLoss: quickPlan?.stopLoss,
       advisorTp1: quickPlan?.tp1,
@@ -697,6 +777,39 @@ export default function ManualTrading({
       {/* LEFT AREA: Order Placement Form (RTL/LTR compliant) */}
       <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg flex flex-col justify-between" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
         <div>
+          {/* Spot Wallet Balance Summary (Live / Demo) */}
+          <div className={`mb-4 p-3 rounded-lg border space-y-2 ${isLiveTrading ? 'bg-emerald-950/20 border-emerald-500/30' : 'bg-amber-950/20 border-amber-500/30'}`}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold text-slate-200">
+                {lang === 'ar' ? 'رصيد المحفظة الفورية (Spot)' : 'Spot Wallet Balance'}
+              </span>
+              <span className={`text-[10px] font-bold px-2 py-0.5 rounded border ${isLiveTrading ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/15 text-amber-300 border-amber-500/30'}`}>
+                {isLiveTrading ? (lang === 'ar' ? 'حقيقي ⚡' : 'LIVE ⚡') : (lang === 'ar' ? 'تجريبي 🧪' : 'DEMO 🧪')}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-xs font-mono">
+              <span className="text-slate-400">{lang === 'ar' ? 'المتاح:' : 'Available:'}</span>
+              <span className="font-black text-emerald-400">
+                {safeSpotUsdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[11px] font-mono">
+              <span className="text-slate-400">{lang === 'ar' ? `رصيد ${activePair.baseAsset}:` : `${activePair.baseAsset} Balance:`}</span>
+              <span className="font-bold text-slate-200">
+                {selectedBaseBalance.toFixed(baseKey === 'btc' ? 6 : 4)} {activePair.baseAsset}
+              </span>
+            </div>
+            {!isLiveTrading && onResetDemoBalance && (
+              <button
+                type="button"
+                onClick={onResetDemoBalance}
+                className="w-full py-1.5 px-2.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[10px] font-bold transition cursor-pointer"
+              >
+                {lang === 'ar' ? '🔄 إعادة تعيين الرصيد التجريبي إلى 500 USDT' : '🔄 Reset Demo Balance to 500 USDT'}
+              </button>
+            )}
+          </div>
+
           {/* Side Tabs (Buy/Sell) */}
           <div className="flex bg-slate-950 p-1 rounded-lg border border-slate-800 mb-4">
             <button
@@ -805,9 +918,11 @@ export default function ManualTrading({
             <div>
               <div className="flex justify-between items-center text-[10px] text-slate-400 mb-1">
                 <span>{lang === 'ar' ? `${d.amount} (${activePair.baseAsset})` : 'Order Quantity'}</span>
-                {activePair.symbol === 'BTC/USDT' && (
-                  <span>{lang === 'ar' ? `الحد الأقصى: ${portfolio.btc.toFixed(4)}` : `Available: ${portfolio.btc.toFixed(4)}`}</span>
-                )}
+                <span className="font-mono">
+                  {orderSide === 'BUY'
+                    ? (lang === 'ar' ? `المتاح: ${safeSpotUsdt.toFixed(2)} USDT` : `Avail: ${safeSpotUsdt.toFixed(2)} USDT`)
+                    : (lang === 'ar' ? `المتاح: ${selectedBaseBalance.toFixed(baseKey === 'btc' ? 6 : 4)} ${activePair.baseAsset}` : `Avail: ${selectedBaseBalance.toFixed(baseKey === 'btc' ? 6 : 4)} ${activePair.baseAsset}`)}
+                </span>
               </div>
               <input
                 type="number"
@@ -941,33 +1056,21 @@ export default function ManualTrading({
               </div>
             </div>
 
-            {/* Leverage Slider (Futures simulated) */}
-            <div className="bg-slate-950/40 p-3 rounded-lg border border-slate-850">
-              <div className="flex justify-between items-center text-[10px] mb-1">
-                <span className="text-slate-400">{d.leverage}</span>
-                <span className="text-emerald-400 font-bold font-mono">{leverage}x</span>
+            {/* Spot Asset Ownership Mode (1x Instant Asset Ownership) */}
+            <div className="bg-slate-950/50 p-3 rounded-lg border border-slate-800 space-y-1.5">
+              <div className="flex justify-between items-center text-[10px]">
+                <span className="text-slate-400 font-bold">
+                  {lang === 'ar' ? 'نوع التملك الفوري (Spot):' : 'Spot Ownership Multiplier:'}
+                </span>
+                <span className="text-emerald-400 font-bold font-mono px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20">
+                  1x {lang === 'ar' ? 'امتلاك فعلي للأصل' : 'True Asset'}
+                </span>
               </div>
-              <input
-                type="range"
-                min="1"
-                max="100"
-                value={leverage}
-                onChange={(e) => setLeverage(parseInt(e.target.value))}
-                className="w-full accent-emerald-500 bg-slate-800 h-1.5 rounded-lg appearance-none cursor-pointer"
-              />
-              <div className="flex justify-between text-[8px] text-slate-500 font-mono mt-1">
-                <span>1x</span>
-                <span>25x</span>
-                <span>50x</span>
-                <span>100x</span>
-              </div>
-              
-              {leverage > 10 && (
-                <div className="flex items-start gap-1.5 mt-2.5 text-amber-500/90 text-[10px]" id="leverage-danger-msg">
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                  <p className="leading-tight">{d.leverageWarn}</p>
-                </div>
-              )}
+              <p className="text-[9.5px] text-slate-400 leading-relaxed">
+                {lang === 'ar'
+                  ? 'يتم شراء وبيع العملة مباشرة من رصيد محفظتك الفورية (بدون رافعة أو تصفية)، وتتحرك قيمة عملاتك في المحفظة مع السعر اللحظي للسوق.'
+                  : 'Coins are bought and sold directly from your Spot USDT wallet (1x real ownership, zero liquidation).'}
+              </p>
             </div>
 
             {/* Transaction Alert Display */}
@@ -1042,9 +1145,9 @@ export default function ManualTrading({
 
         {/* Short Balance/Info footer */}
         <div className="mt-5 border-t border-slate-850 pt-3 flex justify-between items-center text-[10px] text-slate-400">
-          <span>{lang === 'ar' ? 'الهامش المطلوب المقدر:' : 'Est. Holding Margin:'}</span>
+          <span>{lang === 'ar' ? 'الإجمالي المطلوب للصفقة:' : 'Est. Spot Order Total:'}</span>
           <span className="font-mono text-slate-200 font-bold">
-            ${((parseFloat(price || '0') * parseFloat(amount || '0')) / leverage).toFixed(2)} USDT
+            ${(parseFloat(price || '0') * parseFloat(amount || '0')).toFixed(2)} USDT
           </span>
         </div>
       </div>
@@ -1068,19 +1171,19 @@ export default function ManualTrading({
 
             {/* Asks (Sells) - Red */}
             <div className="space-y-1" id="asks-list">
-              {orderBook.asks.map((ask, i) => (
+              {(orderBook?.asks || []).map((ask, i) => (
                 <div key={`ask-${i}`} className="grid grid-cols-3 gap-2 text-xs font-mono relative py-0.5" style={{ contentVisibility: 'auto' }}>
                   {/* Depth gauge representation background */}
                   <div
                     className="absolute inset-y-0 right-0 bg-rose-950/20"
-                    style={{ width: `${ask.depthPercent}%` }}
+                    style={{ width: `${Number(ask?.depthPercent) || 0}%` }}
                   />
                   <span className={`text-rose-500 font-semibold z-10 ${lang === 'ar' ? 'text-right' : 'text-left'}`}>
-                    ${ask.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    ${(Number(ask?.price) || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                   </span>
-                  <span className="text-slate-300 text-center z-10">{ask.amount.toFixed(4)}</span>
+                  <span className="text-slate-300 text-center z-10">{(Number(ask?.amount) || 0).toFixed(4)}</span>
                   <span className={`text-slate-500 z-10 ${lang === 'ar' ? 'text-left' : 'text-right'}`}>
-                    ${ask.total.toLocaleString()}
+                    ${(Number(ask?.total) || 0).toLocaleString()}
                   </span>
                 </div>
               ))}
@@ -1105,19 +1208,19 @@ export default function ManualTrading({
 
             {/* Bids (Buys) - Green */}
             <div className="space-y-1" id="bids-list">
-              {orderBook.bids.map((bid, i) => (
+              {(orderBook?.bids || []).map((bid, i) => (
                 <div key={`bid-${i}`} className="grid grid-cols-3 gap-2 text-xs font-mono relative py-0.5" style={{ contentVisibility: 'auto' }}>
                   {/* Depth gauge representation background */}
                   <div
                     className="absolute inset-y-0 left-0 bg-emerald-950/20"
-                    style={{ width: `${bid.depthPercent}%` }}
+                    style={{ width: `${Number(bid?.depthPercent) || 0}%` }}
                   />
                   <span className={`text-emerald-400 font-semibold z-10 ${lang === 'ar' ? 'text-right' : 'text-left'}`}>
-                    ${bid.price.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                    ${(Number(bid?.price) || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                   </span>
-                  <span className="text-slate-300 text-center z-10">{bid.amount.toFixed(4)}</span>
+                  <span className="text-slate-300 text-center z-10">{(Number(bid?.amount) || 0).toFixed(4)}</span>
                   <span className={`text-slate-500 z-10 ${lang === 'ar' ? 'text-left' : 'text-right'}`}>
-                    ${bid.total.toLocaleString()}
+                    ${(Number(bid?.total) || 0).toLocaleString()}
                   </span>
                 </div>
               ))}
@@ -1176,7 +1279,7 @@ export default function ManualTrading({
                           ) : (
                             <span className="bg-amber-950/40 text-amber-400 border border-amber-500/20 px-1.5 py-0.5 rounded text-[8px] font-black uppercase tracking-wide flex items-center gap-1">
                               <span className="w-1 h-1 rounded-full bg-amber-400"></span>
-                              {lang === 'ar' ? 'حقيقي' : 'LIVE'}
+                              {lang === 'ar' ? 'تجريبي' : 'DEMO'}
                             </span>
                           )}
                         </div>
@@ -1204,6 +1307,14 @@ export default function ManualTrading({
                           {lang === 'ar' ? 'الإجمالي:' : 'Total:'}{' '}
                           <span className="text-slate-200 font-bold">${(ord.total ?? 0).toLocaleString()}</span>
                         </div>
+                        {typeof ord.profit === 'number' && (
+                          <div className="col-span-2 flex items-center justify-between pt-0.5">
+                            <span className="text-slate-400">{lang === 'ar' ? 'الربح/الخسارة المحققة:' : 'Realized PnL:'}</span>
+                            <span className={`font-bold ${ord.profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                              {ord.profit >= 0 ? '+' : ''}${ord.profit.toFixed(2)} USDT
+                            </span>
+                          </div>
+                        )}
                         {ord.takeProfit && (
                           <div className="col-span-2 text-emerald-400">
                             {lang === 'ar' ? '🎯 جني أرباح (TP):' : '🎯 Take Profit (TP):'}{' '}
@@ -1269,15 +1380,99 @@ export default function ManualTrading({
 
     </div>
 
-    {/* Quick-Access Leverage Risk Calculator Section */}
-      <LeverageRiskCalculator
-        lang={lang}
-        activePair={activePair}
-        defaultPrice={parseFloat(price) || activePair.currentPrice}
-        defaultLeverage={leverage}
-        defaultSide={orderSide}
-        onApplyToForm={handleApplyCalculatorValues}
-      />
+      {/* LIVE SPOT HOLDINGS & FLOATING PNL */}
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-4" dir={lang === 'ar' ? 'rtl' : 'ltr'} id="spot-live-holdings-panel">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-850 pb-3">
+          <div className="flex items-center gap-2">
+            <Wallet className="w-4 h-4 text-emerald-400" />
+            <h3 className="text-xs sm:text-sm font-bold text-slate-100">
+              {lang === 'ar' ? 'العملات المملوكة في المحفظة الفورية (حركة السعر والربح المباشر)' : 'Live Spot Holdings & Floating PnL'}
+            </h3>
+          </div>
+          <span className="text-[10px] font-mono text-slate-400">
+            {lang === 'ar' ? 'القيمة الإجمالية للعملات:' : 'Total Coin Value:'}{' '}
+            <strong className="text-emerald-400">
+              ${liveSpotHoldings.reduce((s, h) => s + h.marketValue, 0).toFixed(2)} USDT
+            </strong>
+          </span>
+        </div>
+
+        {liveSpotHoldings.length === 0 ? (
+          <div className="py-6 text-center text-xs text-slate-500">
+            {lang === 'ar'
+              ? 'لا توجد عملات مشتراة حالياً في المحفظة الفورية. قم بشراء عملة من النموذج أعلاه لتظهر هنا وتتحرك مع سعر السوق مباشرة.'
+              : 'No Spot coin holdings yet. Buy any pair above to track its live value and PnL here.'}
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {liveSpotHoldings.map((h) => {
+              const isPos = h.floatingPnl >= 0;
+              return (
+                <div
+                  key={h.asset}
+                  className={`p-3.5 rounded-xl border space-y-2 transition ${
+                    isPos ? 'bg-emerald-950/15 border-emerald-500/25' : 'bg-rose-950/15 border-rose-500/25'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="font-black text-sm text-slate-100">{h.symbol}</span>
+                      <span className="block text-[10px] font-mono text-slate-400">
+                        {h.qty.toFixed(h.asset === 'BTC' ? 6 : 4)} {h.asset}
+                      </span>
+                    </div>
+                    <div className="text-left font-mono">
+                      <span className="block text-xs font-black text-slate-100">
+                        ${h.marketValue.toFixed(2)}
+                      </span>
+                      <span className={`text-[10px] font-bold ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                        {isPos ? '+' : ''}${h.floatingPnl.toFixed(2)} ({isPos ? '+' : ''}{h.floatingPct.toFixed(2)}%)
+                      </span>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 border-t border-slate-800/70 pt-2">
+                    <span>
+                      {lang === 'ar' ? 'متوسط الشراء:' : 'Avg Entry:'} ${h.avgEntry.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                    </span>
+                    <span>
+                      {lang === 'ar' ? 'الحالي:' : 'Live:'} ${h.livePrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[9.5px] font-mono pt-1 border-t border-slate-800/50">
+                    <span className="inline-flex items-center gap-1 text-slate-400">
+                      <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                      <span className="font-sans text-slate-500">{lang === 'ar' ? 'تاريخ الفتح:' : 'Opened:'}</span>
+                      <span dir="ltr">{formatTradeDateTime(h.openedAt, lang)}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/50 border border-sky-500/30 text-sky-300 font-bold">
+                      <Clock className="w-2.5 h-2.5" />
+                      <span>{h.openedAt ? `${lang === 'ar' ? 'مفتوحة منذ:' : 'Open:'} ${formatOpenDuration(h.openedAt, nowMs, lang)}` : '--'}</span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!(h.livePrice > 0)) return;
+                      await onSubmitOrder({
+                        symbol: h.symbol,
+                        type: 'MARKET',
+                        side: 'SELL',
+                        price: h.livePrice,
+                        amount: h.qty,
+                        total: h.marketValue,
+                        leverage: 1,
+                      });
+                    }}
+                    className="w-full py-1.5 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer"
+                  >
+                    {lang === 'ar' ? `بيع فوري بالكامل ($${h.marketValue.toFixed(2)})` : `Market Sell 100% ($${h.marketValue.toFixed(2)})`}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
     </div>
   );

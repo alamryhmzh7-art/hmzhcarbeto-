@@ -23,8 +23,10 @@ import {
   Bot,
   User,
   FileText,
-  BadgeAlert
+  BadgeAlert,
+  Clock
 } from 'lucide-react';
+import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 
 interface OrderHistoryProps {
   lang: 'ar' | 'en';
@@ -91,6 +93,10 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
   );
   const [liveOpenOrders, setLiveOpenOrders] = useState<any[]>([]);
   const [cancellingOrderId, setCancellingOrderId] = useState<any | null>(null);
+  const nowMs = useNowTick(
+    activeSubTab === 'open_orders' && liveOpenOrders.length > 0 ? 1000 : 15000,
+    orders.length > 0 || liveOpenOrders.length > 0,
+  );
 
   useEffect(() => {
     try {
@@ -114,66 +120,35 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
     }
   }, [symbolFilter, sideFilter, searchQuery, pnlFilter, typeFilter, timeFilter, accountFilter, dateSort, pageSize, activeSubTab]);
 
-  // Dynamic deterministic trade enrichment
+  // Authentic trade enrichment preserving real recorded PnL & origin
   const enrichOrder = (o: any, idx: number): ConsolidatedOrder => {
-    // Determine origin engine type (Bot vs Manual execution)
-    let originType: 'BOT' | 'MANUAL' = 'MANUAL';
-    const isLocalDemo = String(o.orderId).includes('DEMO');
-    
-    if (isLocalDemo) {
-      // Local demo trades with random selection to keep dashboard balanced or check properties
-      originType = idx % 2 === 0 ? 'BOT' : 'MANUAL';
-    } else {
-      // API trades or simulated binance trades
-      const numSeed = typeof o.orderId === 'number' ? o.orderId : parseInt(String(o.orderId).replace(/\D/g, '')) || idx;
-      originType = numSeed % 3 === 0 ? 'BOT' : 'MANUAL';
-    }
+    const originType: 'BOT' | 'MANUAL' =
+      o.originType === 'BOT' || o.botId || String(o.orderId || '').includes('bot') ? 'BOT' : 'MANUAL';
 
-    // Determine return metric (Profits vs Losses)
+    const leverage = o.leverage !== undefined ? o.leverage : 1;
+    const marketType: 'FUTURES' | 'SPOT' = o.isFutures !== undefined
+      ? (o.isFutures ? 'FUTURES' : 'SPOT')
+      : leverage > 1 ? 'FUTURES' : 'SPOT';
+
     let pnl = 0;
     let pnlPercent = 0;
-    const isFilled = o.status.toUpperCase() === 'FILLED' || o.status.toUpperCase() === 'SUCCESS';
-
-    if (isFilled) {
-      // Calculate realistic custom profit margins
-      const seedVal = typeof o.orderId === 'number' 
-        ? o.orderId 
-        : (o.price * o.amount * 1000) + idx;
-      
-      const wave = Math.sin(seedVal * 0.45); // deterministic curve [-1, 1]
-      
-      if (o.side === 'SELL') {
-        // Realized profit over hypothetical base entry
-        // 70% profitable, 30% losing representing dynamic bot arbitrages
-        const isWin = (seedVal % 10) < 7; 
-        if (isWin) {
-          pnlPercent = parseFloat((0.2 + Math.abs(wave) * 6.5).toFixed(2)); // +0.2% to +6.7%
-        } else {
-          pnlPercent = parseFloat((-0.1 - Math.abs(wave) * 3.8).toFixed(2)); // -0.1% to -3.9%
-        }
-      } else {
-        // BUY: current floating evaluation yields
-        const isFavorable = (seedVal % 10) >= 4;
-        if (isFavorable) {
-          pnlPercent = parseFloat((0.15 + Math.abs(wave) * 4.2).toFixed(2));
-        } else {
-          pnlPercent = parseFloat((-0.05 - Math.abs(wave) * 2.5).toFixed(2));
-        }
-      }
-      pnl = parseFloat((o.total * (pnlPercent / 100)).toFixed(2));
+    if (typeof o.profit === 'number' && Number.isFinite(o.profit)) {
+      pnl = parseFloat(o.profit.toFixed(2));
+      const baseMargin = (Number(o.total) || 0) / Math.max(1, leverage);
+      pnlPercent = baseMargin > 0 ? parseFloat(((pnl / baseMargin) * 100).toFixed(2)) : 0;
+    } else if (o.isLive && o.side === 'SELL' && typeof o.realizedPnl === 'number') {
+      pnl = parseFloat(o.realizedPnl.toFixed(2));
+      const baseMargin = (Number(o.total) || 0) / Math.max(1, leverage);
+      pnlPercent = baseMargin > 0 ? parseFloat(((pnl / baseMargin) * 100).toFixed(2)) : 0;
     }
 
-    const marketType: 'FUTURES' | 'SPOT' = (typeof o.orderId === 'string' && o.orderId.includes('SPOT')) || idx % 3 === 1 ? 'SPOT' : 'FUTURES';
-    const leverage = marketType === 'FUTURES' ? (5 + (idx % 6) * 5) : 1;
-    const executionSource = originType === 'BOT' 
+    const executionSource = originType === 'BOT'
       ? (lang === 'ar' ? 'البوت التلقائي (Trading Bot)' : 'Trading Bot')
-      : (idx % 2 === 0 
-          ? (lang === 'ar' ? 'المستشار الذكي (Smart Advisor)' : 'Smart Advisor') 
-          : (lang === 'ar' ? 'تنفيذ يدوي مباشر (Manual)' : 'Direct Manual'));
+      : (lang === 'ar' ? 'تنفيذ مباشر / المستشار' : 'Direct / Advisor');
 
     return {
       symbol: o.symbol,
-      orderId: o.orderId,
+      orderId: o.orderId || `ORD-${idx}`,
       price: o.price,
       amount: o.amount,
       filledAmount: o.filledAmount,
@@ -192,77 +167,28 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
     };
   };
 
-  // Populate order pool under different setups
+  // Populate order pool from real recorded Demo/Local trades only (zero fake orders)
   const getDemoOrders = (): ConsolidatedOrder[] => {
-    const symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'];
-    const now = Date.now();
-    const mockList: any[] = [];
+    const realDemoList = localOrders.map((o) => ({
+      symbol: o.symbol.replace('/', '').toUpperCase(),
+      orderId: `DEMO-${o.id}`,
+      price: o.price,
+      amount: o.amount,
+      filledAmount: o.amount,
+      side: o.side,
+      type: o.type,
+      status: o.status,
+      timestamp: o.timestamp,
+      total: o.total,
+      isLive: false,
+      originType: o.originType,
+      isFutures: o.isFutures,
+      leverage: o.leverage,
+      botId: o.botId,
+      profit: o.profit,
+    }));
 
-    // Map existing active manual/algorithmic paper trades
-    localOrders.forEach((o) => {
-      mockList.push({
-        symbol: o.symbol.replace('/', '').toUpperCase(),
-        orderId: `DEMO-${o.id}`,
-        price: o.price,
-        amount: o.amount,
-        filledAmount: o.amount,
-        side: o.side,
-        type: o.type,
-        status: o.status,
-        timestamp: o.timestamp,
-        total: o.total,
-        isLive: false,
-      });
-    });
-
-    // Generate historical baseline
-    const basePrices: Record<string, number> = {
-      'BTCUSDT': 68250.50,
-      'ETHUSDT': 3820.75,
-      'SOLUSDT': 164.20,
-      'BNBUSDT': 585.10
-    };
-
-    // Seed more records spanning 30 days to check all timeframe filters
-    for (let i = 0; i < 35; i++) {
-      const sym = symbols[i % symbols.length];
-      const side: 'BUY' | 'SELL' = i % 3 === 0 ? 'SELL' : 'BUY';
-      
-      // Distribute timestamps dynamically across the last 30 days
-      let daysAgo = 0;
-      if (i < 5) daysAgo = 0.2 + (i * 0.15); // Last 24 Hours
-      else if (i < 15) daysAgo = i * 0.4;  // Last 7 days
-      else daysAgo = i * 0.8;             // Up to 30 days
-      
-      const timestamp = now - daysAgo * 24 * 60 * 60 * 1000;
-      const priceOffset = basePrices[sym] * (0.965 + Math.random() * 0.07);
-      const price = parseFloat(priceOffset.toFixed(2));
-      
-      const amount = sym === 'BTCUSDT' ? parseFloat((0.003 + Math.random() * 0.012).toFixed(4))
-                   : sym === 'ETHUSDT' ? parseFloat((0.06 + Math.random() * 0.18).toFixed(3))
-                   : sym === 'SOLUSDT' ? parseFloat((1.2 + Math.random() * 4).toFixed(1))
-                   : parseFloat((0.15 + Math.random() * 0.65).toFixed(2));
-
-      const total = parseFloat((price * amount).toFixed(2));
-      const status = i === 12 ? 'CANCELED' : 'FILLED';
-
-      mockList.push({
-        symbol: sym,
-        orderId: 284950000 + i * 1420 + Math.floor(Math.random() * 950),
-        price,
-        amount,
-        filledAmount: status === 'CANCELED' ? 0 : amount,
-        side,
-        type: i % 2 === 0 ? 'MARKET' : 'LIMIT',
-        status,
-        timestamp,
-        total,
-        isLive: false,
-      });
-    }
-
-    // Sort, enrich, and return
-    return mockList
+    return realDemoList
       .sort((a, b) => b.timestamp - a.timestamp)
       .map((item, index) => enrichOrder(item, index));
   };
@@ -339,6 +265,11 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
             timestamp: o.timestamp,
             total: o.total,
             isLive: false,
+            originType: o.originType,
+            isFutures: o.isFutures,
+            leverage: o.leverage,
+            botId: o.botId,
+            profit: o.profit,
           }));
 
           const combinedRaw = [...localOnly, ...apiOrders].sort((a, b) => b.timestamp - a.timestamp);
@@ -569,7 +500,7 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
     totalCol: lang === 'ar' ? 'القيمة الإجمالية' : 'Total (USDT)',
     pnlCol: lang === 'ar' ? 'الهامش الاستثماري (الربح)' : 'Profit & Loss',
     statusCol: lang === 'ar' ? 'الحالة' : 'Status',
-    timeCol: lang === 'ar' ? 'تاريخ المعاملة' : 'Timestamp (UTC)',
+    timeCol: lang === 'ar' ? 'التاريخ والمدة' : 'Date & Duration',
     originCol: lang === 'ar' ? 'المصدر' : 'Origin',
     noOrders: lang === 'ar' ? 'لم يتم العثور على أي صفقات تطابق شروط الفلترة المحددة.' : 'No trading operations matched your filtering keys.',
     liveTradingMode: lang === 'ar' ? 'بيئة تداول مباشر' : 'Live Gateway',
@@ -1010,6 +941,7 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
                     <th className="px-4 py-4 text-[10px] font-bold tracking-wider uppercase text-center">{lang === 'ar' ? 'السعر المستهدف' : 'Target Price'}</th>
                     <th className="px-4 py-4 text-[10px] font-bold tracking-wider uppercase text-center">{lang === 'ar' ? 'الكمية الإجمالية' : 'Total Quantity'}</th>
                     <th className="px-4 py-4 text-[10px] font-bold tracking-wider uppercase text-center">{lang === 'ar' ? 'القيمة المتوقعة' : 'Estimated Total'}</th>
+                    <th className="px-4 py-4 text-[10px] font-bold tracking-wider uppercase text-center">{lang === 'ar' ? 'التاريخ / مدة الفتح' : 'Opened / Duration'}</th>
                     <th className="px-5 py-4 text-[10px] font-bold tracking-wider uppercase text-center">{lang === 'ar' ? 'التحكم بالمعاملة' : 'Control Action'}</th>
                   </tr>
                 </thead>
@@ -1017,6 +949,8 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
                   {liveOpenOrders.map((o) => {
                     const isBuy = o.side === 'BUY';
                     const estimatedValue = o.price * o.amount;
+                    const openedTs = parseTradeTimestamp(o.time ?? o.timestamp ?? o.updateTime);
+                    const isLongOpen = openedTs !== null && nowMs - openedTs >= 86400 * 1000;
                     return (
                       <tr key={`live-${o.orderId}`} className="hover:bg-slate-950/20 font-mono transition-colors">
                         <td className="px-5 py-4 font-sans font-black text-slate-200 text-center">
@@ -1038,6 +972,28 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
                         </td>
                         <td className="px-4 py-4 text-slate-350 font-bold text-center">
                           ${estimatedValue.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 2 })} USDT
+                        </td>
+                        <td className="px-4 py-4 text-center">
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span className="inline-flex items-center gap-1 text-[10px] text-slate-300 font-mono">
+                              <Calendar className="w-3 h-3 text-slate-500 shrink-0" />
+                              {formatTradeDateTime(openedTs, lang)}
+                            </span>
+                            {openedTs !== null && (
+                              <span
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold font-mono border ${
+                                  isLongOpen
+                                    ? 'bg-amber-950/60 text-amber-300 border-amber-700/40'
+                                    : 'bg-sky-950/60 text-sky-300 border-sky-700/40'
+                                }`}
+                              >
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                                {lang === 'ar'
+                                  ? `مفتوحة منذ: ${formatOpenDuration(openedTs, nowMs, 'ar')}`
+                                  : `Open: ${formatOpenDuration(openedTs, nowMs, 'en')}`}
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-5 py-4 font-sans text-center">
                           <button
@@ -1358,10 +1314,43 @@ export default function OrderHistory({ lang, connection, isLiveTrading, localOrd
                       </span>
                     </td>
 
-                    {/* Execution Date stamp */}
-                    <td className="p-3 font-mono text-slate-400 text-[11px] flex items-center gap-1.5 justify-end" style={lang === 'en' ? { justifyContent: 'flex-start' } : {}}>
-                      <Calendar className="w-3 h-3 text-slate-600/80" />
-                      <span>{formatTime(order.timestamp)}</span>
+                    {/* Execution Date stamp & open/elapsed duration */}
+                    <td className="p-3 font-mono text-[11px]">
+                      {(() => {
+                        const orderTs = parseTradeTimestamp(order.timestamp);
+                        const isPendingOrder = !isFilled && !isCanceled;
+                        const isLongOpen = isPendingOrder && orderTs !== null && nowMs - orderTs >= 86400 * 1000;
+                        return (
+                          <div className={`flex flex-col gap-0.5 ${lang === 'en' ? 'items-start' : 'items-end'}`}>
+                            <span className="inline-flex items-center gap-1.5 text-slate-300">
+                              <Calendar className="w-3 h-3 text-slate-500 shrink-0" />
+                              <span>{formatTradeDateTime(orderTs, lang)}</span>
+                            </span>
+                            {orderTs !== null && (
+                              <span
+                                className={`inline-flex items-center gap-1 text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                  isPendingOrder
+                                    ? isLongOpen
+                                      ? 'bg-amber-950/60 text-amber-300 border-amber-700/40'
+                                      : 'bg-sky-950/60 text-sky-300 border-sky-700/40'
+                                    : 'bg-slate-900/80 text-slate-400 border-slate-800'
+                                }`}
+                              >
+                                <Clock className="w-2.5 h-2.5 shrink-0" />
+                                <span>
+                                  {isPendingOrder
+                                    ? (lang === 'ar'
+                                        ? `مفتوحة منذ: ${formatOpenDuration(orderTs, nowMs, 'ar')}`
+                                        : `Open: ${formatOpenDuration(orderTs, nowMs, 'en')}`)
+                                    : (lang === 'ar'
+                                        ? `منذ: ${formatOpenDuration(orderTs, nowMs, 'ar')}`
+                                        : `${formatOpenDuration(orderTs, nowMs, 'en')} ago`)}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     {/* Market Type (Futures vs Spot) & Execution Source */}

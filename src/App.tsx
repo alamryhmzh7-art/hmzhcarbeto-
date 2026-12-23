@@ -27,7 +27,7 @@ import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
 import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
-import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
+import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, saveFuturesPositionTargets, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
 import { getDeviceId, beginApplyingCloudConfig, isApplyingCloudConfig, emitCloudConfigApplied, SETTINGS_DIRTY_EVENT } from "./utils/cloudSyncBus";
 import TradingHorizonControl from "./components/TradingHorizonControl";
 import SpotTrading from "./components/SpotTrading";
@@ -206,6 +206,9 @@ const LeverageDropdown = ({ value, onChange }: { value: number; onChange: (v: nu
     </div>
   );
 };
+
+const DEMO_INITIAL_BALANCE = 500;
+const LIVE_SNAPSHOT_BACKUP_KEY = "almoharif_live_snapshot_backup";
 
 export default function App() {
   const [user, loading] = useAuthState(auth);
@@ -783,6 +786,7 @@ export default function App() {
   const setPairs = React.useCallback((val: MarketPair[] | ((prev: MarketPair[]) => MarketPair[])) => {
     setPairsRaw((prev) => {
       const rawNext = typeof val === 'function' ? val(prev) : val;
+      if (rawNext === prev) return prev;
       const next = deduplicatePairs(rawNext);
       if (next.length !== prev.length && !supportTargetUserIdRef.current) {
         try {
@@ -822,7 +826,8 @@ export default function App() {
 
   const handleSelectPairBySymbol = React.useCallback((symbol: string, fallbackPrice?: number) => {
     const clean = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const existingIdx = pairs.findIndex((p) => {
+    const currentPairs = pairsRef.current;
+    const existingIdx = currentPairs.findIndex((p) => {
       const pClean = p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
       return pClean === clean || `${p.baseAsset.toUpperCase()}USDT` === clean;
     });
@@ -847,9 +852,16 @@ export default function App() {
       quoteAsset: 'USDT',
     };
 
-    setPairs([...pairs, newPair]);
-    setSelectedPairIndex(pairs.length);
-  }, [pairs, setPairs, normalizePairSymbol]);
+    const nextIdx = currentPairs.length;
+    setPairs((prev) => {
+      const exists = prev.some((p) => {
+        const pClean = p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        return pClean === clean || `${p.baseAsset.toUpperCase()}USDT` === clean;
+      });
+      return exists ? prev : [...prev, newPair];
+    });
+    setSelectedPairIndex(nextIdx);
+  }, [setPairs, normalizePairSymbol]);
 
   const [selectedPairIndex, setSelectedPairIndex] = useState<number>(() => {
     try {
@@ -983,8 +995,9 @@ export default function App() {
   const [portfolio, setPortfolio] = useState(() => {
     let hasConnectedLiveApi = false;
     try {
+      const forcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
       const savedConn = localStorage.getItem("almoharif_api_connection");
-      if (savedConn) {
+      if (!forcedDemo && savedConn) {
         const c = JSON.parse(savedConn);
         hasConnectedLiveApi = Boolean(c?.isConnected && c?.apiKey && c?.apiSecret);
       }
@@ -993,13 +1006,28 @@ export default function App() {
     }
 
     const saved = localStorage.getItem("almoharif_portfolio");
+    const isDemoBoot =
+      !hasConnectedLiveApi ||
+      localStorage.getItem("almoharif_user_forced_demo") === "true" ||
+      localStorage.getItem("almoharif_is_live_trading") === "false";
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        // Seed paper-trading default funds ONLY when not connected to a live API account
-        if (!hasConnectedLiveApi && parsed.usdt === 0 && (!parsed.futuresUsdt || parsed.futuresUsdt === 0)) {
-          parsed.usdt = 10000;
-          parsed.futuresUsdt = 5000;
+        // Seed paper-trading default funds independently for Spot and Futures in Demo mode
+        if (isDemoBoot) {
+          const heldSpotAssets =
+            (Number(parsed.btc) || 0) +
+            (Number(parsed.eth) || 0) +
+            (Number(parsed.sol) || 0) +
+            (Number(parsed.bnb) || 0);
+          const usdtNum = Number(parsed.usdt);
+          if (!Number.isFinite(usdtNum) || (usdtNum <= 0 && heldSpotAssets <= 0)) {
+            parsed.usdt = DEMO_INITIAL_BALANCE;
+          }
+          const futNum = Number(parsed.futuresUsdt);
+          if (!Number.isFinite(futNum) || futNum <= 0) {
+            parsed.futuresUsdt = DEMO_INITIAL_BALANCE;
+          }
         }
         return parsed;
       } catch {
@@ -1016,8 +1044,8 @@ export default function App() {
           bnb: 0,
         }
       : {
-          usdt: 10000,
-          futuresUsdt: 5000,
+          usdt: DEMO_INITIAL_BALANCE,
+          futuresUsdt: DEMO_INITIAL_BALANCE,
           btc: 0,
           eth: 0,
           sol: 0,
@@ -1055,13 +1083,20 @@ export default function App() {
       setFuturesPositions((prev) => {
         if (prev.length === 0) return prev;
         let changed = false;
+        const norm = (s: string) =>
+          s
+            .toUpperCase()
+            .replace(/[^A-Z0-9]/g, "")
+            .replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, "");
         const next = prev.map((p) => {
-          const match = pairsRef.current.find((pair) => pair.symbol === p.symbol);
-          if (match && match.currentPrice !== p.currentPrice) {
+          const pNorm = norm(p.symbol || "");
+          const match = pairsRef.current.find(
+            (pair) => pair.symbol === p.symbol || norm(pair.symbol) === pNorm
+          );
+          if (match && match.currentPrice > 0 && match.currentPrice !== p.currentPrice) {
             changed = true;
-            
-            // For live positions, we trust the server-side sync from FuturesTrading.tsx
-            // Recalculating here using Spot prices causes significant discrepancies with Binance
+
+            // For live positions, trust server-side sync from FuturesTrading.tsx
             if (p.id.startsWith("pos-live-") && isLiveTradingRef.current) {
               return {
                 ...p,
@@ -1072,14 +1107,19 @@ export default function App() {
             const diff = match.currentPrice - p.entryPrice;
             const pnlDirection = p.side === "LONG" ? 1 : -1;
             const unrealPnl = diff * p.amount * pnlDirection;
-            
+
             // ROE % = (Unrealized PNL / Initial Margin) * 100
-            // Initial Margin = (Position Size * Entry Price) / Leverage
-            const initialMargin = (p.amount * p.entryPrice) / p.leverage;
-            const uPnlPercent = (unrealPnl / initialMargin) * 100;
+            const safeLev = Math.max(1, Number(p.leverage) || 1);
+            const initialMargin = (p.amount * p.entryPrice) / safeLev;
+            const uPnlPercent = initialMargin > 0 ? (unrealPnl / initialMargin) * 100 : 0;
 
             const currentMax = p.maxPnlPercent !== undefined ? p.maxPnlPercent : 0;
             const newMax = Math.max(currentMax, uPnlPercent);
+            const prevPeak = p.peakPrice && p.peakPrice > 0 ? p.peakPrice : p.entryPrice;
+            const nextPeakPrice =
+              p.side === "LONG"
+                ? Math.max(prevPeak, match.currentPrice)
+                : Math.min(prevPeak, match.currentPrice);
 
             return {
               ...p,
@@ -1087,27 +1127,82 @@ export default function App() {
               unrealizedPnl: unrealPnl,
               unrealizedPnlPercent: uPnlPercent,
               maxPnlPercent: newMax,
+              peakPrice: nextPeakPrice,
             };
           }
           return p;
         });
         return changed ? next : prev;
       });
-    }, 2000);
+    }, 1000);
     return () => clearInterval(interval);
   }, []); // Run once, uses ref
+
+  const handleBotTradeClosed = useCallback((botId: string, netProfit: number) => {
+    if (!botId || !Number.isFinite(netProfit)) return;
+    setActiveBots((prevBots) =>
+      prevBots.map((b) => {
+        if (b.id !== botId) return b;
+        const nextAccum = parseFloat(((b.accumulatedProfit || 0) + netProfit).toFixed(2));
+        const inv = Number(
+          (b.config as any)?.investmentAmount ||
+          (b.config as any)?.totalInvestment ||
+          (b.config as any)?.tradeAmount ||
+          100
+        );
+        return {
+          ...b,
+          accumulatedProfit: nextAccum,
+          profitPercentage: inv > 0 ? parseFloat(((nextAccum / inv) * 100).toFixed(2)) : b.profitPercentage,
+        };
+      })
+    );
+  }, []);
 
   const handleFuturesUpdatePortfolio = useCallback((incUsdt: number, incBtc: number) => {
     setTimeout(() => {
       setPortfolio((p) => ({
         ...p,
-        futuresUsdt: parseFloat(((Number(p.futuresUsdt) || 0) + incUsdt).toFixed(2)),
-        btc: parseFloat(((Number(p.btc) || 0) + incBtc).toFixed(6)),
+        futuresUsdt: parseFloat(Math.max(0, (Number(p.futuresUsdt) || 0) + incUsdt).toFixed(2)),
+        btc: parseFloat(Math.max(0, (Number(p.btc) || 0) + incBtc).toFixed(6)),
       }));
     }, 0);
   }, []);
 
+  const handleRecordDemoOrder = useCallback((demoOrder: any) => {
+    const newEntry: TradeOrder = {
+      id: `demo-ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      symbol: demoOrder.symbol,
+      type: demoOrder.type || "MARKET",
+      side: demoOrder.side,
+      price: Number(demoOrder.price) || 0,
+      amount: Number(demoOrder.amount) || 0,
+      total: Number(demoOrder.total) || 0,
+      leverage: Math.max(1, Number(demoOrder.leverage) || 1),
+      timestamp: Date.now(),
+      status: "FILLED",
+      isLive: false,
+      isFutures: demoOrder.isFutures !== false,
+      originType: demoOrder.originType || "MANUAL",
+      isQuickBuy: demoOrder.isQuickBuy,
+      isClosing: demoOrder.isClosing,
+      reduceOnly: demoOrder.reduceOnly,
+      realizedReturnUsdt: demoOrder.realizedReturnUsdt,
+      profit: demoOrder.profit,
+      stopLoss: demoOrder.stopLoss,
+      takeProfit: demoOrder.takeProfit,
+      advisorTp1: demoOrder.advisorTp1,
+      advisorTp2: demoOrder.advisorTp2,
+      advisorTp3: demoOrder.advisorTp3,
+      advisorTpStep: demoOrder.advisorTpStep,
+      aiReasonAr: demoOrder.aiReasonAr,
+      aiReasonEn: demoOrder.aiReasonEn,
+    };
+    setOrders((prev) => [newEntry, ...prev]);
+  }, []);
+
   const handleSyncFuturesBalances = useCallback((availableUsdt: number, walletUsdt: number) => {
+    if (!isLiveTradingRef.current) return;
     const safeAvail = Number.isFinite(availableUsdt) ? parseFloat(availableUsdt.toFixed(4)) : 0;
     const safeWallet = Number.isFinite(walletUsdt) ? parseFloat(walletUsdt.toFixed(4)) : safeAvail;
     futuresWalletUsdtRef.current = safeWallet;
@@ -1303,6 +1398,7 @@ export default function App() {
   const ordersRef = useRef<TradeOrder[]>(orders);
   const futuresPositionsRef = useRef<FuturesPosition[]>(futuresPositions);
   const futuresWalletUsdtRef = useRef<number>(portfolio.futuresUsdt || 0);
+  const activateDemoWalletRef = useRef<(opts?: { forceReset?: boolean; backupLive?: boolean }) => void>(() => {});
   const canTradeRef = useRef<boolean>(canTrade);
   const quickScalpProtectorEnabledRef = useRef<boolean>(quickScalpProtectorEnabled);
   const langRef = useRef<"ar" | "en">(lang);
@@ -1312,17 +1408,46 @@ export default function App() {
   const protectionSettingsRef = useRef<ProtectionSettings>(protectionSettings);
   const lastWhaleTelegramMapRef = useRef<Record<string, number>>({});
   const flushCloudSyncNowRef = useRef<(force?: boolean) => void>(() => {});
+  const inflightCloudSyncHashRef = useRef<string>("");
+  const loadingRef = useRef<boolean>(loading);
+  const selectedPairIndexRef = useRef<number>(selectedPairIndex);
+  const activePairRef = useRef<MarketPair>(activePair);
+  const activeTabRef = useRef<string>(activeTab);
+  const notificationsHistoryRef = useRef<ToastNotification[]>(notificationsHistory);
+  const quickScalpScannerLogRef = useRef<any[]>(quickScalpScannerLog);
+  const futuresApiErrorRef = useRef<string | null>(futuresApiError);
+  const balanceSyncErrorRef = useRef<string | null>(balanceSyncError);
+  const quickBuyAmountUsdtRef = useRef<number>(quickBuyAmountUsdt);
+  const isAggressiveReboundRef = useRef<boolean>(isAggressiveRebound);
+  const quickScalpScannerEnabledRef = useRef<boolean>(quickScalpScannerEnabled);
+  const whaleTradingEnabledRef = useRef<boolean>(whaleTradingEnabled);
+  const manualWatchlistScannerEnabledRef = useRef<boolean>(manualWatchlistScannerEnabled);
+  const isLiveTradingSettingRef = useRef<boolean>(isLiveTradingSetting);
+  const themeRef = useRef<"dark" | "light">(theme);
+  const horizonOverridesRef = useRef<HorizonOverridesMap>(horizonOverrides);
   const isTechBreakerTrippedRef = useRef<boolean>(false);
   const consecutiveTechErrorsRef = useRef<number>(0);
   const consecutiveTechSuccessesRef = useRef<number>(0);
   const activeHedgesRef = useRef<Record<string, number>>({});
   const totalEquityUsdt = useMemo(() => {
-    const getPrice = (sym: string) => pairs.find((p) => p.symbol === sym)?.currentPrice || 0;
-    const spotAssetsValue =
-      (Number(portfolio.btc) || 0) * getPrice("BTC/USDT") +
-      (Number(portfolio.eth) || 0) * getPrice("ETH/USDT") +
-      (Number(portfolio.sol) || 0) * getPrice("SOL/USDT") +
-      (Number(portfolio.bnb) || 0) * getPrice("BNB/USDT");
+    let spotAssetsValue = 0;
+    const priceByBase = new Map<string, number>();
+    pairs.forEach((p) => {
+      if (p.baseAsset && p.currentPrice > 0) {
+        priceByBase.set(p.baseAsset.toLowerCase(), p.currentPrice);
+      }
+    });
+    if (portfolio && typeof portfolio === "object") {
+      Object.entries(portfolio).forEach(([key, val]) => {
+        if (key === "usdt" || key === "futuresUsdt") return;
+        const qty = Number(val) || 0;
+        if (qty <= 0) return;
+        const pPrice = priceByBase.get(key.toLowerCase()) || 0;
+        if (pPrice > 0) {
+          spotAssetsValue += qty * pPrice;
+        }
+      });
+    }
     return Math.max(0, (Number(portfolio.usdt) || 0) + spotAssetsValue + futuresPrimaryBalance);
   }, [portfolio, pairs, futuresPrimaryBalance]);
 
@@ -1332,6 +1457,7 @@ export default function App() {
   );
 
   // Synchronous ref assignments during render body
+  loadingRef.current = loading;
   activeBotsRef.current = activeBots;
   portfolioRef.current = portfolio;
   priceAlertsRef.current = priceAlerts;
@@ -1339,6 +1465,21 @@ export default function App() {
   userRef.current = user;
   userDataRef.current = userData;
   pairsRef.current = pairs;
+  selectedPairIndexRef.current = selectedPairIndex;
+  activePairRef.current = activePair;
+  activeTabRef.current = activeTab;
+  notificationsHistoryRef.current = notificationsHistory;
+  quickScalpScannerLogRef.current = quickScalpScannerLog;
+  futuresApiErrorRef.current = futuresApiError;
+  balanceSyncErrorRef.current = balanceSyncError;
+  quickBuyAmountUsdtRef.current = quickBuyAmountUsdt;
+  isAggressiveReboundRef.current = isAggressiveRebound;
+  quickScalpScannerEnabledRef.current = quickScalpScannerEnabled;
+  whaleTradingEnabledRef.current = whaleTradingEnabled;
+  manualWatchlistScannerEnabledRef.current = manualWatchlistScannerEnabled;
+  isLiveTradingSettingRef.current = isLiveTradingSetting;
+  themeRef.current = theme;
+  horizonOverridesRef.current = horizonOverrides;
   isLiveTradingRef.current = isLiveTrading;
   ordersRef.current = orders;
   futuresPositionsRef.current = futuresPositions;
@@ -1361,8 +1502,9 @@ export default function App() {
     futuresPositionsRef.current.forEach((p) => {
       if (p.symbol) activeSymbols.add(normalizePairSym(p.symbol));
     });
+    // Open pending orders (e.g. limit orders awaiting fill) also count
     ordersRef.current.forEach((o) => {
-      if (o.status === "FILLED" && !o.isClosedScalped && !o.isClosing && !o.reduceOnly && o.symbol) {
+      if (o.status === "PENDING" && o.symbol) {
         activeSymbols.add(normalizePairSym(o.symbol));
       }
     });
@@ -1373,9 +1515,7 @@ export default function App() {
     const norm = normalizePairSym(sym);
     return (
       futuresPositionsRef.current.some((p) => normalizePairSym(p.symbol) === norm) ||
-      ordersRef.current.some(
-        (o) => o.status === "FILLED" && !o.isClosedScalped && !o.isClosing && !o.reduceOnly && normalizePairSym(o.symbol) === norm
-      )
+      ordersRef.current.some((o) => o.status === "PENDING" && normalizePairSym(o.symbol) === norm)
     );
   };
 
@@ -1645,14 +1785,16 @@ export default function App() {
     });
   };
 
+  const handleTriggerToastRef = useRef<(toast: ToastNotification) => void>(() => {});
   const handleRemovePairBySymbol = React.useCallback((symbol: string) => {
     const cleanTarget = symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
-    const idxToRemove = pairs.findIndex(
+    const currentPairs = pairsRef.current;
+    const idxToRemove = currentPairs.findIndex(
       (p) => p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '') === cleanTarget
     );
     if (idxToRemove === -1) return;
-    if (pairs.length <= 1) {
-      handleTriggerToast({
+    if (currentPairs.length <= 1) {
+      handleTriggerToastRef.current({
         id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
         botId: "price-alert",
         symbol: "SYSTEM",
@@ -1663,16 +1805,17 @@ export default function App() {
       });
       return;
     }
-    const pairToRemove = pairs[idxToRemove];
+    const pairToRemove = currentPairs[idxToRemove];
+    const currentSelected = selectedPairIndexRef.current;
     setPairs((prev) =>
       prev.filter((p) => p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '') !== cleanTarget)
     );
-    if (selectedPairIndex === idxToRemove) {
+    if (currentSelected === idxToRemove) {
       setSelectedPairIndex(0);
-    } else if (selectedPairIndex > idxToRemove) {
+    } else if (currentSelected > idxToRemove) {
       setSelectedPairIndex((i) => Math.max(0, i - 1));
     }
-    handleTriggerToast({
+    handleTriggerToastRef.current({
       id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
       botId: "system",
       botType: "GRID",
@@ -1680,7 +1823,7 @@ export default function App() {
       profit: 0.0,
       timestamp: Date.now(),
     });
-  }, [pairs, selectedPairIndex, setPairs]);
+  }, [setPairs]);
 
   // Synthesise professional auditory chime for alerts
   const playAlertChime = () => {
@@ -1885,16 +2028,14 @@ export default function App() {
       sendTelegramNotification(enrichedToast);
     }, 0);
   }, [sendTelegramNotification]);
+  handleTriggerToastRef.current = handleTriggerToast;
 
   // Keep protectionSettings synced with custom events from any component/tab
   useEffect(() => {
     const onProtectionUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
-      if (detail?.settings) {
-        setProtectionSettings(detail.settings);
-      } else {
-        setProtectionSettings(loadProtectionSettings());
-      }
+      const next = detail?.settings ? detail.settings : loadProtectionSettings();
+      setProtectionSettings((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     };
     window.addEventListener(PROTECTION_SETTINGS_UPDATED_EVENT, onProtectionUpdated);
     return () => window.removeEventListener(PROTECTION_SETTINGS_UPDATED_EVENT, onProtectionUpdated);
@@ -2254,94 +2395,64 @@ export default function App() {
       userForcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
     } catch { /* ignore */ }
 
+    const conn = apiConnectionRef.current;
     return {
-      pairs: pairs.map((p) => ({
+      pairs: pairsRef.current.map((p) => ({
         symbol: p.symbol,
         name: p.name,
         baseAsset: p.baseAsset,
         quoteAsset: p.quoteAsset,
       })),
-      activeBots: activeBots.slice(0, 50),
-      manualLeverage,
-      quickBuyAmountUsdt,
-      reboundRadarTimeframe,
-      isAggressiveRebound,
-      quickScalpProtectorEnabled,
-      quickScalpScannerEnabled,
-      whaleTradingEnabled,
-      manualWatchlistScannerEnabled,
-      isLiveTrading: isLiveTradingSetting,
+      activeBots: activeBotsRef.current.slice(0, 50),
+      manualLeverage: manualLeverageRef.current,
+      quickBuyAmountUsdt: quickBuyAmountUsdtRef.current,
+      reboundRadarTimeframe: reboundRadarTimeframeRef.current,
+      isAggressiveRebound: isAggressiveReboundRef.current,
+      quickScalpProtectorEnabled: quickScalpProtectorEnabledRef.current,
+      quickScalpScannerEnabled: quickScalpScannerEnabledRef.current,
+      whaleTradingEnabled: whaleTradingEnabledRef.current,
+      manualWatchlistScannerEnabled: manualWatchlistScannerEnabledRef.current,
+      isLiveTrading: isLiveTradingSettingRef.current,
       userForcedDemo,
-      lang,
-      theme,
+      lang: langRef.current,
+      theme: themeRef.current,
       botBuilderSettings,
       futuresManualSettings,
       spotManualSettings,
       whaleTrackerPrefs,
       advisorTargets,
-      telegramBotToken: apiConnection.telegramBotToken || "",
-      telegramChatId: apiConnection.telegramChatId || "",
-      exchange: apiConnection.exchange || "Binance",
-      useTestnet: apiConnection.useTestnet === true,
-      tradingHorizon,
-      horizonOverrides,
-      protectionSettings,
+      telegramBotToken: conn.telegramBotToken || "",
+      telegramChatId: conn.telegramChatId || "",
+      exchange: conn.exchange || "Binance",
+      useTestnet: conn.useTestnet === true,
+      tradingHorizon: tradingHorizonRef.current,
+      horizonOverrides: horizonOverridesRef.current,
+      protectionSettings: protectionSettingsRef.current,
     };
-  }, [
-    pairs,
-    activeBots,
-    manualLeverage,
-    quickBuyAmountUsdt,
-    reboundRadarTimeframe,
-    isAggressiveRebound,
-    quickScalpProtectorEnabled,
-    quickScalpScannerEnabled,
-    whaleTradingEnabled,
-    manualWatchlistScannerEnabled,
-    isLiveTradingSetting,
-    lang,
-    theme,
-    tradingHorizon,
-    horizonOverrides,
-    protectionSettings,
-    apiConnection.telegramBotToken,
-    apiConnection.telegramChatId,
-    apiConnection.exchange,
-    apiConnection.useTestnet,
-  ]);
+  }, []);
 
   const buildSubscriberWorkspacePayload = useCallback(() => {
+    const p = portfolioRef.current;
     return {
       portfolio: {
-        usdt: Number(portfolio.usdt) || 0,
-        futuresUsdt: Number(portfolio.futuresUsdt) || 0,
-        btc: Number(portfolio.btc) || 0,
-        eth: Number(portfolio.eth) || 0,
-        sol: Number(portfolio.sol) || 0,
-        bnb: Number(portfolio.bnb) || 0,
+        usdt: Number(p.usdt) || 0,
+        futuresUsdt: Number(p.futuresUsdt) || 0,
+        btc: Number(p.btc) || 0,
+        eth: Number(p.eth) || 0,
+        sol: Number(p.sol) || 0,
+        bnb: Number(p.bnb) || 0,
       },
-      futuresWalletUsdt: Number(futuresWalletUsdt) || 0,
-      orders: orders.slice(0, 30),
-      futuresPositions: futuresPositions.slice(0, 25),
-      priceAlerts: priceAlerts.slice(0, 25),
-      notificationsHistory: notificationsHistory.slice(0, 25),
-      quickScalpScannerLog: quickScalpScannerLog.slice(0, 25),
-      selectedPairIndex,
-      selectedPairSymbol: activePair?.symbol || "BTC/USDT",
-      activeTab,
+      futuresWalletUsdt: Number(futuresWalletUsdtRef.current) || 0,
+      orders: ordersRef.current.slice(0, 30),
+      futuresPositions: futuresPositionsRef.current.slice(0, 25),
+      priceAlerts: priceAlertsRef.current.slice(0, 25),
+      notificationsHistory: notificationsHistoryRef.current.slice(0, 25),
+      quickScalpScannerLog: quickScalpScannerLogRef.current.slice(0, 25),
+      selectedPairIndex: selectedPairIndexRef.current,
+      selectedPairSymbol: activePairRef.current?.symbol || "BTC/USDT",
+      activeTab: activeTabRef.current,
     };
-  }, [
-    portfolio,
-    futuresWalletUsdt,
-    orders,
-    futuresPositions,
-    priceAlerts,
-    notificationsHistory,
-    quickScalpScannerLog,
-    selectedPairIndex,
-    activePair?.symbol,
-    activeTab,
-  ]);
+  }, []);
 
   const buildEncryptedApiPayload = useCallback((conn: ApiConnection, targetUid: string) => {
     return {
@@ -2391,6 +2502,8 @@ export default function App() {
         overrideApiConn?: ApiConnection;
       },
     ) => {
+      // Guard against echo-write loops BEFORE mutating state or localStorage
+      beginApplyingCloudConfig(2500);
       const useDefaults = options?.useDefaultsForMissing === true;
       if (cfg && typeof cfg === "object" && Array.isArray(cfg.pairs) && cfg.pairs.length > 0) {
         const mappedPairs: MarketPair[] = cfg.pairs.map((cp: any) => {
@@ -2516,17 +2629,18 @@ export default function App() {
         setTradingHorizon("SHORT_TERM");
       }
       if (cfg && cfg.horizonOverrides && typeof cfg.horizonOverrides === "object") {
-        setHorizonOverrides(cfg.horizonOverrides);
+        setHorizonOverrides((prev) =>
+          JSON.stringify(prev) === JSON.stringify(cfg.horizonOverrides) ? prev : cfg.horizonOverrides,
+        );
       } else if (useDefaults) {
-        setHorizonOverrides({});
+        setHorizonOverrides((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       }
       if (cfg && cfg.protectionSettings && typeof cfg.protectionSettings === "object") {
         const syncedProtection = saveProtectionSettings(cfg.protectionSettings, { fromCloud: true });
-        setProtectionSettings(syncedProtection);
+        setProtectionSettings((prev) =>
+          JSON.stringify(prev) === JSON.stringify(syncedProtection) ? prev : syncedProtection,
+        );
       }
-
-      // Guard against echo-write loops BEFORE mutating state or localStorage
-      beginApplyingCloudConfig(2200);
 
       if (cfg && (cfg.lang === "ar" || cfg.lang === "en")) {
         setLang(cfg.lang);
@@ -2544,9 +2658,17 @@ export default function App() {
           localStorage.setItem("almoharif_is_live_trading", shouldForceDemo ? "false" : "true");
         }
         if (shouldForceDemo) {
+          const wasLiveActive = isLiveTradingRef.current;
+          isLiveTradingRef.current = false;
           setIsLiveTrading(false);
           setFuturesApiError(null);
           setBalanceSyncError(null);
+          if (!prevForcedDemo) {
+            activateDemoWalletRef.current({ forceReset: true, backupLive: wasLiveActive });
+          } else {
+            // Heal Demo Spot/Futures balance if either was zeroed by stale cloud data
+            activateDemoWalletRef.current({ forceReset: false, backupLive: false });
+          }
           if (!prevForcedDemo && hasHydratedFromCloudRef.current && !supportTargetUserIdRef.current) {
             handleTriggerToast({
               id: `remote-mode-demo-${Date.now()}`,
@@ -2637,21 +2759,56 @@ export default function App() {
       useDefaultsForMissing = false,
       options?: { preserveNavigation?: boolean; preserveLiveBalances?: boolean },
     ) => {
+      beginApplyingCloudConfig(2500);
       const hasWs = ws && typeof ws === "object";
+      const isInDemoMode =
+        !isLiveTradingRef.current ||
+        localStorage.getItem("almoharif_user_forced_demo") === "true" ||
+        localStorage.getItem("almoharif_is_live_trading") === "false";
       if (!options?.preserveLiveBalances) {
         if (hasWs && ws.portfolio && typeof ws.portfolio === "object") {
+        let nextUsdt = Number(ws.portfolio.usdt ?? fallbackWalletUsdt ?? 0);
+        let nextFuturesUsdt = Number(ws.portfolio.futuresUsdt ?? 0);
+        const nextBtc = Number(ws.portfolio.btc ?? 0);
+        const nextEth = Number(ws.portfolio.eth ?? 0);
+        const nextSol = Number(ws.portfolio.sol ?? 0);
+        const nextBnb = Number(ws.portfolio.bnb ?? 0);
+        const heldSpot = nextBtc + nextEth + nextSol + nextBnb;
+        const currLocalP = portfolioRef.current;
+
+        // Never let stale live cloud workspace (e.g. usdt: 0 or NaN) wipe Demo Spot/Futures funds
+        if (isInDemoMode) {
+          if (!Number.isFinite(nextUsdt) || (nextUsdt <= 0 && heldSpot <= 0)) {
+            nextUsdt = Number.isFinite(Number(currLocalP?.usdt)) && Number(currLocalP?.usdt) > 0
+              ? Number(currLocalP.usdt)
+              : DEMO_INITIAL_BALANCE;
+          }
+          const hasWsDemoPos =
+            Array.isArray(ws.futuresPositions) &&
+            ws.futuresPositions.some((p: any) => !String(p?.id || "").startsWith("pos-live-"));
+          if (!Number.isFinite(nextFuturesUsdt) || (nextFuturesUsdt <= 0 && !hasWsDemoPos)) {
+            nextFuturesUsdt =
+              Number.isFinite(Number(currLocalP?.futuresUsdt)) && Number(currLocalP?.futuresUsdt) > 0
+                ? Number(currLocalP.futuresUsdt)
+                : DEMO_INITIAL_BALANCE;
+          }
+        } else {
+          if (!Number.isFinite(nextUsdt)) nextUsdt = 0;
+          if (!Number.isFinite(nextFuturesUsdt)) nextFuturesUsdt = 0;
+        }
+
         setPortfolio({
-          usdt: Number(ws.portfolio.usdt ?? fallbackWalletUsdt ?? 0),
-          futuresUsdt: Number(ws.portfolio.futuresUsdt ?? 0),
-          btc: Number(ws.portfolio.btc ?? 0),
-          eth: Number(ws.portfolio.eth ?? 0),
-          sol: Number(ws.portfolio.sol ?? 0),
-          bnb: Number(ws.portfolio.bnb ?? 0),
+          usdt: nextUsdt,
+          futuresUsdt: nextFuturesUsdt,
+          btc: nextBtc,
+          eth: nextEth,
+          sol: nextSol,
+          bnb: nextBnb,
         });
       } else if (useDefaultsForMissing) {
         setPortfolio({
-          usdt: typeof fallbackWalletUsdt === "number" ? fallbackWalletUsdt : 0,
-          futuresUsdt: 0,
+          usdt: typeof fallbackWalletUsdt === "number" ? fallbackWalletUsdt : (isInDemoMode ? DEMO_INITIAL_BALANCE : 0),
+          futuresUsdt: isInDemoMode ? DEMO_INITIAL_BALANCE : 0,
           btc: 0,
           eth: 0,
           sol: 0,
@@ -2660,14 +2817,23 @@ export default function App() {
       }
 
       if (hasWs && typeof ws.futuresWalletUsdt === "number") {
-        futuresWalletUsdtRef.current = ws.futuresWalletUsdt;
-        setFuturesWalletUsdt(ws.futuresWalletUsdt);
+        const nextFw =
+          isInDemoMode && ws.futuresWalletUsdt <= 0
+            ? ((Number(futuresWalletUsdtRef.current) || 0) > 0 ? futuresWalletUsdtRef.current : DEMO_INITIAL_BALANCE)
+            : ws.futuresWalletUsdt;
+        futuresWalletUsdtRef.current = nextFw;
+        setFuturesWalletUsdt(nextFw);
       } else if (hasWs && ws.portfolio && typeof ws.portfolio.futuresUsdt === "number") {
-        futuresWalletUsdtRef.current = ws.portfolio.futuresUsdt;
-        setFuturesWalletUsdt(ws.portfolio.futuresUsdt);
+        const nextFw =
+          isInDemoMode && ws.portfolio.futuresUsdt <= 0
+            ? ((Number(futuresWalletUsdtRef.current) || 0) > 0 ? futuresWalletUsdtRef.current : DEMO_INITIAL_BALANCE)
+            : ws.portfolio.futuresUsdt;
+        futuresWalletUsdtRef.current = nextFw;
+        setFuturesWalletUsdt(nextFw);
       } else if (useDefaultsForMissing) {
-        futuresWalletUsdtRef.current = 0;
-        setFuturesWalletUsdt(0);
+        const fallbackFw = isInDemoMode ? DEMO_INITIAL_BALANCE : 0;
+        futuresWalletUsdtRef.current = fallbackFw;
+        setFuturesWalletUsdt(fallbackFw);
       }
       }
 
@@ -3117,7 +3283,7 @@ export default function App() {
     }
 
     // Always ensure live account API keys and settings stay synced with Firestore cloud profile across devices
-    if (userData?.secureApiConnection && !apiConnection.apiKey && user?.uid) {
+    if (userData?.secureApiConnection && !apiConnectionRef.current.apiKey && user?.uid) {
       try {
         const restoredConn = decodeSecureApiConnection(
           userData.secureApiConnection,
@@ -3125,6 +3291,7 @@ export default function App() {
           userData.config,
         );
         if (restoredConn.apiKey) {
+          apiConnectionRef.current = restoredConn;
           setApiConnection(restoredConn);
           if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
             if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
@@ -3220,6 +3387,14 @@ export default function App() {
         .join("|"),
     [activeBots],
   );
+  const horizonOverridesSyncKey = useMemo(
+    () => JSON.stringify(horizonOverrides || {}),
+    [horizonOverrides],
+  );
+  const protectionSettingsSyncKey = useMemo(
+    () => JSON.stringify(protectionSettings || {}),
+    [protectionSettings],
+  );
 
   useEffect(() => {
     const onDirty = () => {
@@ -3268,16 +3443,17 @@ export default function App() {
   }, []);
 
   // Automatically queue cloud sync whenever any core terminal setting changes locally
+  const currentUserUid = user?.uid ?? null;
   useEffect(() => {
     if (!settingsSyncMountedRef.current) {
       settingsSyncMountedRef.current = true;
       return;
     }
-    if (loading || !user || supportTargetUserId || isApplyingCloudConfig()) return;
+    if (loading || !currentUserUid || supportTargetUserId || isApplyingCloudConfig()) return;
     setSettingsDirtyBump((n) => n + 1);
   }, [
     loading,
-    user,
+    currentUserUid,
     supportTargetUserId,
     isLiveTradingSetting,
     lang,
@@ -3291,30 +3467,49 @@ export default function App() {
     whaleTradingEnabled,
     manualWatchlistScannerEnabled,
     tradingHorizon,
-    horizonOverrides,
+    horizonOverridesSyncKey,
     pairsSymbolsKey,
     activeBotsSyncKey,
-    protectionSettings,
+    protectionSettingsSyncKey,
   ]);
 
+  const apiConnSyncSig = useMemo(
+    () =>
+      `${apiConnection.exchange}|${apiConnection.isConnected === true}|${apiConnection.useTestnet === true}|${apiConnection.apiKey || ""}|${apiConnection.apiSecret || ""}|${apiConnection.telegramBotToken || ""}|${apiConnection.telegramChatId || ""}|${apiConnection.ipWhitelisting === true}|${apiConnection.withdrawalDisabled !== false}|${apiConnection.readOnly === true}|${apiConnection.tradingEnabled === true}`,
+    [
+      apiConnection.exchange,
+      apiConnection.isConnected,
+      apiConnection.useTestnet,
+      apiConnection.apiKey,
+      apiConnection.apiSecret,
+      apiConnection.telegramBotToken,
+      apiConnection.telegramChatId,
+      apiConnection.ipWhitelisting,
+      apiConnection.withdrawalDisabled,
+      apiConnection.readOnly,
+      apiConnection.tradingEnabled,
+    ],
+  );
+
   const flushCloudSyncNow = useCallback((force?: boolean) => {
-    if (loading || !user || supportTargetUserIdRef.current || !auth.currentUser) return;
+    const currentUser = userRef.current;
+    if (loadingRef.current || !currentUser || supportTargetUserIdRef.current || !auth.currentUser) return;
     // Never overwrite fresher mobile/cloud settings before the first cloud snapshot arrives
     if (!force && !hasHydratedFromCloudRef.current) return;
     if (!force && isApplyingCloudConfig()) return;
     const cfg = buildSubscriberConfigPayload();
     const ws = buildSubscriberWorkspacePayload();
-    const secApi = buildEncryptedApiPayload(apiConnectionRef.current, user.uid);
+    const secApi = buildEncryptedApiPayload(apiConnectionRef.current, currentUser.uid);
     const diag = {
       isConnected: apiConnectionRef.current.isConnected === true,
-      futuresApiError: futuresApiError || null,
-      balanceSyncError: balanceSyncError || null,
-      activeBotsCount: activeBots.length,
-      openPositionsCount: futuresPositions.length,
-      pairsCount: pairs.length,
+      futuresApiError: futuresApiErrorRef.current || null,
+      balanceSyncError: balanceSyncErrorRef.current || null,
+      activeBotsCount: activeBotsRef.current.length,
+      openPositionsCount: futuresPositionsRef.current.length,
+      pairsCount: pairsRef.current.length,
     };
     const nextHash = JSON.stringify({ cfg, ws, secApi, diag });
-    if (!force && nextHash === lastCloudSyncHashRef.current) return;
+    if (!force && (nextHash === lastCloudSyncHashRef.current || nextHash === inflightCloudSyncHashRef.current)) return;
 
     const nowTs = Date.now();
     const prevRemoteVer = Number(userDataRef.current?.config?.configVersion || 0);
@@ -3337,11 +3532,12 @@ export default function App() {
     lastAppliedCloudConfigTsRef.current = nowTs;
     lastAppliedCloudConfigVerRef.current = nextConfigVer;
     lastAppliedCloudWsTsRef.current = nowTs;
+    inflightCloudSyncHashRef.current = nextHash;
     try {
-      localStorage.setItem(`almoharif_last_cloud_cfg_ts_${user.uid}`, String(nowTs));
-      localStorage.setItem(`almoharif_last_cloud_cfg_ver_${user.uid}`, String(nextConfigVer));
+      localStorage.setItem(`almoharif_last_cloud_cfg_ts_${currentUser.uid}`, String(nowTs));
+      localStorage.setItem(`almoharif_last_cloud_cfg_ver_${currentUser.uid}`, String(nextConfigVer));
     } catch { /* ignore */ }
-    updateDoc(doc(db, "users", user.uid), {
+    updateDoc(doc(db, "users", currentUser.uid), {
       config: payloadToSave,
       workspace: wsToSave,
       secureApiConnection: secApi,
@@ -3350,23 +3546,18 @@ export default function App() {
     })
       .then(() => {
         lastCloudSyncHashRef.current = nextHash;
+        if (inflightCloudSyncHashRef.current === nextHash) inflightCloudSyncHashRef.current = "";
       })
       .catch((err) => {
+        if (inflightCloudSyncHashRef.current === nextHash) inflightCloudSyncHashRef.current = "";
         if (isFirestorePermissionError(err)) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+          handleFirestoreError(err, OperationType.UPDATE, `users/${currentUser.uid}`);
         }
       });
   }, [
-    loading,
-    user,
     buildSubscriberConfigPayload,
     buildSubscriberWorkspacePayload,
     buildEncryptedApiPayload,
-    futuresApiError,
-    balanceSyncError,
-    activeBots.length,
-    futuresPositions.length,
-    pairs.length,
   ]);
   flushCloudSyncNowRef.current = flushCloudSyncNow;
 
@@ -3376,7 +3567,7 @@ export default function App() {
       if (supportTargetUserIdRef.current) return;
       try {
         localStorage.setItem("almoharif_scroll_y", String(Math.round(window.scrollY || 0)));
-        localStorage.setItem("almoharif_scroll_tab", activeTab);
+        localStorage.setItem("almoharif_scroll_tab", activeTabRef.current);
       } catch {
         // ignore storage quota
       }
@@ -3384,10 +3575,11 @@ export default function App() {
     const flushLocalResumeState = () => {
       if (supportTargetUserIdRef.current) return;
       try {
-        localStorage.setItem("almoharif_active_tab", activeTab);
+        localStorage.setItem("almoharif_active_tab", activeTabRef.current);
         localStorage.setItem("almoharif_market_pairs", JSON.stringify(pairsRef.current));
-        if (pairsRef.current[selectedPairIndex]?.symbol) {
-          localStorage.setItem("almoharif_selected_pair_symbol", pairsRef.current[selectedPairIndex].symbol);
+        const curSym = pairsRef.current[selectedPairIndexRef.current]?.symbol;
+        if (curSym) {
+          localStorage.setItem("almoharif_selected_pair_symbol", curSym);
         }
         saveScrollNow();
       } catch {
@@ -3401,7 +3593,7 @@ export default function App() {
     const onVisibilityOrHide = () => {
       if (document.visibilityState === "hidden") {
         flushLocalResumeState();
-        flushCloudSyncNow();
+        flushCloudSyncNowRef.current();
       } else if (document.visibilityState === "visible" && !supportTargetUserIdRef.current) {
         // Re-sync live wallet balances when returning to this tab/app in Live mode
         if (isLiveTradingRef.current && apiConnectionRef.current?.isConnected && apiConnectionRef.current?.apiKey) {
@@ -3411,7 +3603,7 @@ export default function App() {
     };
     const onPageHideOrFreeze = () => {
       flushLocalResumeState();
-      flushCloudSyncNow();
+      flushCloudSyncNowRef.current();
     };
     window.addEventListener("scroll", onScroll, { passive: true });
     window.addEventListener("pagehide", onPageHideOrFreeze);
@@ -3424,7 +3616,7 @@ export default function App() {
       document.removeEventListener("freeze", onPageHideOrFreeze);
       document.removeEventListener("visibilitychange", onVisibilityOrHide);
     };
-  }, [flushCloudSyncNow, activeTab, selectedPairIndex]);
+  }, []);
 
   // Restore last exact scroll position on reopen if returning to the same tab
   const hasRestoredScrollRef = useRef(false);
@@ -3454,7 +3646,7 @@ export default function App() {
     const isImmediate = pendingImmediateSyncRef.current;
     pendingImmediateSyncRef.current = false;
     const timer = setTimeout(() => {
-      flushCloudSyncNow(isImmediate);
+      flushCloudSyncNowRef.current(isImmediate);
     }, isImmediate ? 80 : 1000);
 
     return () => clearTimeout(timer);
@@ -3463,8 +3655,7 @@ export default function App() {
     user,
     supportTargetUserId,
     settingsDirtyBump,
-    flushCloudSyncNow,
-    apiConnection,
+    apiConnSyncSig,
   ]);
 
   // Support Mode: subscribe to target subscriber doc and persist Owner's live edits to Firestore
@@ -3488,24 +3679,26 @@ export default function App() {
 
   useEffect(() => {
     if (!user || !isPrimaryOwnerUser(user) || !supportTargetUserId) return;
+    const conn = apiConnectionRef.current;
     const cfg = buildSubscriberConfigPayload();
     const ws = buildSubscriberWorkspacePayload();
-    const secApi = buildEncryptedApiPayload(apiConnection, supportTargetUserId);
+    const secApi = buildEncryptedApiPayload(conn, supportTargetUserId);
     const snapshotComparable = JSON.stringify({
       cfg,
       ws,
       api: {
-        exchange: apiConnection.exchange,
-        apiKey: apiConnection.apiKey,
-        apiSecret: apiConnection.apiSecret,
-        useTestnet: apiConnection.useTestnet,
-        isConnected: apiConnection.isConnected,
+        exchange: conn.exchange,
+        apiKey: conn.apiKey,
+        apiSecret: conn.apiSecret,
+        useTestnet: conn.useTestnet,
+        isConnected: conn.isConnected,
       },
     });
     if (snapshotComparable === supportInitialHashRef.current) return;
 
     const timer = setTimeout(() => {
       const fixTs = Date.now();
+      const latestConn = apiConnectionRef.current;
       updateDoc(doc(db, "users", supportTargetUserId), {
         config: {
           ...cfg,
@@ -3517,12 +3710,12 @@ export default function App() {
         },
         secureApiConnection: secApi,
         clientDiagnostics: {
-          isConnected: apiConnection.isConnected === true,
-          futuresApiError: futuresApiError || null,
-          balanceSyncError: balanceSyncError || null,
-          activeBotsCount: activeBots.length,
-          openPositionsCount: futuresPositions.length,
-          pairsCount: pairs.length,
+          isConnected: latestConn.isConnected === true,
+          futuresApiError: futuresApiErrorRef.current || null,
+          balanceSyncError: balanceSyncErrorRef.current || null,
+          activeBotsCount: activeBotsRef.current.length,
+          openPositionsCount: futuresPositionsRef.current.length,
+          pairsCount: pairsRef.current.length,
           lastSeenAt: fixTs,
         },
         updatedAt: fixTs,
@@ -3541,15 +3734,13 @@ export default function App() {
   }, [
     user,
     supportTargetUserId,
+    settingsDirtyBump,
+    apiConnSyncSig,
+    activeBotsSyncKey,
+    pairsSymbolsKey,
     buildSubscriberConfigPayload,
     buildSubscriberWorkspacePayload,
     buildEncryptedApiPayload,
-    apiConnection,
-    futuresApiError,
-    balanceSyncError,
-    activeBots.length,
-    futuresPositions.length,
-    pairs.length,
   ]);
 
   // Keep track of the historical prices of pairs to detect sharp changes in price (>=2.0% within <60s)
@@ -3934,26 +4125,26 @@ export default function App() {
   // Real-time Live Market Rates from Binance Official Public API via High-performance WebSockets
   const serializedSymbols = JSON.stringify(pairs.map((p) => p.symbol));
   const lastFetchedBaselineRef = useRef<string>("");
+  const lastWsTickAtRef = useRef<number>(0);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimeout: NodeJS.Timeout | null = null;
+    let pollInterval: NodeJS.Timeout | null = null;
     let isMounted = true;
 
-    // Fetch initial baseline prices instantly via REST API
-    const fetchInitialBaseline = async () => {
-      if (pairs.length === 0) return;
+    const applyProxyPrices = async (force = false) => {
+      const currentPairs = pairsRef.current;
+      if (currentPairs.length === 0) return;
       try {
-        const symbolList = pairs.map((p) =>
+        const symbolList = currentPairs.map((p) =>
           p.symbol.replace("/", "").toUpperCase(),
         );
         const stringified = JSON.stringify(symbolList);
 
-        // Guard: Prevent redundant fetch if symbol list hasn't changed
-        if (lastFetchedBaselineRef.current === stringified) return;
+        if (!force && lastFetchedBaselineRef.current === stringified) return;
         lastFetchedBaselineRef.current = stringified;
 
-        // Try local server-side proxy (bypasses browser CORS completely)
         const proxyResponse = await fetch(
           `/api/gateway/prices?symbols=${encodeURIComponent(stringified)}`,
         );
@@ -3967,8 +4158,14 @@ export default function App() {
                   const liveData = data.find(
                     (item: any) => item.symbol === pair.symbol,
                   );
-                  if (liveData) {
-                    if (liveData.currentPrice === pair.currentPrice) return pair;
+                  if (liveData && liveData.currentPrice > 0) {
+                    if (
+                      liveData.currentPrice === pair.currentPrice &&
+                      liveData.high24h === pair.high24h &&
+                      liveData.low24h === pair.low24h
+                    ) {
+                      return pair;
+                    }
                     return {
                       ...pair,
                       currentPrice: liveData.currentPrice,
@@ -3983,54 +4180,10 @@ export default function App() {
               );
               return;
             }
-          } else {
-            console.warn(
-              "[fetchInitialBaseline] Expected JSON but received:",
-              contentType,
-            );
           }
         }
-
-        // Fallback to direct fetch if proxy fails
-        try {
-          const response = await fetch(
-            `https://api.binance.us/api/v3/ticker/24hr?symbols=${encodeURIComponent(stringified)}`,
-          );
-          if (response.ok) {
-            const data = await response.json();
-            const dataArr = Array.isArray(data) ? data : [data];
-            if (isMounted && dataArr.length > 0) {
-              setPairs((prevPairs) =>
-                prevPairs.map((pair) => {
-                  const rawSymbol = pair.symbol.replace("/", "");
-                  const liveData = dataArr.find(
-                    (item: any) => item.symbol === rawSymbol,
-                  );
-                  if (liveData) {
-                    const newPrice = parseFloat(liveData.lastPrice);
-                    if (newPrice === pair.currentPrice) return pair;
-                    return {
-                      ...pair,
-                      currentPrice: newPrice,
-                      change24h: parseFloat(liveData.priceChangePercent) || pair.change24h,
-                      high24h: parseFloat(liveData.highPrice) || pair.high24h,
-                      low24h: parseFloat(liveData.lowPrice) || pair.low24h,
-                      volume24h: parseFloat(liveData.quoteVolume) || pair.volume24h,
-                    };
-                  }
-                  return pair;
-                })
-              );
-            }
-          }
-        } catch (e) {
-          // safe swallow
-        }
-      } catch (err) {
-        console.log(
-          "[Binance Baseline Ticker] Initial setup note:",
-          err instanceof Error ? err.message : err,
-        );
+      } catch {
+        // safe swallow
       }
     };
 
@@ -4057,15 +4210,16 @@ export default function App() {
           try {
             const parsedEvent = JSON.parse(event.data);
             const rawData = parsedEvent.data || parsedEvent;
-            
+
             if (rawData && rawData.s) {
+              lastWsTickAtRef.current = Date.now();
               const wsSymbol = rawData.s; // e.g., 'BTCUSDT'
               setPairs((prevPairs) =>
                 prevPairs.map((pair) => {
                   const sanitizedSymbol = pair.symbol.replace("/", "");
                   if (sanitizedSymbol === wsSymbol) {
                     const newPrice = parseFloat(rawData.c);
-                    // Guard: Only update if price or crucial stats changed to prevent loop cascades
+                    if (!Number.isFinite(newPrice) || newPrice <= 0) return pair;
                     if (newPrice === pair.currentPrice && Math.abs(parseFloat(rawData.P) - pair.change24h) < 0.01) {
                       return pair;
                     }
@@ -4084,37 +4238,39 @@ export default function App() {
                 }),
               );
             }
-          } catch (parseErr) {
-            // Safe swallow parse exceptions to ensure app continuity
+          } catch {
+            // Safe swallow parse exceptions
           }
         };
 
-        ws.onerror = (err) => {
-          console.warn(
-            "[Binance WebSocket] Stream connection encountered an issue.",
-            err,
-          );
+        ws.onerror = () => {
+          // Proxy poll fallback will automatically keep prices fresh
         };
 
         ws.onclose = () => {
-          console.log(
-            "[Binance WebSocket] Stream closed. Scheduling automatic reconnect in 5 seconds...",
-          );
           if (isMounted) {
             reconnectTimeout = setTimeout(connectBinanceWS, 5000);
           }
         };
-      } catch (err: any) {
-        console.warn("[Binance WebSocket warning] Initialization error:", err.message || err);
+      } catch {
         if (isMounted) {
           reconnectTimeout = setTimeout(connectBinanceWS, 5000);
         }
       }
     };
 
-    fetchInitialBaseline().then(() => {
+    applyProxyPrices(true).then(() => {
       connectBinanceWS();
     });
+
+    // Resilient server-relay HTTP polling fallback: keeps live prices moving every 3.5s
+    // whenever direct browser Binance WS is throttled, dropped, or blocked.
+    pollInterval = setInterval(() => {
+      if (!isMounted) return;
+      if (Date.now() - lastWsTickAtRef.current > 3500) {
+        applyProxyPrices(true);
+      }
+    }, 3500);
 
     return () => {
       isMounted = false;
@@ -4123,6 +4279,9 @@ export default function App() {
       }
       if (reconnectTimeout) {
         clearTimeout(reconnectTimeout);
+      }
+      if (pollInterval) {
+        clearInterval(pollInterval);
       }
     };
   }, [serializedSymbols]);
@@ -4294,6 +4453,10 @@ export default function App() {
         resData = { success: false, error: rawText ? rawText.slice(0, 120) : "" };
       }
 
+      if (!isLiveTradingRef.current) {
+        return;
+      }
+
       if (response.ok) {
         if (resData.futuresRateLimitedUntil) {
           gatewayRateLimitedUntilRef.current = Math.max(
@@ -4343,6 +4506,10 @@ export default function App() {
             ? futuresWalletUsdtRef.current
             : (resData.futuresWalletUsdt ?? initialFuturesAvail);
 
+          if (!isLiveTradingRef.current) {
+            return;
+          }
+
           if (!skipFuturesOverwrite) {
             futuresWalletUsdtRef.current = initialFuturesWallet;
             setFuturesWalletUsdt(parseFloat(initialFuturesWallet.toFixed(4)));
@@ -4386,6 +4553,7 @@ export default function App() {
             errText.includes("permission") ||
             errText.includes("unauthorized");
           if (isAuthError) {
+            if (!isLiveTradingRef.current) return;
             setApiConnection((prev) => ({ ...prev, isConnected: false }));
             fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
             setFuturesWalletUsdt(0);
@@ -4418,6 +4586,7 @@ export default function App() {
           errText.includes("permission") ||
           errText.includes("unauthorized");
         if (isAuthError) {
+          if (!isLiveTradingRef.current) return;
           setApiConnection((prev) => ({ ...prev, isConnected: false }));
           fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
           setFuturesWalletUsdt(0);
@@ -4454,33 +4623,119 @@ export default function App() {
 
   syncLiveBalancesRef.current = syncLiveBalances;
 
+  const activateDemoWallet = useCallback(
+    (options?: { forceReset?: boolean; backupLive?: boolean }) => {
+      const forceReset = options?.forceReset === true;
+      const shouldBackupLive = options?.backupLive === true;
+      const hasLivePos = futuresPositionsRef.current.some((p) => p.id.startsWith("pos-live-"));
+
+      if (!supportTargetUserIdRef.current && (shouldBackupLive || hasLivePos)) {
+        try {
+          const liveSnapshot = {
+            portfolio: portfolioRef.current,
+            futuresWalletUsdt: futuresWalletUsdtRef.current,
+            futuresPositions: futuresPositionsRef.current,
+            savedAt: Date.now(),
+          };
+          localStorage.setItem(LIVE_SNAPSHOT_BACKUP_KEY, JSON.stringify(liveSnapshot));
+        } catch {
+          // ignore storage quota errors
+        }
+      }
+
+      if (shouldBackupLive || hasLivePos || forceReset) {
+        setFuturesPositions((prev) =>
+          forceReset ? [] : prev.filter((p) => !p.id.startsWith("pos-live-")),
+        );
+      }
+
+      const currP = portfolioRef.current;
+      const heldSpotAssets =
+        (Number(currP?.btc) || 0) +
+        (Number(currP?.eth) || 0) +
+        (Number(currP?.sol) || 0) +
+        (Number(currP?.bnb) || 0);
+      const hasDemoFuturesPos = futuresPositionsRef.current.some(
+        (p) => !p.id.startsWith("pos-live-"),
+      );
+      const currSpotNum = Number(currP?.usdt);
+      const currFutNum = Number(currP?.futuresUsdt);
+      const needsSpotSeed = !Number.isFinite(currSpotNum) || (currSpotNum <= 0 && heldSpotAssets <= 0);
+      const needsFuturesSeed = !Number.isFinite(currFutNum) || (currFutNum <= 0 && !hasDemoFuturesPos);
+
+      if (forceReset || shouldBackupLive || hasLivePos) {
+        const demoPortfolio = {
+          usdt: DEMO_INITIAL_BALANCE,
+          futuresUsdt: DEMO_INITIAL_BALANCE,
+          btc: 0,
+          eth: 0,
+          sol: 0,
+          bnb: 0,
+        };
+        portfolioRef.current = demoPortfolio;
+        futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
+        setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
+        setPortfolio(demoPortfolio);
+      } else if (needsSpotSeed || needsFuturesSeed) {
+        const nextPortfolio = {
+          ...currP,
+          usdt: needsSpotSeed ? DEMO_INITIAL_BALANCE : currSpotNum,
+          futuresUsdt: needsFuturesSeed ? DEMO_INITIAL_BALANCE : currFutNum,
+        };
+        portfolioRef.current = nextPortfolio;
+        if (needsFuturesSeed) {
+          futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
+          setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
+        }
+        setPortfolio(nextPortfolio);
+      }
+    },
+    [],
+  );
+
+  activateDemoWalletRef.current = activateDemoWallet;
+
+  const handleResetDemoBalance = useCallback(() => {
+    if (isLiveTradingRef.current) return;
+    activateDemoWallet({ forceReset: true, backupLive: false });
+    handleTriggerToast({
+      id: `demo-reset-${Date.now()}`,
+      botId: "mode-switch",
+      botType: "GRID",
+      symbol: "DEMO",
+      profit: 0,
+      timestamp: Date.now(),
+      isMilestone: true,
+      aiExplanationAr: `🔄 تم إعادة تعيين الرصيد التجريبي إلى ${DEMO_INITIAL_BALANCE} USDT (فوري + عقود آجلة) وتنظيف الصفقات التجريبية.`,
+      aiExplanationEn: `🔄 Demo balance reset to ${DEMO_INITIAL_BALANCE} USDT (Spot & Futures) and demo positions cleared.`,
+    });
+  }, [activateDemoWallet, handleTriggerToast]);
+
   const handleToggleLiveTrading = useCallback(
     (nextLive: boolean) => {
       const conn = apiConnectionRef.current;
       const isValidConn = Boolean(conn?.isConnected && conn?.apiKey && conn?.apiSecret);
 
       if (!nextLive) {
+        const wasLive = isLiveTradingRef.current;
         if (!supportTargetUserIdRef.current) {
           localStorage.setItem("almoharif_user_forced_demo", "true");
           localStorage.setItem("almoharif_is_live_trading", "false");
         }
+        isLiveTradingRef.current = false;
         setIsLiveTrading(false);
         setFuturesApiError(null);
         setBalanceSyncError(null);
+        // Explicitly terminate backend server autopilot so it never executes real Binance orders in Demo mode
+        fetch("/api/autopilot/sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: false }),
+        }).catch(() => {});
+        fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
         pendingImmediateSyncRef.current = true;
         setSettingsDirtyBump((n) => n + 1);
-        setPortfolio((prev) => {
-          if ((prev.usdt || 0) === 0 && (!prev.futuresUsdt || prev.futuresUsdt === 0)) {
-            futuresWalletUsdtRef.current = 5000;
-            setFuturesWalletUsdt(5000);
-            return {
-              ...prev,
-              usdt: 10000,
-              futuresUsdt: 5000,
-            };
-          }
-          return prev;
-        });
+        activateDemoWallet({ forceReset: true, backupLive: wasLive });
         handleTriggerToast({
           id: `mode-demo-${Date.now()}`,
           botId: "mode-switch",
@@ -4489,8 +4744,8 @@ export default function App() {
           profit: 0,
           timestamp: Date.now(),
           isMilestone: true,
-          aiExplanationAr: "🧪 تم التحويل إلى الوضع التجريبي الآمن (ومزامنته فوراً مع التطبيق والمنصة).",
-          aiExplanationEn: "🧪 Switched to safe Demo/Paper trading mode (synced instantly across app & web).",
+          aiExplanationAr: `🧪 تم التحويل إلى الوضع التجريبي الآمن برصيد ${DEMO_INITIAL_BALANCE} USDT (فوري + عقود آجلة) لتجربة المنصة براحة. تم حفظ بياناتك الحقيقية بأمان لحين العودة.`,
+          aiExplanationEn: `🧪 Switched to safe Demo mode with ${DEMO_INITIAL_BALANCE} USDT (Spot & Futures) for testing. Your live balances and positions are safely backed up.`,
         });
         return;
       }
@@ -4515,7 +4770,31 @@ export default function App() {
       if (!supportTargetUserIdRef.current) {
         localStorage.setItem("almoharif_user_forced_demo", "false");
         localStorage.setItem("almoharif_is_live_trading", "true");
+        try {
+          const rawBackup = localStorage.getItem(LIVE_SNAPSHOT_BACKUP_KEY);
+          if (rawBackup) {
+            const snap = JSON.parse(rawBackup);
+            if (snap?.portfolio && typeof snap.portfolio === "object") {
+              portfolioRef.current = snap.portfolio;
+              setPortfolio(snap.portfolio);
+            }
+            if (typeof snap?.futuresWalletUsdt === "number") {
+              futuresWalletUsdtRef.current = snap.futuresWalletUsdt;
+              setFuturesWalletUsdt(snap.futuresWalletUsdt);
+            }
+            if (Array.isArray(snap?.futuresPositions)) {
+              setFuturesPositions(snap.futuresPositions);
+            }
+            localStorage.removeItem(LIVE_SNAPSHOT_BACKUP_KEY);
+          } else {
+            // Do not display leftover demo positions as live before first Binance sync finishes
+            setFuturesPositions((prev) => prev.filter((p) => p.id.startsWith("pos-live-")));
+          }
+        } catch {
+          // ignore corrupt backup; syncLiveBalances below will refresh from Binance
+        }
       }
+      isLiveTradingRef.current = true;
       setIsLiveTrading(true);
       pendingImmediateSyncRef.current = true;
       setSettingsDirtyBump((n) => n + 1);
@@ -4532,7 +4811,7 @@ export default function App() {
         aiExplanationEn: "⚡ Live trading mode activated and synced instantly across app & web.",
       });
     },
-    [handleTriggerToast, syncLiveBalances],
+    [activateDemoWallet, handleTriggerToast, syncLiveBalances],
   );
 
   // Periodically fetch and update real Binance balances if Live Trading is enabled and connection is valid
@@ -4550,6 +4829,13 @@ export default function App() {
       autoSync();
       // Poll every 45s (server handles live WebSocket updates + shared cache) to prevent Binance 429/418 rate-limit bans
       balanceTimer = setInterval(autoSync, 45000);
+    } else {
+      // In demo mode, guarantee server-side live autopilot remains completely inactive
+      fetch("/api/autopilot/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      }).catch(() => {});
     }
 
     return () => {
@@ -4603,15 +4889,18 @@ export default function App() {
     const executeSmartBotAction = async (
       bot: TradingBot,
     ) => {
-      const nowMs = Date.now();
-      const lastFail = failedBotsCooldownRef.current[bot.id] || 0;
-      if (nowMs - lastFail < 300000) return false; // 5m cooldown after a failure
-      if (nowMs - (lastBotTradeTimeMap[bot.id] || 0) < 60000) return false; // Min 60s cadence per bot
-
       const conn = apiConnectionRef.current;
-      if (!isLiveTradingRef.current || !conn?.isConnected || !conn?.apiKey || !conn?.apiSecret) {
+      const isLive = Boolean(isLiveTradingRef.current && conn?.isConnected && conn?.apiKey && conn?.apiSecret);
+      if (isLiveTradingRef.current && !isLive) {
         return false;
       }
+
+      const nowMs = Date.now();
+      const lastFail = failedBotsCooldownRef.current[bot.id] || 0;
+      const failCooldown = isLive ? 300000 : 60000;
+      if (nowMs - lastFail < failCooldown) return false;
+      const cadence = isLive ? 60000 : 25000;
+      if (nowMs - (lastBotTradeTimeMap[bot.id] || 0) < cadence) return false;
 
       if (getActiveTradesCount() >= 3) {
         return false;
@@ -4690,9 +4979,11 @@ export default function App() {
         return false;
       }
 
-      // Strictly allocate 1/3 of Futures wallet balance per trade (capped by free Futures margin)
-      const marginUsdt = parseFloat(Math.min((futuresWalletTotal / 3) * 0.985, futuresUsdtAvail * 0.985).toFixed(2));
-      if (marginUsdt <= 0) return false;
+      // Strictly allocate 1/3 in live mode, or a steady 20-35 USDT per bot in demo mode
+      const marginUsdt = isLive
+        ? parseFloat(Math.min((futuresWalletTotal / 3) * 0.985, futuresUsdtAvail * 0.985).toFixed(2))
+        : parseFloat(Math.min(35, Math.max(10, (futuresWalletTotal / 5) * 0.985)).toFixed(2));
+      if (marginUsdt <= 0 || futuresUsdtAvail < marginUsdt) return false;
 
       let botLeverage = 10;
       if (marginUsdt * botLeverage < 5.5) {
@@ -4714,11 +5005,11 @@ export default function App() {
         source: "SMART_BOT",
         leverage: botLeverage,
         price: liveCoinPrice,
-        useTestnet: conn.useTestnet === true,
+        useTestnet: conn?.useTestnet === true,
         tradingHorizon: tradingHorizonRef.current,
       });
 
-      if (!advisorVerdict.approved) {
+      if (!advisorVerdict.approved && isLive) {
         failedBotsCooldownRef.current[bot.id] = Date.now();
         setQuickScalpScannerLog((prev) => [{
           id: `adv-bot-rej-${Date.now()}-${Math.random()}`,
@@ -4743,6 +5034,111 @@ export default function App() {
 
       lastBotTradeTimeMap[bot.id] = nowMs;
 
+      // 1. Simulated Demo Execution Path
+      if (!isLive) {
+        aiExplanationEn = `🧪 [DEMO BOT SIMULATION] ${aiExplanationEn}`;
+        aiExplanationAr = `🧪 [تداول تجريبي بالبوت - محاكاة] ${aiExplanationAr}`;
+
+        const execPrice = liveCoinPrice;
+        const execQty = testAmount;
+        const finalBotTp = botResolvedAdvisorPlan?.tp1 ?? decision.takeProfitRef;
+        const finalBotSl = botResolvedAdvisorPlan?.stopLoss ?? decision.stopLossRef;
+        const demoOrderId = `demo-bot-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+        const demoPosId = `algo-pos-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
+
+        // Deduct margin from Demo Futures balance
+        setPortfolio((prev) => ({
+          ...prev,
+          futuresUsdt: Math.max(0, parseFloat((prev.futuresUsdt - marginUsdt).toFixed(2))),
+        }));
+
+        // Create Demo Futures Position monitored by algo tick
+        const newDemoPos: FuturesPosition = {
+          id: demoPosId,
+          symbol: resolvedSymbol,
+          side: chosenSide === "BUY" ? "LONG" : "SHORT",
+          leverage: botLeverage,
+          marginType: "ISOLATED",
+          entryPrice: execPrice,
+          currentPrice: execPrice,
+          amount: execQty,
+          margin: marginUsdt,
+          stopLoss: finalBotSl,
+          takeProfit: finalBotTp,
+          trailingStopEnabled: true,
+          isSmartTrailing: true,
+          peakPrice: execPrice,
+          timestamp: Date.now(),
+          isAlgoBot: true,
+          isLive: false,
+          botId: bot.id,
+          unrealizedPnl: 0,
+          unrealizedPnlPercent: 0,
+          liquidationPrice:
+            chosenSide === "BUY"
+              ? parseFloat((execPrice * (1 - 0.9 / botLeverage)).toFixed(4))
+              : parseFloat((execPrice * (1 + 0.9 / botLeverage)).toFixed(4)),
+        };
+
+        setFuturesPositions((prev) => [newDemoPos, ...prev]);
+
+        // Record order in orders state (visible in history & manual trading)
+        const newDemoOrder: TradeOrder = {
+          id: demoOrderId,
+          symbol: resolvedSymbol,
+          type: "MARKET",
+          side: chosenSide,
+          price: execPrice,
+          amount: execQty,
+          total: parseFloat((execPrice * execQty).toFixed(2)),
+          timestamp: Date.now(),
+          status: "FILLED",
+          leverage: botLeverage,
+          originType: "BOT",
+          botId: bot.id,
+          isFutures: true,
+          isLive: false,
+          takeProfit: finalBotTp,
+          stopLoss: finalBotSl,
+          advisorTp1: botResolvedAdvisorPlan?.tp1,
+          advisorTp2: botResolvedAdvisorPlan?.tp2,
+          advisorTp3: botResolvedAdvisorPlan?.tp3,
+          advisorTpStep: botResolvedAdvisorPlan ? 1 : undefined,
+          advisorTargetSource: botResolvedAdvisorPlan?.source,
+          advisorHorizon: botResolvedAdvisorPlan?.horizon,
+          aiReasonAr: botResolvedAdvisorPlan
+            ? `🎯 أهداف المستشار (تجريبي): TP1 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp1, execPrice)} | TP2 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp2, execPrice)} | SL $${formatAdvisorPrice(botResolvedAdvisorPlan.stopLoss, execPrice)} — ${decision.reasons.join(", ")}`
+            : decision.reasons.join(", "),
+          aiReasonEn: botResolvedAdvisorPlan
+            ? `🎯 Advisor targets (Demo): TP1 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp1, execPrice)} | TP2 $${formatAdvisorPrice(botResolvedAdvisorPlan.tp2, execPrice)} | SL $${formatAdvisorPrice(botResolvedAdvisorPlan.stopLoss, execPrice)} — ${decision.reasons.join(", ")}`
+            : decision.reasons.join(", "),
+        };
+
+        setOrders((prev) => [newDemoOrder, ...prev]);
+
+        // Increment bot arbitrage / cycle count
+        setActiveBots((prevBots) =>
+          prevBots.map((b) =>
+            b.id === bot.id
+              ? { ...b, symbol: resolvedSymbol, arbitrageCount: b.arbitrageCount + 1 }
+              : b
+          )
+        );
+
+        handleTriggerToast({
+          id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
+          botId: bot.id,
+          botType: bot.type,
+          symbol: resolvedSymbol,
+          timestamp: Date.now(),
+          aiExplanationEn,
+          aiExplanationAr,
+        });
+
+        return true;
+      }
+
+      // 2. Real Live Binance Execution Path (isLive === true)
       try {
         const useFuturesEndpoint = true;
         const endpoint = "/api/gateway/futures/execute";
@@ -4855,8 +5251,9 @@ export default function App() {
 
     const runBotCycle = () => {
       if (!canTradeRef.current) return;
+      const isLive = isLiveTradingRef.current;
       const conn = apiConnectionRef.current;
-      if (!conn?.isConnected || !conn?.apiKey || !conn?.apiSecret) return;
+      if (isLive && (!conn?.isConnected || !conn?.apiKey || !conn?.apiSecret)) return;
 
       const currentBots = activeBotsRef.current;
       currentBots.forEach((bot) => {
@@ -5367,30 +5764,42 @@ export default function App() {
       }
     }
 
-    // Deduct/Credit available spot assets
+    // Compute realized Spot Sell profit against weighted avg Spot BUY entry price if not explicitly supplied
+    let resolvedOrderProfit = newOrder.profit;
+    const effectiveOrderLev = newOrder.isFutures ? Math.max(1, newOrder.leverage || 1) : 1;
+    if (!newOrder.isFutures && !isBuy && typeof resolvedOrderProfit !== "number") {
+      const symBuys = ordersRef.current.filter(
+        (o) =>
+          !o.isFutures &&
+          o.side === "BUY" &&
+          o.status === "FILLED" &&
+          o.symbol === newOrder.symbol &&
+          Boolean(o.isLive) === orderStoredLive &&
+          o.price > 0 &&
+          o.amount > 0
+      );
+      if (symBuys.length > 0) {
+        let totalBoughtAmt = 0;
+        let totalBoughtCost = 0;
+        symBuys.forEach((b) => {
+          totalBoughtAmt += b.amount;
+          totalBoughtCost += b.amount * b.price;
+        });
+        const avgEntry = totalBoughtAmt > 0 ? totalBoughtCost / totalBoughtAmt : finalPrice;
+        const grossSpotPnl = (finalPrice - avgEntry) * finalAmount;
+        const feeSpot = (avgEntry * finalAmount + finalPrice * finalAmount) * 0.001;
+        resolvedOrderProfit = parseFloat((grossSpotPnl - feeSpot).toFixed(2));
+      }
+    }
+
+    // Deduct/Credit available spot or futures assets accurately
+    const actualNotional = finalPrice * finalAmount;
     setPortfolio((prev) => {
-      const addedAsset = isBuy ? finalAmount : -finalAmount;
       const symbolSplit = newOrder.symbol.split("/");
       const baseAsset = (symbolSplit[0] ? symbolSplit[0] : activePair.baseAsset).toLowerCase();
 
-      const newAssets: any = {};
-      if (baseAsset === "btc") {
-        newAssets.btc = parseFloat(((prev.btc ?? 0) + addedAsset).toFixed(6));
-      } else if (baseAsset === "eth") {
-        newAssets.eth = parseFloat(((prev.eth ?? 0) + addedAsset).toFixed(4));
-      } else if (baseAsset === "sol") {
-        newAssets.sol = parseFloat(((prev.sol ?? 0) + addedAsset).toFixed(4));
-      } else if (baseAsset === "bnb") {
-        newAssets.bnb = parseFloat(((prev.bnb ?? 0) + addedAsset).toFixed(4));
-      } else {
-        const prevBal = (prev as any)[baseAsset] ?? 0;
-        (newAssets as any)[baseAsset] = parseFloat(
-          (prevBal + addedAsset).toFixed(4),
-        );
-      }
-
-      const marginAmount = cost / (newOrder.leverage || 1);
       if (newOrder.isFutures) {
+        const marginAmount = actualNotional / effectiveOrderLev;
         const futuresDiff = newOrder.reduceOnly
           ? (typeof newOrder.realizedReturnUsdt === "number" && Number.isFinite(newOrder.realizedReturnUsdt)
               ? newOrder.realizedReturnUsdt
@@ -5402,8 +5811,23 @@ export default function App() {
         };
       }
 
+      const addedAsset = isBuy ? finalAmount : -finalAmount;
+      const newAssets: any = {};
+      if (baseAsset === "btc") {
+        newAssets.btc = Math.max(0, parseFloat(((prev.btc ?? 0) + addedAsset).toFixed(6)));
+      } else if (baseAsset === "eth") {
+        newAssets.eth = Math.max(0, parseFloat(((prev.eth ?? 0) + addedAsset).toFixed(4)));
+      } else if (baseAsset === "sol") {
+        newAssets.sol = Math.max(0, parseFloat(((prev.sol ?? 0) + addedAsset).toFixed(4)));
+      } else if (baseAsset === "bnb") {
+        newAssets.bnb = Math.max(0, parseFloat(((prev.bnb ?? 0) + addedAsset).toFixed(4)));
+      } else {
+        const prevBal = (prev as any)[baseAsset] ?? 0;
+        (newAssets as any)[baseAsset] = Math.max(0, parseFloat((prevBal + addedAsset).toFixed(4)));
+      }
+
       const spotFeeRate = 0.001;
-      const usdtDiff = isBuy ? -(marginAmount * (1 + spotFeeRate)) : (marginAmount * (1 - spotFeeRate));
+      const usdtDiff = isBuy ? -(actualNotional * (1 + spotFeeRate)) : (actualNotional * (1 - spotFeeRate));
       return {
         ...prev,
         usdt: parseFloat(Math.max(0, prev.usdt + usdtDiff).toFixed(2)),
@@ -5418,6 +5842,9 @@ export default function App() {
       status: status,
       price: finalPrice,
       amount: finalAmount,
+      total: parseFloat(actualNotional.toFixed(2)),
+      leverage: effectiveOrderLev,
+      profit: resolvedOrderProfit,
       stopLoss: effectiveStopLoss,
       takeProfit: effectiveTakeProfit,
       advisorTp1: effectiveAdvisorTp1,
@@ -5426,11 +5853,66 @@ export default function App() {
       advisorTpStep: effectiveAdvisorTpStep,
       advisorTargetSource: effectiveAdvisorSource,
       advisorHorizon: effectiveAdvisorHorizon,
+      isClosing: newOrder.isClosing || (!newOrder.isFutures && !isBuy),
       isClosedScalped: newOrder.isClosing ? true : newOrder.isClosedScalped,
       isLive: orderStoredLive,
     };
 
     setOrders((prev) => [populatedOrder, ...prev]);
+
+    // Demo Futures parity: materialize opening orders as live-tracked FuturesPosition entries
+    // so Radar / Full-Binance Hunt / AI Advisor / Watchlist Scanner trades appear in Open Positions
+    // and auto-manage via TP1/TP2/TP3/SL/trailing just like Live mode.
+    if (newOrder.isFutures && !isLiveTrading && isOpeningTrade && finalAmount > 0 && finalPrice > 0) {
+      const demoLev = Math.max(1, Number(newOrder.leverage) || 1);
+      const demoMargin = parseFloat(((finalPrice * finalAmount) / demoLev).toFixed(2));
+      const demoSide: "LONG" | "SHORT" = isBuy ? "LONG" : "SHORT";
+      const liqOffset = 0.9 / demoLev;
+      const demoLiqPrice =
+        demoSide === "LONG"
+          ? Math.max(0, finalPrice * (1 - liqOffset))
+          : finalPrice * (1 + liqOffset);
+      const demoPos: FuturesPosition = {
+        id: `algo-pos-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        symbol: newOrder.symbol,
+        side: demoSide,
+        leverage: demoLev,
+        marginType: "ISOLATED",
+        entryPrice: finalPrice,
+        currentPrice: finalPrice,
+        amount: finalAmount,
+        margin: demoMargin,
+        liquidationPrice: parseFloat(demoLiqPrice.toFixed(finalPrice < 1 ? 6 : 4)),
+        unrealizedPnl: 0,
+        unrealizedPnlPercent: 0,
+        stopLoss: effectiveStopLoss,
+        takeProfit: effectiveTakeProfit,
+        trailingStopEnabled: true,
+        isSmartTrailing: true,
+        peakPrice: finalPrice,
+        botId: newOrder.botId,
+        timestamp: Date.now(),
+      };
+      setFuturesPositions((prev) => [demoPos, ...prev]);
+
+      if (resolvedAdvisorPlan) {
+        saveFuturesPositionTargets({
+          symbol: newOrder.symbol,
+          cleanSymbol: newOrder.symbol.toUpperCase().replace(/[^A-Z0-9]/g, ""),
+          side: demoSide,
+          entryPrice: finalPrice,
+          stopLoss: effectiveStopLoss || resolvedAdvisorPlan.stopLoss,
+          tp1: resolvedAdvisorPlan.tp1,
+          tp2: resolvedAdvisorPlan.tp2,
+          tp3: resolvedAdvisorPlan.tp3,
+          step: 1,
+          source: resolvedAdvisorPlan.source,
+          horizon: resolvedAdvisorPlan.horizon,
+          updatedAt: Date.now(),
+        });
+      }
+    }
+
     return true;
   };
 
@@ -5702,8 +6184,12 @@ export default function App() {
       });
 
       // B) Check Threshold Exits (TP/SL)
+      // Demo Futures positions are tracked & auto-closed exclusively by FuturesTrading.tsx to prevent double refunds.
       const activeFilledOrders = ordersRef.current.filter(
-        (o) => o.status === "FILLED" && !o.isClosedScalped
+        (o) =>
+          o.status === "FILLED" &&
+          !o.isClosedScalped &&
+          !(o.isFutures && !o.isLive)
       );
 
       if (activeFilledOrders.length === 0) return;
@@ -5831,45 +6317,68 @@ export default function App() {
   const handleCreateBot = (newBotData: any) => {
     const isGrid = newBotData.type === "GRID";
     const isDca = newBotData.type === "DCA";
-    
+    const cfg = newBotData.config || {};
+
     // Support ultra-low micro budgets down to 0.5 USDT ("ولو بنص دولار")
-    const botMinAllowed = newBotData.minTradeAmount !== undefined ? newBotData.minTradeAmount : 0.5;
+    const rawMinAllowed = Number(newBotData.minTradeAmount);
+    const botMinAllowed = Number.isFinite(rawMinAllowed) && rawMinAllowed >= 0.5 ? rawMinAllowed : 0.5;
 
-    let cost = isGrid
-      ? newBotData.config.investmentAmount
+    const rawCost = isGrid
+      ? Number(cfg.investmentAmount ?? cfg.investment)
       : isDca
-        ? newBotData.config.totalInvestment
-        : newBotData.config.tradeAmount * 3; // Reserve capital for 3 trades
+        ? Number(cfg.totalInvestment ?? cfg.investment)
+        : Number(cfg.tradeAmount ?? 5) * 3;
+    let cost = Number.isFinite(rawCost) && rawCost > 0 ? rawCost : Math.max(5, botMinAllowed);
 
-    // If they specified a tiny budget or have low wallet balance, scale down cost to fit
-    if (cost > portfolio.usdt && portfolio.usdt >= botMinAllowed) {
-      cost = portfolio.usdt;
+    // Bots execute via Futures margin (executeSmartBotAction uses portfolio.futuresUsdt),
+    // so NEVER deduct or wipe Spot Wallet (portfolio.usdt) when creating a bot!
+    const currentFutures = Number(portfolioRef.current?.futuresUsdt);
+    let availFutures = Number.isFinite(currentFutures) ? currentFutures : 0;
+
+    // Self-heal Demo wallet if Spot was corrupted/zeroed with zero spot assets, or Futures needs seed
+    if (!isLiveTradingRef.current) {
+      const currSpot = Number(portfolioRef.current?.usdt);
+      const heldSpot =
+        (Number(portfolioRef.current?.btc) || 0) +
+        (Number(portfolioRef.current?.eth) || 0) +
+        (Number(portfolioRef.current?.sol) || 0) +
+        (Number(portfolioRef.current?.bnb) || 0);
+      const hasDemoPos = futuresPositionsRef.current.some((p) => !p.id.startsWith("pos-live-"));
+      const repairSpot = !Number.isFinite(currSpot) || (currSpot <= 0 && heldSpot <= 0);
+      const repairFut = !Number.isFinite(currentFutures) || (currentFutures <= 0 && !hasDemoPos);
+      if (repairSpot || repairFut) {
+        if (repairFut) availFutures = DEMO_INITIAL_BALANCE;
+        setPortfolio((prev) => ({
+          ...prev,
+          usdt: repairSpot ? DEMO_INITIAL_BALANCE : (Number.isFinite(Number(prev.usdt)) ? Number(prev.usdt) : DEMO_INITIAL_BALANCE),
+          futuresUsdt: repairFut ? DEMO_INITIAL_BALANCE : (Number.isFinite(Number(prev.futuresUsdt)) ? Number(prev.futuresUsdt) : DEMO_INITIAL_BALANCE),
+        }));
+      }
     }
 
-    if (cost > portfolio.usdt || portfolio.usdt < botMinAllowed) {
+    if (cost > availFutures && availFutures >= botMinAllowed) {
+      cost = parseFloat(availFutures.toFixed(2));
+    }
+
+    if (availFutures < botMinAllowed) {
       alert(
         lang === "ar"
-          ? `عذراً! رصيد USDT غير كافٍ لتشغيل هذا البوت. يرجى توفر ${botMinAllowed} USDT على الأقل لتغطية الصفقات الصغرى للارتداد.`
-          : `Insufficient funds. Minimum wallet USDT required to cover rebound micro trades is ${botMinAllowed} USDT.`,
+          ? `عذراً! رصيد العقود الآجلة المتاح (${availFutures.toFixed(2)} USDT) أقل من الحد الأدنى المطلوب (${botMinAllowed} USDT) لتشغيل البوت.`
+          : `Insufficient Futures balance (${availFutures.toFixed(2)} USDT). Minimum ${botMinAllowed} USDT required to run this bot.`,
       );
       return;
     }
-
-    // Freeze USDT investment inside active trading bots
-    setPortfolio((prev) => ({
-      ...prev,
-      usdt: parseFloat((prev.usdt - cost).toFixed(2)),
-    }));
 
     const instantiatedBot: TradingBot = {
       id: `bot-${Math.random().toString().substring(2, 8)}`,
       symbol: newBotData.symbol,
       type: newBotData.type,
       config: {
-        ...newBotData.config,
-        // Ensure investment value represents the calibrated cost
-        investmentAmount: isGrid ? cost : (newBotData.config as any).investmentAmount,
-        totalInvestment: isDca ? cost : (newBotData.config as any).totalInvestment,
+        ...cfg,
+        // Ensure investment value represents the calibrated cost without mutating Spot wallet
+        investmentAmount: isGrid ? cost : cfg.investmentAmount,
+        totalInvestment: isDca ? cost : cfg.totalInvestment,
+        tradeAmount: !isGrid && !isDca ? parseFloat((cost / 3).toFixed(2)) : cfg.tradeAmount,
       },
       status: "RUNNING",
       createdTime: Date.now(),
@@ -5882,25 +6391,20 @@ export default function App() {
       reboundTimeframes: newBotData.reboundTimeframes || ["15m", "30m", "1h"],
       minTradeAmount: botMinAllowed,
       useAdvisorTargets: newBotData.useAdvisorTargets !== false,
+      reservedSpotUsdt: 0,
     };
 
     setActiveBots((prev) => [instantiatedBot, ...prev]);
   };
 
   const handleDeleteBot = (id: string) => {
-    // Release frozen investment pools back to USDT wallet
+    // Only release Spot USDT if a legacy bot explicitly froze funds from Spot
     const targetBot = activeBots.find((b) => b.id === id);
-    if (targetBot) {
-      const invest =
-        targetBot.type === "GRID"
-          ? (targetBot.config as any).investmentAmount
-          : targetBot.type === "DCA"
-            ? (targetBot.config as any).totalInvestment
-            : (targetBot.config as any).tradeAmount * 3;
-
+    const reservedSpot = Number(targetBot?.reservedSpotUsdt);
+    if (Number.isFinite(reservedSpot) && reservedSpot > 0) {
       setPortfolio((prev) => ({
         ...prev,
-        usdt: parseFloat((prev.usdt + invest).toFixed(2)),
+        usdt: parseFloat(((Number.isFinite(Number(prev.usdt)) ? Number(prev.usdt) : 0) + reservedSpot).toFixed(2)),
       }));
     }
 
@@ -5994,9 +6498,10 @@ export default function App() {
           (pairs.find((p) => p.symbol === "BNB/USDT")?.currentPrice || 580);
         const totalValue = btcValue + ethValue + solValue + bnbValue;
 
+        const safePrevUsdt = Number.isFinite(Number(prev.usdt)) ? Number(prev.usdt) : 0;
         return {
           ...prev,
-          usdt: parseFloat((prev.usdt + totalValue).toFixed(2)),
+          usdt: parseFloat((safePrevUsdt + totalValue).toFixed(2)),
           btc: 0,
           eth: 0,
           sol: 0,
@@ -6259,34 +6764,46 @@ export default function App() {
            throw new Error(resData.error || 'Futures API rejected order.');
         }
       } else {
-         // Paper Futures trading -> inject into localStorage
-         const saved = localStorage.getItem("almoharif_futures_positions");
-         const positions = saved ? JSON.parse(saved) : [];
-         
-         const newPos = {
-            id: `fst-${Date.now()}-${Math.random().toString().substring(2,8)}`,
-            symbol: matchedPair.symbol,
-            side: tradeSide === "BUY" ? "LONG" : "SHORT",
-            marginType: "ISOLATED",
-            margin: sizeInUsdt,
-            leverage: defaultLeverage,
-            amount: finalAmount,
-            entryPrice: coinPrice,
-            currentPrice: coinPrice,
-            liquidationPrice: tradeSide === "BUY" ? coinPrice * 0.9 : coinPrice * 1.1,
-            unrealizedPnl: 0,
-            unrealizedPnlPercent: 0,
-         };
-         
-         positions.push(newPos);
-         localStorage.setItem("almoharif_futures_positions", JSON.stringify(positions));
-         window.dispatchEvent(new Event("futures_positions_updated"));
+        // Paper Futures trading -> update React state directly (syncs to localStorage & UI immediately)
+        const demoSide: "LONG" | "SHORT" = tradeSide === "BUY" ? "LONG" : "SHORT";
+        const liqOffset = 0.9 / Math.max(1, defaultLeverage);
+        const newPos: FuturesPosition = {
+          id: `fst-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          symbol: matchedPair.symbol,
+          side: demoSide,
+          marginType: "ISOLATED",
+          margin: sizeInUsdt,
+          leverage: defaultLeverage,
+          amount: finalAmount,
+          entryPrice: coinPrice,
+          currentPrice: coinPrice,
+          liquidationPrice: parseFloat(
+            (demoSide === "LONG" ? Math.max(0, coinPrice * (1 - liqOffset)) : coinPrice * (1 + liqOffset)).toFixed(coinPrice < 1 ? 6 : 4)
+          ),
+          unrealizedPnl: 0,
+          unrealizedPnlPercent: 0,
+          timestamp: Date.now(),
+        };
 
-         // Update portfolio futures balance
-         setPortfolio(prev => ({
-           ...prev,
-           futuresUsdt: prev.futuresUsdt - sizeInUsdt
-         }));
+        setFuturesPositions((prev) => [newPos, ...prev]);
+        setPortfolio((prev) => ({
+          ...prev,
+          futuresUsdt: parseFloat(Math.max(0, (Number(prev.futuresUsdt) || 0) - sizeInUsdt).toFixed(2)),
+        }));
+        handleRecordDemoOrder({
+          symbol: matchedPair.symbol,
+          type: "MARKET",
+          side: tradeSide,
+          price: coinPrice,
+          amount: finalAmount,
+          total: parseFloat((coinPrice * finalAmount).toFixed(2)),
+          leverage: defaultLeverage,
+          isFutures: true,
+          originType: "BOT",
+          isLive: false,
+          aiReasonAr: `رادار صفقات الحيتان — تجريبي (${demoSide} ${defaultLeverage}x)`,
+          aiReasonEn: `Whale Radar Auto-Futures — Demo (${demoSide} ${defaultLeverage}x)`,
+        });
       }
 
       // Dispatch visual feedback
@@ -7367,13 +7884,14 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
   const openBotsCount = openBots.length;
 
   const totalBotInvestment = openBots.reduce((acc, bot) => {
+    const cfg = (bot.config || {}) as any;
     const invest =
       bot.type === "GRID"
-        ? (bot.config as any).investmentAmount
+        ? Number(cfg.investmentAmount)
         : bot.type === "DCA"
-          ? (bot.config as any).totalInvestment
-          : (bot.config as any).tradeAmount * 3;
-    return acc + (invest || 0);
+          ? Number(cfg.totalInvestment)
+          : (Number(cfg.tradeAmount) || 0) * 3;
+    return acc + (Number.isFinite(invest) ? invest : 0);
   }, 0);
 
   const totalBotProfit = openBots.reduce(
@@ -7411,6 +7929,79 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
   const renderSparklineTooltip = useCallback(
     (tooltipProps: any) => <SparklineTooltipContent {...tooltipProps} lang={lang} />,
     [lang],
+  );
+
+  const excludedOpportunitySymbols = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...futuresPositions.map((p) => p.symbol).filter(Boolean),
+          ...orders
+            .filter((o) => o.status === "FILLED" && !o.isClosing && !o.reduceOnly && !o.isClosedScalped)
+            .map((o) => o.symbol),
+        ]),
+      ),
+    [futuresPositions, orders],
+  );
+
+  const handleUpdateApiConnection = useCallback((conn: Partial<ApiConnection>) => {
+    if (conn.isConnected === false) {
+      fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+    }
+    setApiConnection((prev) => ({ ...prev, ...conn }));
+    if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
+      if (!supportTargetUserIdRef.current) {
+        localStorage.setItem("almoharif_user_forced_demo", "false");
+        localStorage.setItem("almoharif_is_live_trading", "true");
+      }
+      setIsLiveTrading(true);
+      pendingImmediateSyncRef.current = true;
+      setSettingsDirtyBump((n) => n + 1);
+      setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
+    } else if (conn.isConnected === false) {
+      pendingImmediateSyncRef.current = true;
+      setSettingsDirtyBump((n) => n + 1);
+    }
+  }, []);
+
+  const activeTradesCountForAi = useMemo(() => {
+    const syms = new Set<string>();
+    futuresPositions.forEach((p) => {
+      if (p.symbol) syms.add(p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, ""));
+    });
+    orders.forEach((o) => {
+      if (o.status === "PENDING" && o.symbol) syms.add(o.symbol.toUpperCase().replace(/[^A-Z0-9]/g, ""));
+    });
+    return syms.size;
+  }, [futuresPositions, orders]);
+
+  const aiControlSettings = useMemo(
+    () => ({
+      isLiveTrading,
+      hasConnectedApi: Boolean(apiConnection?.isConnected && apiConnection?.apiKey && apiConnection?.apiSecret),
+      quickScalpScannerEnabled,
+      fullBinanceReboundScanEnabled,
+      reboundAutoEnterMinStrength,
+      reboundRadarTimeframe,
+      manualLeverage,
+      tradingHorizon,
+      futuresUsdt: portfolio.futuresUsdt ?? 0,
+      activeTradesCount: activeTradesCountForAi,
+    }),
+    [
+      isLiveTrading,
+      apiConnection?.isConnected,
+      apiConnection?.apiKey,
+      apiConnection?.apiSecret,
+      quickScalpScannerEnabled,
+      fullBinanceReboundScanEnabled,
+      reboundAutoEnterMinStrength,
+      reboundRadarTimeframe,
+      manualLeverage,
+      tradingHorizon,
+      portfolio.futuresUsdt,
+      activeTradesCountForAi,
+    ],
   );
 
   const isTransitioningSession =
@@ -9011,10 +9602,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   reboundTimeframe={reboundRadarTimeframe}
                   reboundMinStrength={reboundAutoEnterMinStrength}
                   tradingHorizon={tradingHorizon}
-                  excludeSymbols={Array.from(new Set([
-                    ...futuresPositions.map((p) => p.symbol).filter(Boolean),
-                    ...orders.filter((o) => o.status === "FILLED" && !o.isClosing && !o.reduceOnly && !o.isClosedScalped).map((o) => o.symbol),
-                  ]))}
+                  excludeSymbols={excludedOpportunitySymbols}
                 />
               </>
             )}
@@ -9059,6 +9647,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   onChangeHorizonOverrides={setHorizonOverrides}
                   manualLeverage={manualLeverage}
                   onChangeManualLeverage={setManualLeverage}
+                  onResetDemoBalance={handleResetDemoBalance}
+                  onRecordDemoOrder={handleRecordDemoOrder}
+                  onBotTradeClosed={handleBotTradeClosed}
                 />
               )}
             </div>
@@ -9091,6 +9682,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   onSubmitOrder={handleAddNewOrder}
                   orders={orders}
                   portfolio={portfolio}
+                  isLiveTrading={isLiveTrading}
+                  onResetDemoBalance={handleResetDemoBalance}
                 />
               )}
             </div>
@@ -9107,6 +9700,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 portfolio={portfolio}
                 onUpdateBotConfig={handleUpdateBotConfig}
                 pairs={pairs}
+                futuresPositions={futuresPositions}
+                orders={orders}
                 isLiveTrading={isLiveTrading}
                 isVisible={activeTab === "bots"}
               />
@@ -9135,25 +9730,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
               <SecurityManager
                 lang={lang}
                 connection={apiConnection}
-                onUpdateConnection={(conn) => {
-                  if (conn.isConnected === false) {
-                    fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
-                  }
-                  setApiConnection((prev) => ({ ...prev, ...conn }));
-                  if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
-                    if (!supportTargetUserIdRef.current) {
-                      localStorage.setItem("almoharif_user_forced_demo", "false");
-                      localStorage.setItem("almoharif_is_live_trading", "true");
-                    }
-                    setIsLiveTrading(true);
-                    pendingImmediateSyncRef.current = true;
-                    setSettingsDirtyBump((n) => n + 1);
-                    setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
-                  } else if (conn.isConnected === false) {
-                    pendingImmediateSyncRef.current = true;
-                    setSettingsDirtyBump((n) => n + 1);
-                  }
-                }}
+                onUpdateConnection={handleUpdateApiConnection}
                 userData={effectiveUserData}
                 supportTargetUserId={supportTargetUserId}
                 isLiveTrading={isLiveTrading}
@@ -9168,18 +9745,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 allPairs={pairs}
                 tradingHorizon={tradingHorizon}
                 horizonOverrides={horizonOverrides}
-                controlSettings={{
-                  isLiveTrading,
-                  hasConnectedApi: Boolean(apiConnection?.isConnected && apiConnection?.apiKey && apiConnection?.apiSecret),
-                  quickScalpScannerEnabled,
-                  fullBinanceReboundScanEnabled,
-                  reboundAutoEnterMinStrength,
-                  reboundRadarTimeframe,
-                  manualLeverage,
-                  tradingHorizon,
-                  futuresUsdt: portfolio.futuresUsdt ?? 0,
-                  activeTradesCount: getActiveTradesCount(),
-                }}
+                controlSettings={aiControlSettings}
                 onExecuteAction={handleExecuteAdvisorAction}
               />
             )}

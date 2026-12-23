@@ -22,6 +22,7 @@ interface VerifiedReboundCandidate {
   volRatio: number;
   support: number;
   resistance: number;
+  timeframe?: string;
   directionLabelAr: string;
   directionLabelEn: string;
   verdictAr: string;
@@ -84,31 +85,82 @@ export default function TopOpportunities({
   const fetchVerifiedOpportunities = useCallback(async (force = false) => {
     setLoading(true);
     try {
-      const resp = await nativeApiFetch('/api/scanner/best-rebound', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          timeframe: currentTf,
-          minStrength: reboundMinStrength,
-          horizon: activeHorizon === 'AUTO_ALL' ? 'SHORT_TERM' : activeHorizon,
-          excludeSymbols,
-          force,
-        }),
-      });
-      if (!resp.ok) return;
-      const data = await resp.json().catch(() => null);
-      if (!data?.success) return;
+      const targets =
+        activeHorizon === 'AUTO_ALL'
+          ? [
+              { tf: '5m', hz: 'SHORT_TERM' },
+              { tf: '15m', hz: 'SHORT_TERM' },
+              { tf: '1h', hz: 'MEDIUM_TERM' },
+            ]
+          : [{ tf: currentTf, hz: activeHorizon }];
 
-      const list: VerifiedReboundCandidate[] = Array.isArray(data.topConfirmed)
-        ? data.topConfirmed.filter(
-            (c: VerifiedReboundCandidate) =>
-              c.isStrongConfirmed && !c.isFakeoutWarning && c.strengthPct >= reboundMinStrength
-          )
-        : [];
-      setConfirmed(list);
-      setClosest(data.closestCandidate || null);
-      setScannedTotal(Number(data.scannedTotal) || 0);
-      setBtcTrend(String(data.btcTrend || 'SIDEWAYS'));
+      const displayFloor = Math.min(68, reboundMinStrength);
+      const responses = await Promise.all(
+        targets.map(async (t) => {
+          try {
+            const resp = await nativeApiFetch('/api/scanner/best-rebound', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                timeframe: t.tf,
+                minStrength: displayFloor,
+                horizon: t.hz,
+                excludeSymbols,
+                force,
+              }),
+            });
+            if (!resp.ok) return null;
+            const d = await resp.json().catch(() => null);
+            return d?.success ? { tf: t.tf, data: d } : null;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      const valid = responses.filter(Boolean) as { tf: string; data: any }[];
+      if (valid.length === 0) return;
+
+      const bySymbol = new Map<string, VerifiedReboundCandidate>();
+      let bestClosest: VerifiedReboundCandidate | null = null;
+      let maxScanned = 0;
+      let macroBtc = 'SIDEWAYS';
+
+      for (const item of valid) {
+        maxScanned = Math.max(maxScanned, Number(item.data.scannedTotal) || 0);
+        if (item.data.btcTrend) macroBtc = String(item.data.btcTrend);
+
+        const list: VerifiedReboundCandidate[] = Array.isArray(item.data.topConfirmed)
+          ? item.data.topConfirmed.filter(
+              (c: VerifiedReboundCandidate) =>
+                c.isStrongConfirmed && !c.isFakeoutWarning && c.strengthPct >= displayFloor
+            )
+          : [];
+
+        for (const c of list) {
+          const tagged = { ...c, timeframe: item.tf };
+          const existing = bySymbol.get(c.symbol);
+          if (!existing || tagged.strengthPct > existing.strengthPct) {
+            bySymbol.set(c.symbol, tagged);
+          }
+        }
+
+        if (item.data.closestCandidate) {
+          const cand: VerifiedReboundCandidate = { ...item.data.closestCandidate, timeframe: item.tf };
+          if (!bestClosest || cand.strengthPct > bestClosest.strengthPct) {
+            bestClosest = cand;
+          }
+        }
+      }
+
+      const merged = Array.from(bySymbol.values())
+        .sort((a, b) => b.strengthPct - a.strengthPct || b.decisionScore - a.decisionScore)
+        .slice(0, 6);
+
+      setConfirmed(merged);
+      setClosest(bestClosest);
+      setScannedTotal(maxScanned);
+      setBtcTrend(macroBtc);
       setLastUpdated(Date.now());
     } catch {
       // Keep last valid snapshot silently on transient network error
@@ -140,12 +192,12 @@ export default function TopOpportunities({
           </div>
           <div>
             <h2 className="text-lg font-black text-slate-100 flex items-center gap-2">
-              {isAr ? 'مسح الارتدادات الشاملة (قصير، متوسط، طويل المدى)' : 'Complete Rebound Scan (Short, Medium, Long)'}
+              {isAr ? 'رادار الفرص المؤكدة (ارتدادات + اختراقات مع الاتجاه)' : 'Confirmed Opportunities Radar (Rebounds + Breakouts)'}
             </h2>
             <p className="text-xs text-slate-400 font-medium">
               {isAr
-                ? `المسح على فريم ${currentTf} • الحد الأدنى للقوة ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • تم فحص ${scannedTotal} عملة` : ''}`
-                : `${currentTf} frame • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
+                ? `المسح على ${activeHorizon === 'AUTO_ALL' ? 'فريمات 5m / 15m / 1h' : `فريم ${currentTf}`} • الحد الأدنى ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • تم فحص ${scannedTotal} عملة` : ''}`
+                : `${activeHorizon === 'AUTO_ALL' ? '5m / 15m / 1h frames' : `${currentTf} frame`} • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
             </p>
           </div>
         </div>
@@ -189,17 +241,17 @@ export default function TopOpportunities({
           <ShieldCheck className="w-8 h-8 mx-auto text-emerald-400/80" />
           <p className="font-bold text-sm">
             {isAr
-              ? `لا يوجد ارتداد حقيقي قوي ومؤكد (≥${reboundMinStrength}%) حالياً.`
-              : `No strong confirmed rebound (≥${reboundMinStrength}%) right now.`}
+              ? `لا توجد فرصة مؤكدة (ارتداد أو اختراق) بقوة ≥${reboundMinStrength}% حالياً.`
+              : `No confirmed rebound or breakout (≥${reboundMinStrength}%) right now.`}
           </p>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-slate-400 max-w-2xl mx-auto leading-relaxed">
             {closest
               ? isAr
-                ? `الأقرب حالياً: ${closest.symbol} — ${closest.directionLabelAr} (${closest.strengthPct}%) • تم تجاهله لحمايتك من الارتدادات الكاذبة والصفقات المفتوحة.`
-                : `Closest: ${closest.symbol} — ${closest.directionLabelEn} (${closest.strengthPct}%) • Filtered out to avoid fakeouts & open duplicates.`
+                ? `الأقرب حالياً: ${closest.symbol} (${closest.timeframe || currentTf}) — ${closest.directionLabelAr} (${closest.strengthPct}%) • ${closest.verdictAr}`
+                : `Closest: ${closest.symbol} (${closest.timeframe || currentTf}) — ${closest.directionLabelEn} (${closest.strengthPct}%) • ${closest.verdictEn}`
               : isAr
-                ? 'تم فحص السوق بنفس محرك المستشار الذكي واستبعاد الصفقات المفتوحة والارتدادات الكاذبة.'
-                : 'Scanned with the exact Smart Advisor engine; open trades and fakeouts are excluded.'}
+                ? 'تم فحص السوق للارتدادات والاختراقات مع الاتجاه بنفس محرك المستشار الذكي.'
+                : 'Scanned for both rebounds and trend breakouts with the exact Smart Advisor engine.'}
           </p>
           {lastUpdated > 0 && (
             <p className="text-[10px] font-mono text-slate-500">
@@ -249,10 +301,23 @@ export default function TopOpportunities({
                         <div className="flex flex-wrap items-center gap-2">
                           <h4 className="font-black text-lg text-slate-100 tracking-tight">{cand.symbol}</h4>
                           <span className={`text-[10px] font-bold px-2 py-0.5 rounded uppercase ${bgAction} ${actionColor}`}>
-                            {isBuy ? (isAr ? 'ارتداد صعودي' : 'LONG') : (isAr ? 'ارتداد هبوطي' : 'SHORT')}
+                            {isAr ? cand.directionLabelAr : (isBuy ? 'LONG' : 'SHORT')}
                           </span>
-                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                            {isAr ? 'مؤكد ✓' : 'CONFIRMED ✓'}
+                          {cand.timeframe && (
+                            <span className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">
+                              {cand.timeframe}
+                            </span>
+                          )}
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                              cand.strengthPct >= reboundMinStrength
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                          >
+                            {cand.strengthPct >= reboundMinStrength
+                              ? isAr ? 'مؤكد — جاهز للدخول ✓' : 'CONFIRMED — READY ✓'
+                              : isAr ? `مؤكد — مراقبة (<${reboundMinStrength}%)` : `CONFIRMED — WATCH`}
                           </span>
                         </div>
                         <p className="text-xs text-slate-400 mt-1 line-clamp-1">

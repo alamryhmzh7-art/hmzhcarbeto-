@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -78,6 +78,16 @@ interface AdvancedRiskAndIntelligenceHubProps {
   onOpenSecurityTab?: () => void;
 }
 
+const COMPOUND_INIT_DIM = { width: 520, height: 200 };
+const COMPOUND_MARGIN = { top: 8, right: 12, left: -12, bottom: 0 };
+const COMPOUND_AXIS_TICK = { fill: '#64748b', fontSize: 10 };
+const COMPOUND_TOOLTIP_STYLE = {
+  backgroundColor: '#020617',
+  borderColor: '#1e293b',
+  borderRadius: '10px',
+  fontSize: '12px',
+};
+
 export default function AdvancedRiskAndIntelligenceHub({
   lang,
   protection,
@@ -90,6 +100,13 @@ export default function AdvancedRiskAndIntelligenceHub({
   onOpenSecurityTab,
 }: AdvancedRiskAndIntelligenceHubProps) {
   const isAr = lang === 'ar';
+  const formatCompoundTooltip = useCallback(
+    (v: any, name: any) => [
+      `$${Number(v).toLocaleString()}`,
+      name === 'compoundCapital' ? (isAr ? 'رأس المال المركب' : 'Compounded') : (isAr ? 'رأس المال البسيط' : 'Linear'),
+    ],
+    [isAr],
+  );
 
   // Sub-tabs: risk-protection vs intelligence-growth
   const [activeTab, setActiveTab] = useState<'risk' | 'growth'>('risk');
@@ -961,8 +978,8 @@ export default function AdvancedRiskAndIntelligenceHub({
               </div>
 
               <div className="h-[200px] w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <AreaChart data={compoundProjection} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+                <ResponsiveContainer width="100%" height="100%" initialDimension={COMPOUND_INIT_DIM}>
+                  <AreaChart data={compoundProjection} margin={COMPOUND_MARGIN}>
                     <defs>
                       <linearGradient id="compGrad" x1="0" y1="0" x2="0" y2="1">
                         <stop offset="5%" stopColor="#10b981" stopOpacity={0.4} />
@@ -974,19 +991,11 @@ export default function AdvancedRiskAndIntelligenceHub({
                       </linearGradient>
                     </defs>
                     <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                    <XAxis dataKey="label" tick={{ fill: '#64748b', fontSize: 10 }} axisLine={false} tickLine={false} />
-                    <YAxis tick={{ fill: '#64748b', fontSize: 10 }} axisLine={false} tickLine={false} />
+                    <XAxis dataKey="label" tick={COMPOUND_AXIS_TICK} axisLine={false} tickLine={false} />
+                    <YAxis tick={COMPOUND_AXIS_TICK} axisLine={false} tickLine={false} />
                     <Tooltip
-                      contentStyle={{
-                        backgroundColor: '#020617',
-                        borderColor: '#1e293b',
-                        borderRadius: '10px',
-                        fontSize: '12px',
-                      }}
-                      formatter={(v: any, name: any) => [
-                        `$${Number(v).toLocaleString()}`,
-                        name === 'compoundCapital' ? (isAr ? 'رأس المال المركب' : 'Compounded') : (isAr ? 'رأس المال البسيط' : 'Linear'),
-                      ]}
+                      contentStyle={COMPOUND_TOOLTIP_STYLE}
+                      formatter={formatCompoundTooltip}
                     />
                     <Area
                       type="monotone"

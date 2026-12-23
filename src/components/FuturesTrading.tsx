@@ -22,8 +22,11 @@ import {
   Cpu,
   History,
   Target,
+  Clock,
+  Calendar,
 } from "lucide-react";
 import { emitSettingsDirty } from "../utils/cloudSyncBus";
+import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from "../utils/tradeTime";
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot, AdvisorTargetPlan } from "../types";
@@ -72,6 +75,9 @@ interface FuturesTradingProps {
   onChangeHorizonOverrides?: (next: HorizonOverridesMap) => void;
   manualLeverage?: number;
   onChangeManualLeverage?: (lev: number) => void;
+  onResetDemoBalance?: () => void;
+  onRecordDemoOrder?: (order: any) => void;
+  onBotTradeClosed?: (botId: string, netProfit: number) => void;
 }
 
 
@@ -103,6 +109,9 @@ export default function FuturesTrading({
   onChangeHorizonOverrides,
   manualLeverage: propManualLeverage,
   onChangeManualLeverage,
+  onResetDemoBalance,
+  onRecordDemoOrder,
+  onBotTradeClosed,
 }: FuturesTradingProps) {
   const [localHorizon, setLocalHorizon] = useState<TradingHorizon>(() => loadStoredTradingHorizon());
   const [localHorizonOverrides, setLocalHorizonOverrides] = useState<HorizonOverridesMap>(() => loadStoredHorizonOverrides());
@@ -172,6 +181,7 @@ export default function FuturesTrading({
 
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [openOrders, setOpenOrders] = useState<any[]>([]);
+  const openOrdersNowMs = useNowTick(1000, openOrders.length > 0);
 
   // Refs for tracking inflight changes and latest props without causing re-renders
   const pendingMarginRef = useRef(0);
@@ -186,6 +196,8 @@ export default function FuturesTrading({
   const activePairRef = useRef(activePair);
   const priceRef = useRef(activePair.currentPrice);
   const onUpdatePortfolioRef = useRef(onUpdatePortfolio);
+  const onRecordDemoOrderRef = useRef(onRecordDemoOrder);
+  const onBotTradeClosedRef = useRef(onBotTradeClosed);
   const allPairsRef = useRef(allPairs);
   const handleClosePositionRef = useRef<(id: string) => Promise<void>>(() => Promise.resolve());
 
@@ -197,10 +209,16 @@ export default function FuturesTrading({
   activePairRef.current = activePair;
   priceRef.current = activePair.currentPrice;
   onUpdatePortfolioRef.current = onUpdatePortfolio;
+  onRecordDemoOrderRef.current = onRecordDemoOrder;
+  onBotTradeClosedRef.current = onBotTradeClosed;
   allPairsRef.current = allPairs;
 
   const onSyncFuturesBalancesRef = useRef(onSyncFuturesBalances);
   onSyncFuturesBalancesRef.current = onSyncFuturesBalances;
+  const setFuturesApiErrorRef = useRef(setFuturesApiError);
+  setFuturesApiErrorRef.current = setFuturesApiError;
+  const onChangeManualLeverageRef = useRef(onChangeManualLeverage);
+  onChangeManualLeverageRef.current = onChangeManualLeverage;
 
   useEffect(() => {
     if (!isLiveTrading || !apiConnection?.isConnected) {
@@ -289,12 +307,18 @@ export default function FuturesTrading({
                newPeakPrice = Math.min(currentPeakPrice, p.currentPrice);
              }
 
-             return { 
-               ...p, 
-               maxPnlPercent: newPeakPnl,
-               peakPrice: newPeakPrice,
-               timestamp: existingPos?.timestamp ?? p.timestamp ?? Date.now(),
-               isSmartTrailing: existingPos?.isSmartTrailing,
+               const existingTs = parseTradeTimestamp(existingPos?.timestamp);
+               const serverTs = parseTradeTimestamp(p.timestamp);
+               const resolvedTs =
+                 existingTs && serverTs
+                   ? Math.min(existingTs, serverTs)
+                   : (existingTs ?? serverTs ?? Date.now());
+               return { 
+                 ...p, 
+                 maxPnlPercent: newPeakPnl,
+                 peakPrice: newPeakPrice,
+                 timestamp: resolvedTs,
+                 isSmartTrailing: existingPos?.isSmartTrailing,
                activationPrice: existingPos?.activationPrice,
                trailingStopOffset: existingPos?.trailingStopOffset,
              };
@@ -305,14 +329,14 @@ export default function FuturesTrading({
         if (resData.rateLimited && resData.bannedUntil) {
           rateLimitedUntilRef.current = Number(resData.bannedUntil) || (Date.now() + 60000);
           const unlockStr = new Date(rateLimitedUntilRef.current).toLocaleTimeString();
-          setFuturesApiError(
+          setFuturesApiErrorRef.current(
             lang === "ar"
               ? `تم إيقاف طلبات REST مؤقتاً لتفادي حظر بينانس حتى ${unlockStr} — يتم التحديث عبر WebSocket والبيانات المخزنة.`
               : `Binance REST paused until ${unlockStr} to avoid IP ban — using live WebSocket & cached snapshot.`
           );
         } else {
           rateLimitedUntilRef.current = 0;
-          setFuturesApiError(null);
+          setFuturesApiErrorRef.current(null);
         }
       } else {
         throw new Error(resData.error || "Failed to fetch futures data");
@@ -324,11 +348,11 @@ export default function FuturesTrading({
         rateLimitedUntilRef.current = Number(banMatch[1]) + 2000;
       }
       console.warn("Failed to sync live Binance Futures data:", err);
-      setFuturesApiError(err.message || "API error or connection issue.");
+      setFuturesApiErrorRef.current(err.message || "API error or connection issue.");
     } finally {
       setLoadingPositions(false);
     }
-  }, [setPositions, setFuturesApiError, setLiveBalance, lang]);
+  }, [setPositions, setLiveBalance, lang]);
 
   // Close specific position - Defined after fetchRealFuturesData to allow proper dependency
   const handleClosePosition = React.useCallback(async (id: string) => {
@@ -447,19 +471,78 @@ export default function FuturesTrading({
       if (onUpdatePortfolioRef.current) {
         onUpdatePortfolioRef.current(Math.max(0, (target.margin || 0) + netProfit), 0);
       }
+      const isBotOrigin = Boolean(
+        target.botId ||
+        target.isAlgoBot ||
+        target.id.startsWith("algo-pos-") ||
+        target.id.startsWith("pos-auto-") ||
+        target.id.startsWith("fst-")
+      );
+      if (onRecordDemoOrderRef.current) {
+        onRecordDemoOrderRef.current({
+          symbol: target.symbol,
+          type: "MARKET",
+          side: target.side === "LONG" ? "SELL" : "BUY",
+          price: target.currentPrice || target.entryPrice,
+          amount: target.amount,
+          total: parseFloat(((target.currentPrice || target.entryPrice) * target.amount).toFixed(2)),
+          leverage: target.leverage,
+          isFutures: true,
+          reduceOnly: true,
+          isClosing: true,
+          realizedReturnUsdt: Math.max(0, (target.margin || 0) + netProfit),
+          profit: netProfit,
+          botId: target.botId,
+          originType: isBotOrigin ? "BOT" : "MANUAL",
+          isLive: false,
+          aiReasonAr: `إغلاق مركز عقود آجلة تجريبي (${target.side}) — الصافي: ${signedNet} USDT`,
+          aiReasonEn: `Demo Futures close (${target.side}) — Net: ${signedNet} USDT`,
+        });
+      }
+      if (target.botId && onBotTradeClosedRef.current) {
+        onBotTradeClosedRef.current(target.botId, netProfit);
+      }
+      if (isBotOrigin) {
+        fetch('/api/bot/record-trade', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: target.symbol,
+            side: target.side,
+            entryPrice: target.entryPrice,
+            exitPrice: target.currentPrice || target.entryPrice,
+            margin: target.margin,
+            leverage: target.leverage,
+            realizedPnl: netProfit,
+            isDemo: true,
+            timestamp: new Date().toISOString(),
+          }),
+        }).catch(() => {});
+      }
       removeFuturesPositionTargets(target.symbol, target.side);
       setPositions((prev) => prev.filter((p) => p.id !== id));
+      if (target.id.startsWith("algo-pos-") || target.id.startsWith("pos-auto-")) {
+        const normSym = target.symbol.toUpperCase();
+        setAlgoTradedSymbols((prev) =>
+          prev.filter(
+            (s) =>
+              s.toUpperCase() !== normSym &&
+              s.toUpperCase().replace(/\//g, "") !== normSym.replace(/\//g, "")
+          )
+        );
+      }
       if (onTriggerToastRef.current) {
         onTriggerToastRef.current({
           id: Date.now().toString(),
           symbol: target.symbol,
+          botId: target.botId,
           timestamp: Date.now(),
           profit: netProfit,
           milestonePercentage: roePct,
           isMilestone: netProfit > 0,
           isVolatilityWarning: netProfit < 0,
-          aiExplanationAr: `📉 تم إغلاق مركز ${target.symbol} — الصافي المضاف للمحفظة: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
-          aiExplanationEn: `📉 Closed ${target.symbol} — Net returned to balance: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
+          aiExplanationAr: `📉 [تجريبي] تم إغلاق مركز ${target.symbol} — الصافي المضاف للمحفظة: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
+          aiExplanationEn: `📉 [Demo] Closed ${target.symbol} — Net returned to balance: ${signedNet} USDT (${roePct >= 0 ? '+' : ''}${roePct}%).`,
         });
       }
       closingLockRef.current[id] = false;
@@ -529,7 +612,7 @@ export default function FuturesTrading({
 
   // Sync with live data on mount / api credentials changed (15s cadence backed by server WS + cache)
   useEffect(() => {
-    if (apiConnection?.isConnected && apiConnection?.apiKey) {
+    if (isLiveTrading && apiConnection?.isConnected && apiConnection?.apiKey) {
       fetchRealFuturesData(false);
       const interval = setInterval(() => {
         fetchRealFuturesData(false);
@@ -538,15 +621,16 @@ export default function FuturesTrading({
     } else {
       setLiveBalance(null);
       setLiveWalletBalance(null);
-      setFuturesApiError(null);
+      setFuturesApiErrorRef.current(null);
+      setOpenOrders([]);
     }
   }, [
+    isLiveTrading,
     apiConnection?.isConnected,
     apiConnection?.apiKey,
     apiConnection?.apiSecret,
     apiConnection?.useTestnet,
     fetchRealFuturesData,
-    setFuturesApiError
   ]);
 
   // Manual Position Configuration
@@ -610,13 +694,23 @@ export default function FuturesTrading({
   );
 
   useEffect(() => {
-    try { localStorage.setItem("almoharif_futures_use_advisor_targets", String(useAdvisorTargets)); } catch { /* ignore */ }
-    emitSettingsDirty();
+    try {
+      const val = String(useAdvisorTargets);
+      if (localStorage.getItem("almoharif_futures_use_advisor_targets") !== val) {
+        localStorage.setItem("almoharif_futures_use_advisor_targets", val);
+        emitSettingsDirty();
+      }
+    } catch { /* ignore */ }
   }, [useAdvisorTargets]);
 
   useEffect(() => {
-    try { localStorage.setItem("almoharif_futures_advisor_tp_level", String(advisorTpLevel)); } catch { /* ignore */ }
-    emitSettingsDirty();
+    try {
+      const val = String(advisorTpLevel);
+      if (localStorage.getItem("almoharif_futures_advisor_tp_level") !== val) {
+        localStorage.setItem("almoharif_futures_advisor_tp_level", val);
+        emitSettingsDirty();
+      }
+    } catch { /* ignore */ }
   }, [advisorTpLevel]);
 
   useEffect(() => {
@@ -718,41 +812,29 @@ export default function FuturesTrading({
   // The user can now trigger this manually via the SL input UI.
 
   useEffect(() => {
-    localStorage.setItem(
-      "almoharif_futures_manual_side",
-      JSON.stringify(positionSide),
-    );
-    localStorage.setItem(
-      "almoharif_futures_manual_margin",
-      JSON.stringify(marginType),
-    );
-    localStorage.setItem(
-      "almoharif_futures_manual_leverage",
-      JSON.stringify(leverage),
-    );
-    localStorage.setItem(
-      "almoharif_futures_manual_amount",
-      JSON.stringify(orderAmountUsdt),
-    );
-    localStorage.setItem(
-      "almoharif_futures_manual_ordertype",
-      JSON.stringify(orderType),
-    );
-    localStorage.setItem(
-      "almoharif_futures_auto_sl_5",
-      JSON.stringify(autoStopLoss5Percent),
-    );
-    localStorage.setItem(
-      "almoharif_futures_ai_trailing",
-      JSON.stringify(aiTrailingStopEnabled),
-    );
-    localStorage.setItem("almoharif_futures_manual_sl", stopLoss);
-    localStorage.setItem("almoharif_futures_manual_tp", takeProfit);
-    localStorage.setItem("almoharif_futures_manual_trail_sl_en", JSON.stringify(trailingStopEnabled));
-    localStorage.setItem("almoharif_futures_manual_trail_sl_off", trailingStopOffset);
-    localStorage.setItem("almoharif_futures_manual_trail_tp_en", JSON.stringify(trailingTakeProfitEnabled));
-    localStorage.setItem("almoharif_futures_manual_trail_tp_off", trailingTakeProfitOffset);
-    emitSettingsDirty();
+    const entries: [string, string][] = [
+      ["almoharif_futures_manual_side", JSON.stringify(positionSide)],
+      ["almoharif_futures_manual_margin", JSON.stringify(marginType)],
+      ["almoharif_futures_manual_leverage", JSON.stringify(leverage)],
+      ["almoharif_futures_manual_amount", JSON.stringify(orderAmountUsdt)],
+      ["almoharif_futures_manual_ordertype", JSON.stringify(orderType)],
+      ["almoharif_futures_auto_sl_5", JSON.stringify(autoStopLoss5Percent)],
+      ["almoharif_futures_ai_trailing", JSON.stringify(aiTrailingStopEnabled)],
+      ["almoharif_futures_manual_sl", stopLoss],
+      ["almoharif_futures_manual_tp", takeProfit],
+      ["almoharif_futures_manual_trail_sl_en", JSON.stringify(trailingStopEnabled)],
+      ["almoharif_futures_manual_trail_sl_off", trailingStopOffset],
+      ["almoharif_futures_manual_trail_tp_en", JSON.stringify(trailingTakeProfitEnabled)],
+      ["almoharif_futures_manual_trail_tp_off", trailingTakeProfitOffset],
+    ];
+    let dirty = false;
+    for (const [k, v] of entries) {
+      if (localStorage.getItem(k) !== v) {
+        localStorage.setItem(k, v);
+        dirty = true;
+      }
+    }
+    if (dirty) emitSettingsDirty();
   }, [positionSide, marginType, leverage, orderAmountUsdt, orderType, autoStopLoss5Percent, aiTrailingStopEnabled, stopLoss, takeProfit, trailingStopEnabled, trailingStopOffset, trailingTakeProfitEnabled, trailingTakeProfitOffset]);
 
   // Keep Futures leverage unified with shared App / Cloud manualLeverage
@@ -771,13 +853,14 @@ export default function FuturesTrading({
   }, [propManualLeverage]);
 
   useEffect(() => {
-    if (!onChangeManualLeverage) return;
+    const cb = onChangeManualLeverageRef.current;
+    if (!cb) return;
     const normalized = Math.max(1, Math.min(125, Math.round(leverage || 1)));
     if (normalized !== lastSyncedPropLevRef.current) {
       lastSyncedPropLevRef.current = normalized;
-      onChangeManualLeverage(normalized);
+      cb(normalized);
     }
-  }, [leverage, onChangeManualLeverage]);
+  }, [leverage]);
 
   // Algorithmic Automatic Bot Configuration
   const [algoExecutionMode, setAlgoExecutionMode] = useState<"SMART_AUTO" | "MANUAL_CONFIG">(() => {
@@ -786,8 +869,10 @@ export default function FuturesTrading({
   });
 
   useEffect(() => {
-    localStorage.setItem("almoharif_futures_algo_execution_mode", algoExecutionMode);
-    emitSettingsDirty();
+    if (localStorage.getItem("almoharif_futures_algo_execution_mode") !== algoExecutionMode) {
+      localStorage.setItem("almoharif_futures_algo_execution_mode", algoExecutionMode);
+      emitSettingsDirty();
+    }
   }, [algoExecutionMode]);
 
   const [isAlgoActive, setIsAlgoActive] = useState<boolean>(() => {
@@ -883,51 +968,27 @@ export default function FuturesTrading({
 
   // Persistence hooks for Futures Automated loops
   useEffect(() => {
-    localStorage.setItem(
-      "almoharif_futures_algo_active",
-      JSON.stringify(isAlgoActive),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_side",
-      JSON.stringify(algoSide),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_lev",
-      JSON.stringify(algoLeverage),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_tp",
-      JSON.stringify(algoTakeProfit),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_sl",
-      JSON.stringify(algoStopLoss),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_type",
-      JSON.stringify(algoType),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_inv",
-      JSON.stringify(algoInvestment),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_max_trades",
-      JSON.stringify(algoMaxConcurrentTrades),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_auto_search",
-      JSON.stringify(algoAutoSearchPair),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_smart_risk_v2",
-      JSON.stringify(smartRiskPilot),
-    );
-    localStorage.setItem(
-      "almoharif_futures_algo_smart_mode",
-      JSON.stringify(isSmartMode),
-    );
-    emitSettingsDirty();
+    const entries: [string, string][] = [
+      ["almoharif_futures_algo_active", JSON.stringify(isAlgoActive)],
+      ["almoharif_futures_algo_side", JSON.stringify(algoSide)],
+      ["almoharif_futures_algo_lev", JSON.stringify(algoLeverage)],
+      ["almoharif_futures_algo_tp", JSON.stringify(algoTakeProfit)],
+      ["almoharif_futures_algo_sl", JSON.stringify(algoStopLoss)],
+      ["almoharif_futures_algo_type", JSON.stringify(algoType)],
+      ["almoharif_futures_algo_inv", JSON.stringify(algoInvestment)],
+      ["almoharif_futures_algo_max_trades", JSON.stringify(algoMaxConcurrentTrades)],
+      ["almoharif_futures_algo_auto_search", JSON.stringify(algoAutoSearchPair)],
+      ["almoharif_futures_algo_smart_risk_v2", JSON.stringify(smartRiskPilot)],
+      ["almoharif_futures_algo_smart_mode", JSON.stringify(isSmartMode)],
+    ];
+    let dirty = false;
+    for (const [k, v] of entries) {
+      if (localStorage.getItem(k) !== v) {
+        localStorage.setItem(k, v);
+        dirty = true;
+      }
+    }
+    if (dirty) emitSettingsDirty();
   }, [
     isAlgoActive,
     algoSide,
@@ -1023,6 +1084,58 @@ export default function FuturesTrading({
         const isLivePos = p.id.startsWith("pos-live-");
         if (isLiveTrading ? !isLivePos : isLivePos) return;
 
+        // Demo Isolated Liquidation Check: behaves authentically like Live Binance Isolated Futures
+        if (!isLivePos && !isLiveTrading && p.liquidationPrice > 0 && p.currentPrice > 0) {
+          const hitLiq =
+            (p.side === "LONG" && p.currentPrice <= p.liquidationPrice) ||
+            (p.side === "SHORT" && p.currentPrice >= p.liquidationPrice);
+          if (hitLiq) {
+            if (closingLockRef.current[p.id]) return;
+            closingLockRef.current[p.id] = true;
+            const lostMargin = parseFloat((-(p.margin || 0)).toFixed(2));
+            lastCloseTimeRef.current[p.symbol.toUpperCase()] = Date.now();
+            removeFuturesPositionTargets(p.symbol, p.side);
+            setPositions((prev) => prev.filter((pos) => pos.id !== p.id));
+            if (p.botId && onBotTradeClosedRef.current) {
+              onBotTradeClosedRef.current(p.botId, lostMargin);
+            }
+            if (onRecordDemoOrderRef.current) {
+              onRecordDemoOrderRef.current({
+                symbol: p.symbol,
+                type: "MARKET",
+                side: p.side === "LONG" ? "SELL" : "BUY",
+                price: p.currentPrice,
+                amount: p.amount,
+                total: parseFloat((p.currentPrice * p.amount).toFixed(2)),
+                leverage: p.leverage,
+                isFutures: true,
+                reduceOnly: true,
+                isClosing: true,
+                realizedReturnUsdt: 0,
+                profit: lostMargin,
+                botId: p.botId,
+                originType: p.botId || p.isAlgoBot || p.id.startsWith("algo-pos-") || p.id.startsWith("pos-auto-") ? "BOT" : "MANUAL",
+                isLive: false,
+                aiReasonAr: `💥 تصفية إجبارية (Liquidation) تجريبية — خسارة هامش الصفقة (${lostMargin} USDT)`,
+                aiReasonEn: `💥 Demo Isolated Liquidation triggered — collateral lost (${lostMargin} USDT)`,
+              });
+            }
+            onTriggerToastRef.current?.({
+              id: `demo-liq-${Date.now()}-${p.id}`,
+              symbol: p.symbol,
+              botId: p.botId,
+              timestamp: Date.now(),
+              profit: lostMargin,
+              milestonePercentage: -100,
+              isVolatilityWarning: true,
+              aiExplanationAr: `💥 [تصفية إجبارية - تجريبي] وصل سعر ${p.symbol} إلى $${p.currentPrice} وكسر سعر التصفية ($${p.liquidationPrice}) — تم تصفية هامش الصفقة (${lostMargin} USDT).`,
+              aiExplanationEn: `💥 [Demo Liquidation] ${p.symbol} reached $${p.currentPrice} crossing liquidation ($${p.liquidationPrice}) — isolated margin liquidated (${lostMargin} USDT).`,
+            });
+            setTimeout(() => { closingLockRef.current[p.id] = false; }, 1500);
+            return;
+          }
+        }
+
         // 0) AI Advisor stepped targets (TP1 -> lock SL at breakeven & target TP2 -> lock SL at TP1 & target TP3 -> close at TP3)
         const advTarget = getFuturesPositionTargets(p.symbol, p.side);
         if (advTarget && p.currentPrice > 0) {
@@ -1033,7 +1146,6 @@ export default function FuturesTrading({
           );
           if (hitAdvSl) {
             if (closingLockRef.current[p.id]) return;
-            closingLockRef.current[p.id] = true;
             removeFuturesPositionTargets(p.symbol, p.side);
             handleClosePositionRef.current(p.id);
             return;
@@ -1084,7 +1196,6 @@ export default function FuturesTrading({
             (!isLongPos && p.currentPrice <= advTarget.tp3)
           )) {
             if (closingLockRef.current[p.id]) return;
-            closingLockRef.current[p.id] = true;
             removeFuturesPositionTargets(p.symbol, p.side);
             onTriggerToast?.({
               id: `fut-adv-tp3-${Date.now()}-${p.id}`,
@@ -1106,7 +1217,6 @@ export default function FuturesTrading({
             (p.side === "SHORT" && p.currentPrice >= p.stopLoss);
           if (hitExplicitSl) {
             if (closingLockRef.current[p.id]) return;
-            closingLockRef.current[p.id] = true;
             removeFuturesPositionTargets(p.symbol, p.side);
             console.log(`[Explicit SL Trigger] ${p.symbol} hit SL $${p.stopLoss} (Current: $${p.currentPrice})`);
             handleClosePositionRef.current(p.id);
@@ -1119,7 +1229,6 @@ export default function FuturesTrading({
             (p.side === "SHORT" && p.currentPrice <= p.takeProfit);
           if (hitExplicitTp) {
             if (closingLockRef.current[p.id]) return;
-            closingLockRef.current[p.id] = true;
             console.log(`[Explicit TP Trigger] ${p.symbol} hit TP $${p.takeProfit} (Current: $${p.currentPrice})`);
             handleClosePositionRef.current(p.id);
             return;
@@ -1139,7 +1248,6 @@ export default function FuturesTrading({
         // Catastrophic emergency protection ONLY when position has NO explicit SL/Advisor plan
         if (!hasExplicitPlan && autoStopLoss5Percent && current <= -35.0) {
           if (closingLockRef.current[p.id]) return;
-          closingLockRef.current[p.id] = true;
           console.log(`[Auto Shield Emergency SL] ${p.symbol} ROE hit ${current.toFixed(2)}%`);
           handleClosePositionRef.current(p.id);
           return;
@@ -1156,7 +1264,6 @@ export default function FuturesTrading({
           ((peak > 25 && retrace > 12) || (peak > 45 && retrace > 16));
         if (isReboundComplete) {
           if (closingLockRef.current[p.id]) return;
-          closingLockRef.current[p.id] = true;
           handleClosePositionRef.current(p.id);
           return;
         }
@@ -1166,7 +1273,6 @@ export default function FuturesTrading({
           const retraceTrigger = peak > 30.0 ? 14.0 : 10.0;
           if ((peak > 25.0 && current <= peak - retraceTrigger) || current <= -25.0) {
             if (closingLockRef.current[p.id]) return;
-            closingLockRef.current[p.id] = true;
             console.log(`[Auto Shield SL Trigger] Symbol: ${p.symbol}, PnL: ${current}%, Peak: ${peak}%`);
             handleClosePositionRef.current(p.id);
             return;
@@ -1188,7 +1294,6 @@ export default function FuturesTrading({
 
             if (retracePercent >= p.trailingStopOffset) {
               if (closingLockRef.current[p.id]) return;
-              closingLockRef.current[p.id] = true;
               handleClosePositionRef.current(p.id);
               return;
             }
@@ -1643,6 +1748,25 @@ export default function FuturesTrading({
 
     setPositions((prev) => [newPosition, ...prev]);
 
+    if (onRecordDemoOrderRef.current) {
+      onRecordDemoOrderRef.current({
+        symbol: activePair.symbol,
+        type: orderType,
+        side: positionSide === "LONG" ? "BUY" : "SELL",
+        price: newPosition.entryPrice,
+        amount: newPosition.amount,
+        total: parseFloat((newPosition.entryPrice * newPosition.amount).toFixed(2)),
+        leverage: leverage,
+        isFutures: true,
+        stopLoss: resolvedStopLoss,
+        takeProfit: resolvedTakeProfit,
+        originType: "MANUAL",
+        isLive: false,
+        aiReasonAr: `فتح مركز عقود آجلة تجريبي يدوي (${positionSide} ${leverage}x)`,
+        aiReasonEn: `Manual Demo Futures open (${positionSide} ${leverage}x)`,
+      });
+    }
+
     // Handle AI Trailing Stop Analysis trigger
     if (aiTrailingStopEnabled) {
       setTimeout(async () => {
@@ -2036,6 +2160,30 @@ export default function FuturesTrading({
         setAlgoTradedSymbols((prev) => (prev.includes(activePair.symbol.toUpperCase()) ? prev : [...prev, activePair.symbol.toUpperCase()]));
         lastTradeOpenTimeRef.current = Date.now();
 
+        if (onRecordDemoOrderRef.current) {
+          onRecordDemoOrderRef.current({
+            symbol: activePair.symbol,
+            type: "MARKET",
+            side: direction === "LONG" ? "BUY" : "SELL",
+            price: newPosition.entryPrice,
+            amount: newPosition.amount,
+            total: parseFloat((newPosition.entryPrice * newPosition.amount).toFixed(2)),
+            leverage: lev,
+            isFutures: true,
+            isQuickBuy: true,
+            stopLoss: plan.stopLoss.price,
+            takeProfit: plan.targets[1].price,
+            advisorTp1: plan.targets[0].price,
+            advisorTp2: plan.targets[1].price,
+            advisorTp3: plan.targets[2].price,
+            advisorTpStep: 1,
+            originType: "BOT",
+            isLive: false,
+            aiReasonAr: `تنفيذ ذكي تلقائي — تجريبي (${direction} ${lev}x)`,
+            aiReasonEn: `One-Click Smart Auto — Demo (${direction} ${lev}x)`,
+          });
+        }
+
         onTriggerToast?.({
           id: `qs-sim-${Date.now()}`,
           botId: "sweep-scanner-bot",
@@ -2143,9 +2291,59 @@ export default function FuturesTrading({
     let totalNetPnl = 0;
     positions.forEach((p) => {
       const fee = p.amount * (p.entryPrice + (p.currentPrice || p.entryPrice)) * 0.0005;
-      const net = (p.unrealizedPnl || 0) - fee;
+      const net = parseFloat(((p.unrealizedPnl || 0) - fee).toFixed(2));
       totalNetPnl += net;
-      totalRefund += Math.max(0, p.margin + net);
+      const posRefund = Math.max(0, (p.margin || 0) + net);
+      totalRefund += posRefund;
+      removeFuturesPositionTargets(p.symbol, p.side);
+      const isBotOrigin = Boolean(
+        p.botId ||
+        p.isAlgoBot ||
+        p.id.startsWith("algo-pos-") ||
+        p.id.startsWith("pos-auto-") ||
+        p.id.startsWith("fst-")
+      );
+      if (p.botId && onBotTradeClosedRef.current) {
+        onBotTradeClosedRef.current(p.botId, net);
+      }
+      if (onRecordDemoOrderRef.current) {
+        onRecordDemoOrderRef.current({
+          symbol: p.symbol,
+          type: "MARKET",
+          side: p.side === "LONG" ? "SELL" : "BUY",
+          price: p.currentPrice || p.entryPrice,
+          amount: p.amount,
+          total: parseFloat(((p.currentPrice || p.entryPrice) * p.amount).toFixed(2)),
+          leverage: p.leverage,
+          isFutures: true,
+          reduceOnly: true,
+          isClosing: true,
+          realizedReturnUsdt: posRefund,
+          profit: net,
+          botId: p.botId,
+          originType: isBotOrigin ? "BOT" : "MANUAL",
+          isLive: false,
+          aiReasonAr: `إغلاق جماعي تجريبي (${p.side}) — الصافي: ${net >= 0 ? '+' : ''}${net.toFixed(2)} USDT`,
+          aiReasonEn: `Demo Close-All (${p.side}) — Net: ${net >= 0 ? '+' : ''}${net.toFixed(2)} USDT`,
+        });
+      }
+      if (isBotOrigin) {
+        fetch('/api/bot/record-trade', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: p.symbol,
+            side: p.side,
+            entryPrice: p.entryPrice,
+            exitPrice: p.currentPrice || p.entryPrice,
+            margin: p.margin,
+            leverage: p.leverage,
+            realizedPnl: net,
+            isDemo: true,
+            timestamp: new Date().toISOString(),
+          }),
+        }).catch(() => {});
+      }
     });
     const roundedNetTotal = parseFloat(totalNetPnl.toFixed(2));
 
@@ -2154,6 +2352,7 @@ export default function FuturesTrading({
     }
 
     setPositions([]);
+    setAlgoTradedSymbols([]);
 
     if (onTriggerToast) {
       onTriggerToast({
@@ -2193,20 +2392,31 @@ export default function FuturesTrading({
     algoTradedSymbols, setAlgoTradedSymbols, lastCloseTimeRef, algoExecutionMode
   };
 
+  const wasAlgoActiveRef = useRef(false);
+
   // Sync live Futures Algo configuration to 24/7 Server Background Autopilot
   useEffect(() => {
     const syncToServer = async () => {
-      if (!isAlgoActive || !isLiveTrading || !apiConnection?.isConnected || !apiConnection?.apiKey || !apiConnection?.apiSecret) {
-        if (!isAlgoActive) {
+      const canRunAlgo = Boolean(
+        isAlgoActive &&
+        isLiveTrading &&
+        apiConnection?.isConnected &&
+        apiConnection?.apiKey &&
+        apiConnection?.apiSecret
+      );
+      if (!canRunAlgo) {
+        if (wasAlgoActiveRef.current) {
+          wasAlgoActiveRef.current = false;
           fetch("/api/autopilot/sync", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: false }),
           }).catch(() => {});
-          setServerAutopilotActive(false);
         }
+        setServerAutopilotActive(false);
         return;
       }
+      wasAlgoActiveRef.current = true;
 
       try {
         const res = await fetch("/api/autopilot/sync", {
@@ -2342,18 +2552,29 @@ export default function FuturesTrading({
 
 
 
-        const executeLiveTrade = async () => {
+        const executeAlgoTrade = async () => {
+          const isLiveExec = Boolean(
+            isLiveTradingRef.current &&
+              apiConnection?.isConnected &&
+              apiConnection?.apiKey &&
+              apiConnection?.apiSecret
+          );
           isAlgoExecutingRef.current = true;
           try {
-            // 1. Algorithmic Auto-Close with Smart Shield (Prevents premature fee-drain exits)
+            // 1. Algorithmic Auto-Close with Smart Shield (Identical logic for Live & Demo)
             let cleanedPositions = false;
             for (const pos of positions) {
-              // Only manage positions on symbols opened by the bot (in the bot-traded list)
               const normSymbol = pos.symbol.toUpperCase();
-              const isTradedByBot = (algoTradedSymbols || []).some(
-                s => s.toUpperCase() === normSymbol || s.toUpperCase().replace(/\//g, "") === normSymbol.replace(/\//g, "")
-              );
-              if (!isTradedByBot) continue; // Skip manual live positions!
+              const isDemoBotPos = pos.id.startsWith("algo-pos-") || pos.id.startsWith("pos-auto-");
+              const isLivePos = pos.id.startsWith("pos-live-");
+              if (isLiveExec ? !isLivePos : isLivePos) continue;
+
+              const isTradedByBot =
+                (!isLiveExec && isDemoBotPos) ||
+                (algoTradedSymbols || []).some(
+                  s => s.toUpperCase() === normSymbol || s.toUpperCase().replace(/\//g, "") === normSymbol.replace(/\//g, "")
+                );
+              if (!isTradedByBot) continue;
 
               const ageMin = (Date.now() - (pos.timestamp || Date.now())) / 60000;
               const hRisk = activeHorizonProfile.risk;
@@ -2377,41 +2598,36 @@ export default function FuturesTrading({
               const isProfitGraceOver = ageMin >= hRisk.profitGraceMinutes;
               const isCatastrophicLoss = uPnl <= -hRisk.catastrophicSlRoe;
 
-              let exitReason = "";
               let shouldExit = false;
               let isPartial = false;
 
               if (isPartialTpTriggered) {
                 isPartial = true;
                 shouldExit = true;
-                exitReason = "PARTIAL_TP (50% Locked)";
               } else if (isLoss && (isLossGraceOver || isCatastrophicLoss)) {
                 shouldExit = true;
-                exitReason = "STOP_LOSS (ATR Volatility Guard)";
               } else if (isProfit && isProfitGraceOver) {
                 shouldExit = true;
-                exitReason = "TAKE_PROFIT (Full Target)";
               } else if (isBreakevenExit) {
                 shouldExit = true;
-                exitReason = "BREAKEVEN_EXIT (Protected Entry)";
               } else if (isTrailingStopTriggered) {
                 shouldExit = true;
-                exitReason = "TRAILING_STOP (Secured Peak)";
               }
 
-              if (shouldExit) {
+              if (!shouldExit) continue;
+
+              const estFee = pos.amount * (pos.entryPrice + (pos.currentPrice || pos.entryPrice)) * 0.0005;
+              const fullNetProfit = parseFloat(((pos.unrealizedPnl || 0) - estFee).toFixed(2));
+              const fullRoePct = pos.margin > 0
+                ? parseFloat(((fullNetProfit / pos.margin) * 100).toFixed(1))
+                : parseFloat((pos.unrealizedPnlPercent || 0).toFixed(1));
+              const signedFullNet = `${fullNetProfit >= 0 ? '+' : ''}${fullNetProfit.toFixed(2)}`;
+              const isTP = uPnl >= targetTP;
+
+              if (isLiveExec) {
                 try {
                   const closeSide = pos.side === "LONG" ? "SELL" : "BUY";
-                  const activeSymbol = pos.symbol
-                    .toUpperCase()
-                    .replace(/\//g, "");
-                  if (
-                    !apiConnection.apiKey ||
-                    !apiConnection.apiSecret
-                  ) {
-                    console.warn("[Algo Bot] Missing API credentials, skipping fetch.");
-                    return;
-                  }
+                  const activeSymbol = pos.symbol.toUpperCase().replace(/\//g, "");
                   const response = await fetch("/api/gateway/futures/execute", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
@@ -2424,49 +2640,173 @@ export default function FuturesTrading({
                       side: closeSide,
                       type: "MARKET",
                       amount: Math.abs(pos.amount),
-                      leverage: pos.leverage, // Added to fix potentially missing param
+                      leverage: pos.leverage,
                       marginType: pos.marginType,
                       reduceOnly: true,
                       positionSide: pos.positionSide,
                     }),
                   });
-                  
+
                   if (response.ok) {
                     const resData = await response.json();
                     if (resData.success) {
                       cleanedPositions = true;
                       lastCloseTimeRef.current[normSymbol] = Date.now();
-                      // Remove closed symbol from managed list
-                      setAlgoTradedSymbols((prev) => prev.filter(s => s.toUpperCase() !== normSymbol && s.toUpperCase().replace(/\//g, "") !== normSymbol.replace(/\//g, "")));
-                      
+                      setAlgoTradedSymbols((prev) =>
+                        prev.filter(
+                          s => s.toUpperCase() !== normSymbol && s.toUpperCase().replace(/\//g, "") !== normSymbol.replace(/\//g, "")
+                        )
+                      );
                       if (onTriggerToast) {
-                        const isTP = pos.unrealizedPnlPercent >= targetTP;
-                        const estFee = pos.amount * (pos.entryPrice + (pos.currentPrice || pos.entryPrice)) * 0.0005;
-                        const netProfit = parseFloat(((pos.unrealizedPnl || 0) - estFee).toFixed(2));
-                        const roePct = pos.margin > 0
-                          ? parseFloat(((netProfit / pos.margin) * 100).toFixed(1))
-                          : parseFloat((pos.unrealizedPnlPercent || 0).toFixed(1));
-                        const signedNet = `${netProfit >= 0 ? '+' : ''}${netProfit.toFixed(2)}`;
                         onTriggerToast({
                           id: `live-close-${Date.now()}-${pos.symbol}`,
                           symbol: pos.symbol,
                           timestamp: Date.now(),
-                          profit: netProfit,
-                          milestonePercentage: roePct,
-                          isMilestone: netProfit > 0,
-                          isVolatilityWarning: netProfit < 0,
-                          aiExplanationAr: `🤖 [صفقة حقيقية آلية - إغلاق بينانس] تم الخروج من ${pos.symbol} (${isTrailingStopTriggered ? `الوقف المتحرك` : isTP ? `جني الربح ✅` : `وقف الخسارة 🛡️`} | العائد: ${roePct >= 0 ? '+' : ''}${roePct}% | الصافي: ${signedNet} USDT).`,
-                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Exited ${pos.symbol} (${isTrailingStopTriggered ? `Trailing SL` : isTP ? `Take Profit ✅` : `Stop Loss 🛡️`} | ${roePct >= 0 ? '+' : ''}${roePct}% ROE | Net: ${signedNet} USDT).`
+                          profit: fullNetProfit,
+                          milestonePercentage: fullRoePct,
+                          isMilestone: fullNetProfit > 0,
+                          isVolatilityWarning: fullNetProfit < 0,
+                          aiExplanationAr: `🤖 [صفقة حقيقية آلية - إغلاق بينانس] تم الخروج من ${pos.symbol} (${isTrailingStopTriggered ? `الوقف المتحرك` : isTP ? `جني الربح ✅` : `وقف الخسارة 🛡️`} | العائد: ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% | الصافي: ${signedFullNet} USDT).`,
+                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Exited ${pos.symbol} (${isTrailingStopTriggered ? `Trailing SL` : isTP ? `Take Profit ✅` : `Stop Loss 🛡️`} | ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% ROE | Net: ${signedFullNet} USDT).`
                         });
                       }
                     }
                   }
-                } catch (e) {
+                } catch {
                   console.warn("Failed to auto-close live bot position");
+                }
+              } else {
+                // Demo Auto-Close / Partial TP (100% parity with Live execution)
+                if (isPartial) {
+                  const closeFraction = 0.5;
+                  const closedAmount = parseFloat((pos.amount * closeFraction).toFixed(6));
+                  const remainAmount = parseFloat((pos.amount - closedAmount).toFixed(6));
+                  const closedMargin = parseFloat(((pos.margin || 0) * closeFraction).toFixed(4));
+                  const remainMargin = parseFloat(((pos.margin || 0) - closedMargin).toFixed(4));
+                  const partialNet = parseFloat((fullNetProfit * closeFraction).toFixed(2));
+                  const partialRefund = Math.max(0, closedMargin + partialNet);
+                  if (onUpdatePortfolioRef.current) {
+                    onUpdatePortfolioRef.current(partialRefund, 0);
+                  }
+                  setPositions((prev) =>
+                    prev.map((p) =>
+                      p.id === pos.id
+                        ? {
+                            ...p,
+                            amount: remainAmount,
+                            margin: remainMargin,
+                            partialTpExecuted: true,
+                            stopLoss: pos.entryPrice,
+                          }
+                        : p
+                    )
+                  );
+                  if (onRecordDemoOrderRef.current) {
+                    onRecordDemoOrderRef.current({
+                      symbol: pos.symbol,
+                      type: "MARKET",
+                      side: pos.side === "LONG" ? "SELL" : "BUY",
+                      price: pos.currentPrice || pos.entryPrice,
+                      amount: closedAmount,
+                      total: parseFloat(((pos.currentPrice || pos.entryPrice) * closedAmount).toFixed(2)),
+                      leverage: pos.leverage,
+                      isFutures: true,
+                      reduceOnly: true,
+                      isClosing: true,
+                      realizedReturnUsdt: partialRefund,
+                      profit: partialNet,
+                      botId: pos.botId,
+                      originType: "BOT",
+                      isLive: false,
+                      aiReasonAr: `جني ربح جزئي 50% تلقائي (تجريبي) وتأمين الوقف عند الدخول`,
+                      aiReasonEn: `Auto partial TP 50% (Demo) & SL moved to breakeven`,
+                    });
+                  }
+                  if (pos.botId && onBotTradeClosedRef.current) {
+                    onBotTradeClosedRef.current(pos.botId, partialNet);
+                  }
+                  if (onTriggerToast) {
+                    onTriggerToast({
+                      id: `demo-ptp-${Date.now()}-${pos.symbol}`,
+                      symbol: pos.symbol,
+                      botId: pos.botId,
+                      timestamp: Date.now(),
+                      profit: partialNet,
+                      milestonePercentage: fullRoePct,
+                      isMilestone: true,
+                      aiExplanationAr: `🎯 [تجريبي آلي - جني ربح جزئي 50%] تم إغلاق نصف ${pos.symbol} (${partialNet >= 0 ? '+' : ''}${partialNet.toFixed(2)} USDT) وتأمين وقف الخسارة عند سعر الدخول.`,
+                      aiExplanationEn: `🎯 [Demo Autopilot - Partial TP 50%] Closed half of ${pos.symbol} (${partialNet >= 0 ? '+' : ''}${partialNet.toFixed(2)} USDT) and moved SL to breakeven.`,
+                    });
+                  }
+                } else {
+                  const fullRefund = Math.max(0, (pos.margin || 0) + fullNetProfit);
+                  lastCloseTimeRef.current[normSymbol] = Date.now();
+                  removeFuturesPositionTargets(pos.symbol, pos.side);
+                  if (onUpdatePortfolioRef.current) {
+                    onUpdatePortfolioRef.current(fullRefund, 0);
+                  }
+                  setPositions((prev) => prev.filter((p) => p.id !== pos.id));
+                  setAlgoTradedSymbols((prev) =>
+                    prev.filter(
+                      s => s.toUpperCase() !== normSymbol && s.toUpperCase().replace(/\//g, "") !== normSymbol.replace(/\//g, "")
+                    )
+                  );
+                  if (pos.botId && onBotTradeClosedRef.current) {
+                    onBotTradeClosedRef.current(pos.botId, fullNetProfit);
+                  }
+                  if (onRecordDemoOrderRef.current) {
+                    onRecordDemoOrderRef.current({
+                      symbol: pos.symbol,
+                      type: "MARKET",
+                      side: pos.side === "LONG" ? "SELL" : "BUY",
+                      price: pos.currentPrice || pos.entryPrice,
+                      amount: pos.amount,
+                      total: parseFloat(((pos.currentPrice || pos.entryPrice) * pos.amount).toFixed(2)),
+                      leverage: pos.leverage,
+                      isFutures: true,
+                      reduceOnly: true,
+                      isClosing: true,
+                      realizedReturnUsdt: fullRefund,
+                      profit: fullNetProfit,
+                      botId: pos.botId,
+                      originType: "BOT",
+                      isLive: false,
+                      aiReasonAr: `إغلاق آلي تجريبي (${isTrailingStopTriggered ? "وقف متحرك" : isBreakevenExit ? "نقطة دخول" : isTP ? "جني ربح" : "وقف خسارة"}) — الصافي: ${signedFullNet} USDT`,
+                      aiReasonEn: `Demo Autopilot Close (${isTrailingStopTriggered ? "Trailing SL" : isBreakevenExit ? "Breakeven" : isTP ? "Take Profit" : "Stop Loss"}) — Net: ${signedFullNet} USDT`,
+                    });
+                  }
+                  fetch('/api/bot/record-trade', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                      symbol: pos.symbol,
+                      side: pos.side === 'LONG' ? 'BUY' : 'SELL',
+                      entryPrice: pos.entryPrice,
+                      exitPrice: pos.currentPrice || pos.entryPrice,
+                      margin: pos.margin,
+                      leverage: pos.leverage,
+                      realizedPnl: fullNetProfit,
+                      isDemo: true,
+                      timestamp: new Date().toISOString(),
+                    }),
+                  }).catch(() => {});
+                  if (onTriggerToast) {
+                    onTriggerToast({
+                      id: `demo-close-${Date.now()}-${pos.symbol}`,
+                      symbol: pos.symbol,
+                      timestamp: Date.now(),
+                      profit: fullNetProfit,
+                      milestonePercentage: fullRoePct,
+                      isMilestone: fullNetProfit > 0,
+                      isVolatilityWarning: fullNetProfit < 0,
+                      aiExplanationAr: `🤖 [صفقة تجريبية آلية - إغلاق] تم الخروج من ${pos.symbol} (${isTrailingStopTriggered ? `الوقف المتحرك` : isBreakevenExit ? `حماية الدخول` : isTP ? `جني الربح ✅` : `وقف الخسارة 🛡️`} | العائد: ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% | الصافي: ${signedFullNet} USDT).`,
+                      aiExplanationEn: `🤖 [Demo Autopilot - Auto Close] Exited ${pos.symbol} (${isTrailingStopTriggered ? `Trailing SL` : isBreakevenExit ? `Breakeven` : isTP ? `Take Profit ✅` : `Stop Loss 🛡️`} | ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% ROE | Net: ${signedFullNet} USDT).`
+                    });
+                  }
                 }
               }
             }
-            if (cleanedPositions) {
+            if (isLiveExec && cleanedPositions) {
               fetchRealFuturesData();
             }
 
@@ -2476,14 +2816,16 @@ export default function FuturesTrading({
             }
 
             // Only block opening new trades if an existing bot position is in severe drawdown (<= -2.5% ROE)
-            const hasLiveLosingPosition = positions.some((pos) => {
+            const hasLosingBotPosition = positions.some((pos) => {
               const normSymbol = pos.symbol.toUpperCase();
-              const isBotManaged = (algoTradedSymbols || []).some(
-                s => s.toUpperCase() === normSymbol || s.toUpperCase().replace(/\//g, "") === normSymbol.replace(/\//g, "")
-              );
+              const isBotManaged =
+                (!isLiveExec && (pos.id.startsWith("algo-pos-") || pos.id.startsWith("pos-auto-"))) ||
+                (algoTradedSymbols || []).some(
+                  s => s.toUpperCase() === normSymbol || s.toUpperCase().replace(/\//g, "") === normSymbol.replace(/\//g, "")
+                );
               return isBotManaged && (pos.unrealizedPnlPercent ?? 0) <= -2.5;
             });
-            if (hasLiveLosingPosition) return;
+            if (hasLosingBotPosition) return;
 
             // Enforce strict global concurrent cap: never exceed 3 simultaneous Futures positions
             const maxConcurrentCap = Math.min(3, Math.max(1, algoMaxConcurrentTrades || 3));
@@ -2657,32 +2999,25 @@ export default function FuturesTrading({
               }
             }
 
-            if (!decision) {
-              return;
-            }
-
-            if (decision.score < 80 || decision.action === 'HOLD') {
-              return;
-            }
-
+            if (!decision) return;
+            if (decision.score < 80 || decision.action === 'HOLD') return;
             if (decision.action === "BUY" && openLongCount >= 2) return;
             if (decision.action === "SELL" && openShortCount >= 2) return;
-
             if (algoSide !== "NEUTRAL" && ((algoSide === "LONG" && decision.action === "SELL") || (algoSide === "SHORT" && decision.action === "BUY"))) {
               return;
             }
 
             const tradeSide = decision.action === "BUY" ? "LONG" : "SHORT";
-
             let currentLev = algoLeverage;
             let margin = 0;
 
-            const availableBal = liveBalance !== null && liveBalance >= 0
+            const lockedDemoMargin = positions.reduce((sum, p) => sum + (p.margin || 0), 0);
+            const availableBal = isLiveExec && liveBalance !== null && liveBalance >= 0
               ? liveBalance
               : (portfolio?.futuresUsdt ?? 0);
-            const walletBal = liveWalletBalance !== null && liveWalletBalance > 0
+            const walletBal = isLiveExec && liveWalletBalance !== null && liveWalletBalance > 0
               ? liveWalletBalance
-              : availableBal;
+              : (availableBal + (isLiveExec ? 0 : lockedDemoMargin));
             const totalFuturesBalance = Math.max(walletBal, availableBal);
 
             if (totalFuturesBalance <= 0 || availableBal <= 0) {
@@ -2690,7 +3025,6 @@ export default function FuturesTrading({
               return;
             }
 
-            // Allocate 1/3 of Futures wallet balance per trade (scaling cleanly to 1/2 or 1 trade for small wallets to meet Binance $5.50 minimum)
             const availableWithPending = availableBal - pendingMarginRef.current;
             const oneThirdFuturesMargin = parseFloat(((totalFuturesBalance / 3) * 0.985).toFixed(2));
             const halfFuturesMargin = parseFloat(((totalFuturesBalance / 2) * 0.96).toFixed(2));
@@ -2708,7 +3042,6 @@ export default function FuturesTrading({
               const targetMarginCap = !isNaN(investAmt) && investAmt > 0
                 ? Math.min(investAmt / maxConcurrentCap, oneThirdFuturesMargin)
                 : oneThirdFuturesMargin;
-
               margin = Math.min(targetMarginCap, availableWithPending * 0.985);
             }
 
@@ -2720,7 +3053,6 @@ export default function FuturesTrading({
               }
             }
 
-            // Strictly respect the user's manually set leverage (never silently bump it up)
             if (margin > 0 && margin * currentLev < 5.10) {
               console.warn(`[Algo Bot] Skipping ${targetPair.symbol}: margin ($${margin.toFixed(2)}) * manual leverage (${currentLev}x) is below Binance $5.10 min notional.`);
               return;
@@ -2731,7 +3063,6 @@ export default function FuturesTrading({
 
             const priceToUse = targetPair.currentPrice && targetPair.currentPrice > 0 ? targetPair.currentPrice : 1.0;
             let quantity = (finalMargin * currentLev) / priceToUse;
-
             let quantityFormatted = formatFuturesQuantity(quantity, targetPair.symbol, priceToUse);
 
             if (quantityFormatted * priceToUse < 5.5) {
@@ -2755,12 +3086,7 @@ export default function FuturesTrading({
               return;
             }
 
-            if (!apiConnection?.apiKey || !apiConnection?.apiSecret) {
-              console.warn("[Algo Bot] Missing API credentials, skipping fetch.");
-              return;
-            }
-
-            // Mandatory Smart Advisor pre-trade analysis before Algo Bot opens a position
+            // Mandatory Smart Advisor pre-trade analysis before Algo Bot opens a position (both Live & Demo)
             const algoAdvisorSide: "BUY" | "SELL" = tradeSide === "LONG" ? "BUY" : "SELL";
             const algoVerdict = await consultSmartTradeAdvisor({
               symbol: targetPair.symbol,
@@ -2769,7 +3095,7 @@ export default function FuturesTrading({
               source: "ALGO_BOT",
               leverage: currentLev,
               price: priceToUse,
-              useTestnet: apiConnection?.useTestnet === true,
+              useTestnet: isLiveExec && apiConnection?.useTestnet === true,
               tradingHorizon: activeHorizonProfile.id,
             });
             if (!algoVerdict.approved) {
@@ -2807,10 +3133,125 @@ export default function FuturesTrading({
             let lockScheduledRelease = false;
 
             try {
-              const cleanSymbol = targetPair.symbol
-                .toUpperCase()
-                .replace("/", "");
+              const cleanSymbol = targetPair.symbol.toUpperCase().replace("/", "");
 
+              if (!isLiveExec) {
+                // Demo Algo Bot Execution — mirrors Live exactly using real Binance prices & isolated 500 USDT Demo balance
+                lastTradeOpenTimeRef.current = Date.now();
+                const entryPriceRounded = parseFloat(priceToUse.toFixed(priceToUse < 1 ? 4 : 2));
+                const liqPrice = calcLiquidationPrice(tradeSide, priceToUse, currentLev);
+                const hRisk = activeHorizonProfile.risk;
+                const activationMovePct = Math.max(0.4, hRisk.trailingTriggerRoe / currentLev);
+                const trailingCallbackPct = Math.max(0.25, hRisk.trailingCallbackRoe / currentLev);
+                const activationPrice =
+                  tradeSide === "LONG"
+                    ? priceToUse * (1 + activationMovePct / 100)
+                    : priceToUse * (1 - activationMovePct / 100);
+                const resolvedDemoTp = algoResolvedPlan?.tp2 ?? algoResolvedPlan?.tp1;
+
+                if (onUpdatePortfolioRef.current) {
+                  onUpdatePortfolioRef.current(-requiredMargin, 0);
+                }
+
+                const demoPos: FuturesPosition = {
+                  id: `algo-pos-${Date.now()}`,
+                  symbol: targetPair.symbol,
+                  side: tradeSide,
+                  leverage: currentLev,
+                  marginType: "ISOLATED",
+                  entryPrice: entryPriceRounded,
+                  currentPrice: priceToUse,
+                  amount: quantity,
+                  margin: parseFloat(requiredMargin.toFixed(2)),
+                  liquidationPrice: parseFloat(liqPrice.toFixed(4)),
+                  unrealizedPnl: 0,
+                  unrealizedPnlPercent: 0,
+                  stopLoss: algoEffectiveSl,
+                  takeProfit: resolvedDemoTp,
+                  trailingStopEnabled: true,
+                  isSmartTrailing: true,
+                  activationPrice: parseFloat(activationPrice.toFixed(priceToUse < 1 ? 4 : 2)),
+                  trailingStopOffset: parseFloat(trailingCallbackPct.toFixed(2)),
+                  peakPrice: entryPriceRounded,
+                  timestamp: Date.now(),
+                };
+
+                setPositions((prev) => [demoPos, ...prev]);
+
+                if (algoResolvedPlan) {
+                  saveFuturesPositionTargets({
+                    symbol: targetPair.symbol,
+                    cleanSymbol,
+                    side: tradeSide,
+                    entryPrice: priceToUse,
+                    stopLoss: algoEffectiveSl || algoResolvedPlan.stopLoss,
+                    tp1: algoResolvedPlan.tp1,
+                    tp2: algoResolvedPlan.tp2,
+                    tp3: algoResolvedPlan.tp3,
+                    step: 1,
+                    source: algoResolvedPlan.source,
+                    horizon: algoResolvedPlan.horizon,
+                    updatedAt: Date.now(),
+                  });
+                }
+
+                setAlgoTradedSymbols((prev) => {
+                  const sym = targetPair.symbol.toUpperCase();
+                  return prev.includes(sym) ? prev : [...prev, sym];
+                });
+
+                if (onRecordDemoOrderRef.current) {
+                  onRecordDemoOrderRef.current({
+                    symbol: targetPair.symbol,
+                    type: "MARKET",
+                    side: tradeSide === "LONG" ? "BUY" : "SELL",
+                    price: entryPriceRounded,
+                    amount: quantity,
+                    total: parseFloat((priceToUse * quantity).toFixed(2)),
+                    leverage: currentLev,
+                    isFutures: true,
+                    stopLoss: algoEffectiveSl,
+                    takeProfit: resolvedDemoTp,
+                    advisorTp1: algoResolvedPlan?.tp1,
+                    advisorTp2: algoResolvedPlan?.tp2,
+                    advisorTp3: algoResolvedPlan?.tp3,
+                    advisorTpStep: algoResolvedPlan ? 1 : undefined,
+                    originType: "BOT",
+                    isLive: false,
+                    aiReasonAr: `روبوت العقود الآجلة — تجريبي (${decision.aiCommentaryAr})`,
+                    aiReasonEn: `Algo Futures Bot — Demo (${decision.aiCommentaryEn})`,
+                  });
+                }
+
+                if (onTriggerToast) {
+                  const buyOrSellTextAr = tradeSide === "LONG" ? "شراء صعودي (📈 LONG / BUY - تجريبي)" : "بيع هبوطي (📉 SHORT / SELL - تجريبي)";
+                  const buyOrSellTextEn = tradeSide === "LONG" ? "Buy (LONG - Demo)" : "Sell (SHORT - Demo)";
+                  const calculatedRsi = targetPair.rsi || 50;
+                  onTriggerToast({
+                    id: Date.now().toString(),
+                    symbol: targetPair.symbol,
+                    timestamp: Date.now(),
+                    aiExplanationAr: `🤖 **[ذكاء التداول التجريبي - يحاكي بينانس بالكامل]**
+📊 **الصفقة المنفذة:** ${buyOrSellTextAr} لزوج **${targetPair.symbol}**
+💵 **بيانات الدخول:** كمية منفذة ${quantity} | هامش $${requiredMargin.toFixed(2)} | رافعة ${currentLev}x | بسعر لحظي $${targetPair.currentPrice}
+🎯 **السبب الفني:** ${decision.aiCommentaryAr} (RSI: ${calculatedRsi.toFixed(0)})
+🧠 **مبررات محرك القرار:** ${decision.reasons.join(" | ")}`,
+                    aiExplanationEn: `🤖 **[DEMO AUTOMATED TRADING - Full Live Parity]**
+📊 **Executed Order:** ${buyOrSellTextEn} on **${targetPair.symbol}**
+💵 **Entry Stats:** Qty ${quantity} | Margin $${requiredMargin.toFixed(2)} | Leverage ${currentLev}x | Live Price $${targetPair.currentPrice}
+🎯 **Technical Reason:** ${decision.aiCommentaryEn} (RSI: ${calculatedRsi.toFixed(0)})
+🧠 **Decision Engine:** ${decision.reasons.join(" | ")}`,
+                  });
+                }
+                lockScheduledRelease = true;
+                setTimeout(() => {
+                  executionLockRef.current[lockKey] = false;
+                  pendingMarginRef.current = Math.max(0, pendingMarginRef.current - requiredMargin);
+                }, 1500);
+                return;
+              }
+
+              // LIVE Binance Futures Execution
               const response = await fetch("/api/gateway/futures/execute", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
@@ -2823,9 +3264,9 @@ export default function FuturesTrading({
                   side: tradeSide === "LONG" ? "BUY" : "SELL",
                   type: "MARKET",
                   amount: quantity,
-                  leverage: currentLev, // Include leverage
-                  marginType: "ISOLATED", // Include marginType
-                  positionSide: tradeSide, // Support Hedge Mode
+                  leverage: currentLev,
+                  marginType: "ISOLATED",
+                  positionSide: tradeSide,
                   source: "ALGO_BOT",
                   stopLoss: algoEffectiveSl,
                   autoStopLoss: true,
@@ -2862,7 +3303,7 @@ export default function FuturesTrading({
                   if (onTriggerToast) {
                     const buyOrSellTextAr = tradeSide === "LONG" ? "شراء صعودي (📈 LONG / BUY - حقيقي)" : "بيع هبوطي (📉 SHORT / SELL - حقيقي)";
                     const buyOrSellTextEn = tradeSide === "LONG" ? "Buy (LONG - Live)" : "Sell (SHORT - Live)";
-                    const calculatedRsi = targetPair.rsi || (tradeSide === "LONG" ? 34 + Math.floor(Math.random() * 8) : 66 - Math.floor(Math.random() * 8));
+                    const calculatedRsi = targetPair.rsi || 50;
 
                     const explanationAr = `🤖 **[ذكاء التداول المباشر - عقود بينانس الحقيقية]**
 📊 **الصفقة المنفذة:** ${buyOrSellTextAr} لزوج **${targetPair.symbol}**
@@ -2886,7 +3327,6 @@ export default function FuturesTrading({
                       aiExplanationEn: explanationEn,
                     });
                   }
-                  // Sync data
                   lockScheduledRelease = true;
                   setTimeout(() => {
                     executionLockRef.current[lockKey] = false;
@@ -2936,8 +3376,6 @@ export default function FuturesTrading({
                       aiExplanationAr: arMessage,
                       aiExplanationEn: enMessage,
                     });
-                  } else {
-                    console.warn(`[Algo Bot Live Throttled] Suppressed duplicate warning toast for ${targetPair.symbol}: ${arMessage}`);
                   }
                 }
               }
@@ -2958,12 +3396,7 @@ export default function FuturesTrading({
           }
         };
 
-        if (
-          apiConnection?.isConnected &&
-          apiConnection?.apiKey
-        ) {
-          await executeLiveTrade();
-        }
+        await executeAlgoTrade();
 
         // Heartbeat Notification: Every 30 minutes if active, reassure the user
         // Suppress heartbeat notifications if there are active bot-managed positions (respecting user request to stop notifications until exit)
@@ -3087,7 +3520,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
       )}
 
       {/* Live Binance Connection Status Banner */}
-      {apiConnection?.isConnected ? (
+      {isLiveTrading && apiConnection?.isConnected ? (
         <div className="bg-emerald-950/40 border border-emerald-900/60 p-3.5 rounded-xl flex items-center justify-between text-xs gap-3">
           <div className="flex items-center gap-2.5">
             <span className="flex h-2.5 w-2.5 relative">
@@ -4084,7 +4517,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                 </h3>
 
                 <div className="flex items-center gap-2">
-                  {isAlgoActive && serverAutopilotActive && (
+                  {isLiveTrading && isAlgoActive && serverAutopilotActive && (
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded border bg-indigo-950/70 text-indigo-300 border-indigo-800/70 font-bold">
                       {lang === "ar" ? "يعمل بالخلفية 24/7" : "24/7 BACKGROUND"}
                     </span>
@@ -4655,46 +5088,67 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                     )}
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-center">
-                    <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
-                      <span className="text-[9px] text-slate-500 block">
-                        {lang === "ar" ? "العائد غير المحقق" : "UPnL"}
-                      </span>
-                      <span className="text-xs font-black text-[#10b981] font-mono block mt-1" dir="ltr">
-                        {lang === "ar" ? "(5.6%+) $28.45+" : "+$28.45 (+5.6%)"}
-                      </span>
-                    </div>
-                    <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
-                      <span className="text-[9px] text-slate-500 block">
-                        {lang === "ar"
-                          ? "أوامر الشبكة المفعلة"
-                          : "Grids Filled"}
-                      </span>
-                      <span className="text-xs font-black text-slate-200 font-mono block mt-1" dir="ltr">
-                        {lang === "ar" ? "20 / 12" : "12 / 20"}
-                      </span>
-                    </div>
-                    <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
-                      <span className="text-[9px] text-slate-500 block">
-                        {lang === "ar"
-                          ? "مستويات الشراء الفائتة"
-                          : "Pyramid Steps"}
-                      </span>
-                      <span className="text-xs font-black text-[#10b981] font-sans block mt-1">
-                        {lang === "ar" ? "Safeties hit 4" : "4 Safeties hit"}
-                      </span>
-                    </div>
-                    <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
-                      <span className="text-[9px] text-slate-500 block">
-                        {lang === "ar" ? "الرافعة الديناميكية" : "Dynamic Lev"}
-                      </span>
-                      <span className="text-xs font-black text-indigo-400 font-sans block mt-1" dir="ltr">
-                        {smartRiskPilot
-                          ? `${Math.max(1, Math.floor(algoLeverage / 2))}x (Smart AI)`
-                          : `${algoLeverage}x`}
-                      </span>
-                    </div>
-                  </div>
+                  {(() => {
+                    const algoPositions = positions.filter((p) =>
+                      p.isAlgoBot ||
+                      Boolean(p.botId) ||
+                      p.id.startsWith("algo-pos-") ||
+                      p.id.startsWith("pos-auto-") ||
+                      algoTradedSymbols.some((s) => s.toUpperCase().replace(/\//g, "") === p.symbol.toUpperCase().replace(/\//g, ""))
+                    );
+                    const algoOpenUpnl = algoPositions.reduce((s, p) => s + (Number(p.unrealizedPnl) || 0), 0);
+                    const algoOpenMargin = algoPositions.reduce((s, p) => s + (Number(p.margin) || 0), 0);
+                    const algoOpenRoe = algoOpenMargin > 0 ? (algoOpenUpnl / algoOpenMargin) * 100 : 0;
+                    const maxCap = Math.min(3, Math.max(1, algoMaxConcurrentTrades || 3));
+                    const activeBotsRunning = activeBots.filter((b) => b.status === "RUNNING").length;
+
+                    return (
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-center">
+                        <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
+                          <span className="text-[9px] text-slate-500 block">
+                            {lang === "ar" ? "العائد غير المحقق" : "Live Bot UPnL"}
+                          </span>
+                          <span
+                            className={`text-xs font-black font-mono block mt-1 ${
+                              algoOpenUpnl >= 0 ? "text-[#10b981]" : "text-rose-400"
+                            }`}
+                            dir="ltr"
+                          >
+                            {algoOpenUpnl >= 0 ? "+" : "-"}${Math.abs(algoOpenUpnl).toFixed(2)} ({algoOpenRoe >= 0 ? "+" : ""}{algoOpenRoe.toFixed(1)}%)
+                          </span>
+                        </div>
+                        <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
+                          <span className="text-[9px] text-slate-500 block">
+                            {lang === "ar" ? "الصفقات المفتوحة" : "Open Bot Trades"}
+                          </span>
+                          <span className="text-xs font-black text-slate-200 font-mono block mt-1" dir="ltr">
+                            {algoPositions.length} / {maxCap}
+                          </span>
+                        </div>
+                        <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
+                          <span className="text-[9px] text-slate-500 block">
+                            {lang === "ar" ? "الهامش المستخدم حالياً" : "Active Margin"}
+                          </span>
+                          <span className="text-xs font-black text-sky-400 font-mono block mt-1" dir="ltr">
+                            ${algoOpenMargin.toFixed(2)} USDT
+                          </span>
+                        </div>
+                        <div className="bg-slate-900/60 p-2.5 rounded border border-slate-850">
+                          <span className="text-[9px] text-slate-500 block">
+                            {lang === "ar" ? "الرافعة / البوتات" : "Lev / Bots"}
+                          </span>
+                          <span className="text-xs font-black text-indigo-400 font-sans block mt-1" dir="ltr">
+                            {algoExecutionMode === "SMART_AUTO"
+                              ? `${activeHorizonProfile.risk.recommendedLeverage}x AI`
+                              : smartRiskPilot
+                                ? `${Math.max(1, Math.floor(algoLeverage / 2))}x AI`
+                                : `${algoLeverage}x`}
+                            {activeBotsRunning > 0 ? ` • ${activeBotsRunning} Bots` : ""}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -4759,13 +5213,17 @@ The bot is active and scanning markets every 2.5s for instant reaction.
           {/* Primary Balance Card (Top) */}
           <div className="bg-slate-900 border border-emerald-500/25 rounded-xl p-4 flex flex-col gap-3 text-xs">
             <span className="font-bold text-emerald-400">
-              {apiConnection?.isConnected
+              {isLiveTrading && apiConnection?.isConnected
                 ? lang === "ar"
                   ? "الرصيد الأساسي (محفظة بينانس الآجلة):"
                   : "Primary Futures Wallet Balance:"
-                : lang === "ar"
-                  ? "الرصيد الأساسي (بانتظار ربط API):"
-                  : "Primary Balance (Link API Required):"}
+                : !isLiveTrading
+                  ? lang === "ar"
+                    ? "الرصيد التجريبي (محاكاة حية بأسعار بينانس):"
+                    : "Demo Futures Wallet (Live Binance Prices):"
+                  : lang === "ar"
+                    ? "الرصيد الأساسي (بانتظار ربط API):"
+                    : "Primary Balance (Link API Required):"}
             </span>
             <div className="bg-slate-950 p-3 rounded-lg border border-slate-850 space-y-2">
               <div className="flex items-center justify-between">
@@ -4774,7 +5232,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                 </span>
                 <span className="font-mono font-black text-emerald-400 text-sm">
                   {(
-                    (liveWalletBalance !== null
+                    (isLiveTrading && liveWalletBalance !== null
                       ? liveWalletBalance
                       : portfolio.futuresUsdt + positions.reduce((sum, p) => sum + (p.margin || 0), 0)) +
                     positions.reduce((sum, p) => sum + (p.unrealizedPnl || 0), 0)
@@ -4786,12 +5244,12 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                 </span>
               </div>
 
-              {apiConnection?.isConnected && (
+              {(isLiveTrading ? apiConnection?.isConnected : true) && (
                 <div className="flex items-center justify-between border-t border-slate-900 pt-2 text-[11px]">
                   <span className="text-slate-500">
                     {lang === "ar"
-                      ? "رصيد المحفظة الفورية (Spot)"
-                      : "Spot Wallet Balance"}
+                      ? isLiveTrading ? "رصيد المحفظة الفورية (Spot)" : "رصيد الفوري التجريبي (Spot Demo)"
+                      : isLiveTrading ? "Spot Wallet Balance" : "Demo Spot Balance"}
                   </span>
                   <span className="font-mono font-bold text-slate-300">
                     {portfolio.usdt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })} USDT
@@ -4838,7 +5296,19 @@ The bot is active and scanning markets every 2.5s for instant reaction.
               </div>
             </div>
 
-            {apiConnection?.isConnected && activeUsdtBalance === 0 && (
+            {!isLiveTrading && onResetDemoBalance && (
+              <button
+                type="button"
+                onClick={onResetDemoBalance}
+                className="w-full py-2 px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-300 text-[11px] font-bold transition cursor-pointer"
+              >
+                {lang === "ar"
+                  ? "🔄 إعادة تعيين الرصيد التجريبي إلى 500 USDT"
+                  : "🔄 Reset Demo Balance to 500 USDT"}
+              </button>
+            )}
+
+            {isLiveTrading && apiConnection?.isConnected && activeUsdtBalance === 0 && (
               <div
                 className="bg-amber-955/20 border border-amber-900/40 p-3 rounded-lg text-[10.5px] text-amber-400 leading-normal"
                 id="futures-zero-balance-alert"
@@ -4931,7 +5401,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
         <InteractiveChart lang={lang} activePair={activePair} market="futures" />
       </div>
 
-      {apiConnection?.isConnected && (
+      {isLiveTrading && apiConnection?.isConnected && (
         <div
           className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden shadow-lg mt-6"
           id="futures-open-orders-panel"
@@ -4990,6 +5460,9 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                     <th className="px-4 py-3 text-[10px] font-bold tracking-wider uppercase text-center">
                       {lang === "ar" ? "الكمية المطلوبة" : "Quantity / Value"}
                     </th>
+                    <th className="px-4 py-3 text-[10px] font-bold tracking-wider uppercase text-center">
+                      {lang === "ar" ? "التاريخ / مدة الفتح" : "Opened / Duration"}
+                    </th>
                     <th className="px-5 py-3 text-[10px] font-bold tracking-wider uppercase text-center">
                       {lang === "ar" ? "الإجراء" : "Cancellation"}
                     </th>
@@ -4998,6 +5471,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                 <tbody className="divide-y divide-slate-850/80 font-mono">
                   {openOrders.map((o) => {
                     const isBuy = o.side === "BUY";
+                    const orderTs = parseTradeTimestamp(o.time ?? o.timestamp ?? o.updateTime);
                     return (
                       <tr
                         key={o.orderId}
@@ -5025,6 +5499,18 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                         </td>
                         <td className="px-4 py-3.5 text-center text-slate-400">
                           {o.amount}
+                        </td>
+                        <td className="px-4 py-3.5 text-center">
+                          <div className="inline-flex flex-col items-center gap-0.5 text-[10px]">
+                            <span className="inline-flex items-center gap-1 text-slate-300" dir="ltr">
+                              <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                              {formatTradeDateTime(orderTs, lang)}
+                            </span>
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/50 border border-sky-500/30 text-sky-300 font-bold text-[9px]">
+                              <Clock className="w-2.5 h-2.5" />
+                              {orderTs ? `${lang === "ar" ? "مفتوح منذ:" : "Open:"} ${formatOpenDuration(orderTs, openOrdersNowMs, lang)}` : "--"}
+                            </span>
+                          </div>
                         </td>
                         <td className="px-5 py-3.5 text-center font-sans">
                           <button

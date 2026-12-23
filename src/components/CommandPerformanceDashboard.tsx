@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useState, useCallback } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -51,6 +51,16 @@ interface CommandPerformanceDashboardProps {
   onToggleLiveTrading: (nextLive: boolean) => void;
 }
 
+const CMD_PNL_INIT_DIM = { width: 520, height: 200 };
+const CMD_PNL_MARGIN = { top: 8, right: 12, left: -12, bottom: 0 };
+const CMD_AXIS_TICK = { fill: '#64748b', fontSize: 10 };
+const CMD_TOOLTIP_STYLE = {
+  backgroundColor: '#020617',
+  borderColor: '#1e293b',
+  borderRadius: '10px',
+  fontSize: '12px',
+};
+
 export default function CommandPerformanceDashboard({
   lang,
   isLiveTrading,
@@ -73,6 +83,10 @@ export default function CommandPerformanceDashboard({
   const isAr = lang === 'ar';
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [testFeedback, setTestFeedback] = useState<'ok' | 'fail' | null>(null);
+  const formatPnlTooltip = useCallback(
+    (v: any) => [`$${Number(v).toFixed(2)}`, isAr ? 'الصافي التراكمي' : 'Net P&L'],
+    [isAr],
+  );
 
   const drawdownUsdRatio = useMemo(() => {
     if (protection.maxDailyLossUsd <= 0) return 0;
@@ -278,8 +292,8 @@ export default function CommandPerformanceDashboard({
                 </span>
               </div>
             ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={metrics.equityCurve} margin={{ top: 8, right: 12, left: -12, bottom: 0 }}>
+              <ResponsiveContainer width="100%" height="100%" initialDimension={CMD_PNL_INIT_DIM}>
+                <AreaChart data={metrics.equityCurve} margin={CMD_PNL_MARGIN}>
                   <defs>
                     <linearGradient id="cmdPnlGrad" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
@@ -287,17 +301,12 @@ export default function CommandPerformanceDashboard({
                     </linearGradient>
                   </defs>
                   <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                  <XAxis dataKey="label" tick={{ fill: '#64748b', fontSize: 10 }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fill: '#64748b', fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <XAxis dataKey="label" tick={CMD_AXIS_TICK} axisLine={false} tickLine={false} />
+                  <YAxis tick={CMD_AXIS_TICK} axisLine={false} tickLine={false} />
                   <ReferenceLine y={0} stroke="#475569" strokeDasharray="3 3" />
                   <Tooltip
-                    contentStyle={{
-                      backgroundColor: '#020617',
-                      borderColor: '#1e293b',
-                      borderRadius: '10px',
-                      fontSize: '12px',
-                    }}
-                    formatter={(v: any) => [`$${Number(v).toFixed(2)}`, isAr ? 'الصافي التراكمي' : 'Net P&L']}
+                    contentStyle={CMD_TOOLTIP_STYLE}
+                    formatter={formatPnlTooltip}
                   />
                   <Area
                     type="monotone"

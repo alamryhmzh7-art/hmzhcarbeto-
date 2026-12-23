@@ -200,6 +200,7 @@ export interface TradingBot {
   minTradeAmount?: number; // minimum execution budget per trade (e.g. 0.5 USDT)
   autoRebalance?: boolean; // periodically shift capital allocation to top assets
   useAdvisorTargets?: boolean; // follow Entry/TP1-3/SL drawn by the AI Advisor
+  reservedSpotUsdt?: number; // legacy spot reservation if any (0 for futures-backed bots)
 }
 
 export interface BacktestResult {
@@ -322,4 +323,7 @@ export interface FuturesPosition {
   timestamp?: number; // Entry timestamp for hold-time logic
   partialTpExecuted?: boolean;
   exitReason?: string;
+  isAlgoBot?: boolean;
+  isLive?: boolean;
+  botId?: string;
 }
