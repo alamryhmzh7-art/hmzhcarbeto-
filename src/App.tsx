@@ -440,8 +440,7 @@ export default function App() {
 
   // Day/Night (Light/Dark) theme state
   const [theme, setTheme] = useState<"dark" | "light">(() => {
-    const saved = localStorage.getItem("almoharif_theme");
-    return saved === "light" ? "light" : "dark";
+    return "dark";
   });
 
   useEffect(() => {
@@ -4663,7 +4662,8 @@ export default function App() {
       const needsSpotSeed = !Number.isFinite(currSpotNum) || (currSpotNum <= 0 && heldSpotAssets <= 0);
       const needsFuturesSeed = !Number.isFinite(currFutNum) || (currFutNum <= 0 && !hasDemoFuturesPos);
 
-      if (forceReset || shouldBackupLive || hasLivePos) {
+      // Preserve existing demo portfolio and positions so demo state persists across mode toggles
+      if (forceReset) {
         const demoPortfolio = {
           usdt: DEMO_INITIAL_BALANCE,
           futuresUsdt: DEMO_INITIAL_BALANCE,
@@ -4676,6 +4676,7 @@ export default function App() {
         futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
         setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
         setPortfolio(demoPortfolio);
+        setFuturesPositions([]);
       } else if (needsSpotSeed || needsFuturesSeed) {
         const nextPortfolio = {
           ...currP,
@@ -4735,7 +4736,7 @@ export default function App() {
         fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
         pendingImmediateSyncRef.current = true;
         setSettingsDirtyBump((n) => n + 1);
-        activateDemoWallet({ forceReset: true, backupLive: wasLive });
+        activateDemoWallet({ forceReset: false, backupLive: wasLive });
         handleTriggerToast({
           id: `mode-demo-${Date.now()}`,
           botId: "mode-switch",
@@ -8030,7 +8031,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     if (loading && !hasWarmCachedSession) {
       const t = setTimeout(() => {
         setAuthResolveTimedOut(true);
-      }, 1000);
+      }, 250);
       return () => clearTimeout(t);
     }
   }, [loading, hasWarmCachedSession]);

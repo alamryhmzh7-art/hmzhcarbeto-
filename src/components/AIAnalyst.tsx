@@ -928,7 +928,7 @@ export default function AIAnalyst({
                     {isUser ? (
                       <p className="whitespace-pre-wrap">{msg.text}</p>
                     ) : (
-                      <div className="markdown-body prose prose-invert max-w-none text-xs text-slate-300 space-y-2 leading-relaxed">
+                      <div className="markdown-body prose prose-invert max-w-none text-xs text-slate-100 space-y-2 leading-relaxed">
                         <ReactMarkdown>{msg.text}</ReactMarkdown>
                       </div>
                     )}

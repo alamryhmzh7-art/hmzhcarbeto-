@@ -247,14 +247,23 @@ body {
 /* Markdown Analyst Content in Light Mode */
 .theme-light .markdown-body,
 .theme-light .markdown-body p,
-.theme-light .markdown-body li {
-  color: #2B3139 !important;
+.theme-light .markdown-body li,
+.theme-light .markdown-body span,
+.theme-light .markdown-body strong {
+  color: #1E2329 !important;
 }
 .theme-light .markdown-body code {
   background-color: #EAECEF !important;
   color: #1E2329 !important;
   padding: 0.1rem 0.3rem;
   border-radius: 0.25rem;
+}
+
+.theme-light [class*="bg-indigo-950"],
+.theme-light [class*="bg-slate-900"],
+.theme-light [class*="bg-slate-950"] {
+  background-color: #FFFFFF !important;
+  color: #1E2329 !important;
 }
 
 /* Charts Adjustments */
