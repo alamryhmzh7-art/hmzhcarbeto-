@@ -1268,7 +1268,7 @@ export async function handleNativeApiRequest(
           'Content-Type': 'application/json',
           Accept: 'application/json',
         };
-        const timeoutMs = pathname.startsWith('/api/gemini/') ? 18000 : 8000;
+        const timeoutMs = pathname === '/api/gemini/chart-analysis' ? 25000 : pathname.startsWith('/api/gemini/') ? 18000 : 8000;
         const remotePromise = nativeHttp(`${remoteBase}${pathname}${urlObj.search}`, {
           method,
           headers: mergedHeaders,
@@ -1810,6 +1810,8 @@ export async function handleNativeApiRequest(
         );
 
         const cards = picked.slice(0, 5).map((r, idx) => {
+          const forecastAr = r.direction === 'BEARISH' ? '📉 توقع هبوطي (Bearish)' : '📈 توقع صعودي (Bullish)';
+          const forecastEn = r.direction === 'BEARISH' ? '📉 BEARISH Forecast' : '📈 BULLISH Forecast';
           const dirTagAr = r.direction === 'BEARISH'
             ? (r.confirmed ? '🔴 ارتداد هبوطي قوي ومؤكد (SHORT)' : '🟠 ارتداد هبوطي قيد التشكّل (SHORT)')
             : (r.confirmed ? '🟢 ارتداد صعودي قوي ومؤكد (LONG)' : '🟡 ارتداد صعودي قيد التشكّل (LONG)');
@@ -1817,12 +1819,12 @@ export async function handleNativeApiRequest(
             ? (r.confirmed ? '🔴 Strong Confirmed Bearish Rejection (SHORT)' : '🟠 Developing Bearish Setup (SHORT)')
             : (r.confirmed ? '🟢 Strong Confirmed Bullish Rebound (LONG)' : '🟡 Developing Bullish Setup (LONG)');
           return lang === 'ar'
-            ? `**${idx + 1}. ${r.sym}** [${r.tf}] — ${dirTagAr}\n* **السعر:** \`$${r.plan.currentPrice}\` | **القوة:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **فوليوم:** ${r.volRatio}x\n* **الشرح والأسباب:** ${r.verdictAr} — ${r.adviceAr} (دعم: \`$${r.support}\` | مقاومة: \`$${r.resistance}\`)\n* **الدخول:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``
-            : `**${idx + 1}. ${r.sym}** [${r.tf}] — ${dirTagEn}\n* **Price:** \`$${r.plan.currentPrice}\` | **Strength:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **Vol:** ${r.volRatio}x\n* **Reasons & Analysis:** ${r.verdictEn} — ${r.adviceEn} (Support: \`$${r.support}\` | Resistance: \`$${r.resistance}\`)\n* **Entry:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``;
+            ? `**${idx + 1}. ${r.sym}** [${r.tf}] — **${forecastAr}** | ${dirTagAr}\n* **السعر:** \`$${r.plan.currentPrice}\` | **القوة:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **فوليوم:** ${r.volRatio}x\n* **الشرح والأسباب:** ${r.verdictAr} — ${r.adviceAr} (دعم: \`$${r.support}\` | مقاومة: \`$${r.resistance}\`)\n* **الدخول:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``
+            : `**${idx + 1}. ${r.sym}** [${r.tf}] — **${forecastEn}** | ${dirTagEn}\n* **Price:** \`$${r.plan.currentPrice}\` | **Strength:** **${r.strengthPct}%** | **RSI15:** ${r.rsi15.toFixed(1)} | **RSI1h:** ${r.rsi1h.toFixed(1)} | **Vol:** ${r.volRatio}x\n* **Reasons & Analysis:** ${r.verdictEn} — ${r.adviceEn} (Support: \`$${r.support}\` | Resistance: \`$${r.resistance}\`)\n* **Entry:** \`$${r.plan.entryMin} – $${r.plan.entryMax}\` | **SL:** \`$${r.plan.stopLoss.price}\` (${r.plan.stopLoss.pct}%) | **TP1/TP2/TP3:** \`$${r.plan.targets[0].price}\` / \`$${r.plan.targets[1].price}\` / \`$${r.plan.targets[2].price}\``;
         });
         const reply = lang === 'ar'
-          ? `### 🎯 أفضل ${cards.length} عملات ارتداد الآن (صعودي + هبوطي) — ${hProfile.labelAr}\n${cards.join('\n\n')}\n\n* **تنبيه:** لا تخاطر بأكثر من 2% من الرصيد والتزم بوقف الخسارة.`
-          : `### 🎯 Top ${cards.length} Bullish & Bearish Rebound Coins — ${hProfile.labelEn}\n${cards.join('\n\n')}\n\n* **Note:** Cap risk at 2% per trade and always enforce the stop-loss.`;
+          ? `### 🎯 أفضل ${cards.length} عملات بتوقع اتجاه صريح الآن (صعودي + هبوطي) — ${hProfile.labelAr}\n${cards.join('\n\n')}\n\n* **تنبيه:** لا تخاطر بأكثر من 2% من الرصيد والتزم بوقف الخسارة.`
+          : `### 🎯 Top ${cards.length} Bullish & Bearish Forecast Coins — ${hProfile.labelEn}\n${cards.join('\n\n')}\n\n* **Note:** Cap risk at 2% per trade and always enforce the stop-loss.`;
         return jsonResponse({ reply, nativeQuant: true });
       }
 
@@ -2079,9 +2081,34 @@ export async function handleNativeApiRequest(
           : 'Unconfirmed (await candle close)';
 
       const btcAr = btcTrend === 'UP' ? 'صاعد 🟢' : btcTrend === 'DOWN' ? 'هابط 🔴' : 'عرضي 🟡';
+      const forecastConfidence = Math.max(
+        55,
+        Math.min(
+          94,
+          Math.round(
+            strictlyConfirmed
+              ? Math.max(74, rebound.strengthPct || 76)
+              : 58 + Math.min(26, Math.abs(decision.score - 50) * 0.45 + (trendUp === trend1hUp ? 8 : 0))
+          )
+        )
+      );
+      const forecastLabelAr = planDir === 'LONG'
+        ? (strictlyConfirmed ? `📈 صعودي مؤكد (Bullish — ثقة ${forecastConfidence}%)` : `📈 مرجّح صعودي (Bullish Bias — ثقة ${forecastConfidence}%)`)
+        : (strictlyConfirmed ? `📉 هبوطي مؤكد (Bearish — ثقة ${forecastConfidence}%)` : `📉 مرجّح هبوطي (Bearish Bias — ثقة ${forecastConfidence}%)`);
+      const forecastLabelEn = planDir === 'LONG'
+        ? (strictlyConfirmed ? `📈 Confirmed BULLISH (${forecastConfidence}% confidence)` : `📈 BULLISH Bias (${forecastConfidence}% confidence)`)
+        : (strictlyConfirmed ? `📉 Confirmed BEARISH (${forecastConfidence}% confidence)` : `📉 BEARISH Bias (${forecastConfidence}% confidence)`);
+      const forecastReasonAr = planDir === 'LONG'
+        ? `المرجح استهداف الصعود نحو \`$${fmtP(coinPlan.targets[0].price)}\` ثم \`$${fmtP(resistance)}\` طالما السعر ثابتاً أعلى \`$${fmtP(coinPlan.stopLoss.price)}\`.`
+        : `المرجح استكمال الهبوط نحو \`$${fmtP(coinPlan.targets[0].price)}\` ثم \`$${fmtP(support)}\` طالما السعر يتداول أسفل \`$${fmtP(coinPlan.stopLoss.price)}\`.`;
+      const forecastReasonEn = planDir === 'LONG'
+        ? `Bullish trajectory favored toward \`$${fmtP(coinPlan.targets[0].price)}\` / resistance \`$${fmtP(resistance)}\` while holding above \`$${fmtP(coinPlan.stopLoss.price)}\`.`
+        : `Bearish trajectory favored toward \`$${fmtP(coinPlan.targets[0].price)}\` / support \`$${fmtP(support)}\` while capped below \`$${fmtP(coinPlan.stopLoss.price)}\`.`;
+
       const reply =
         lang === 'ar'
           ? `### 📌 ملخص المستشار الشفاف: **${targetSymbol}**
+* **توقع اتجاه السعر الصريح:** **${forecastLabelAr}** — ${forecastReasonAr}
 * **نبذة سريعة:** السعر \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% خلال 24س) — الاتجاه الآن ${trendUp && trend1hUp ? '🟢 صاعد' : !trendUp && !trend1hUp ? '🔴 هابط/تصحيحي' : '🟡 متذبذب'} | BTC: **${btcAr}**.
 * **نوع وحكم الارتداد:** **${willReboundAr}** | الحالة: **${confirmAr}**
 * **نسبة الارتداد / القوة:** **${rebound.strengthPct}%** (${rebound.directionLabelAr})
@@ -2092,6 +2119,7 @@ export async function handleNativeApiRequest(
 * **وقف الخسارة (SL):** \`$${fmtP(coinPlan.stopLoss.price)}\` (${coinPlan.stopLoss.pct}%)
 * **السبب باختصار:** RSI 15m = **${rsi15}** | RSI 1h = **${rsi1h}** | دعم \`$${fmtP(support)}\` | مقاومة \`$${fmtP(resistance)}\` | تقييم النظام: **${decision.score}/100**.${syncBanner}`
           : `### 📌 Transparent Advisor Summary: **${targetSymbol}**
+* **Explicit Price Forecast:** **${forecastLabelEn}** — ${forecastReasonEn}
 * **Quick Snapshot:** Price \`$${fmtP(price)}\` (${change24 >= 0 ? '+' : ''}${change24.toFixed(2)}% 24h) — Structure is ${trendUp && trend1hUp ? '🟢 Bullish' : !trendUp && !trend1hUp ? '🔴 Bearish' : '🟡 Mixed'} | BTC: **${btcTrend}**.
 * **Rebound Type & Verdict:** **${willReboundEn}** | Status: **${confirmEn}**
 * **Rebound Strength:** **${rebound.strengthPct}%** (${rebound.directionLabelEn})

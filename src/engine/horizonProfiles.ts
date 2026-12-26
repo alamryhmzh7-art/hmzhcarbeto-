@@ -93,10 +93,10 @@ export const HORIZON_ORDER: TradingHorizon[] = ['SHORT_TERM', 'MEDIUM_TERM', 'LO
 export const HORIZON_PROFILES: Record<TradingHorizon, HorizonProfile> = {
   SHORT_TERM: {
     id: 'SHORT_TERM',
-    labelAr: 'المدى القصير',
-    labelEn: 'Short-Term',
-    shortLabelAr: 'قصير المدى',
-    shortLabelEn: 'Short',
+    labelAr: 'فريم 5 دقائق (مضاربة سريعة)',
+    labelEn: '5-Min Scalp Horizon',
+    shortLabelAr: 'فريم 5د',
+    shortLabelEn: '5m Scalp',
     strategyNameAr: 'قنص الارتدادات والمضاربة السريعة (Scalp & Momentum)',
     strategyNameEn: 'Fast Rebound Sniper & Momentum Scalping',
     taglineAr: 'دخول دقيق على أول شمعة ارتداد أو اختراق سريع مع جني أرباح متدرج وحماية فورية للرسوم.',

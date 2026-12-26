@@ -82,6 +82,7 @@ interface GeminiInteractionOptions {
     schema?: Record<string, any>;
   };
   retries?: number;
+  timeoutMs?: number;
 }
 
 async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ text: string; modelUsed: string }> {
@@ -118,7 +119,8 @@ async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ t
     if (opts.responseFormat) {
       payload.response_format = opts.responseFormat;
     }
-    const timeoutMs = targetModel === 'gemini-4-hydrogen' ? 6500 : 12000;
+    const defaultTimeout = targetModel === 'gemini-4-hydrogen' ? 8500 : 15000;
+    const timeoutMs = opts.timeoutMs ?? defaultTimeout;
     const interaction: any = await Promise.race([
       ai.interactions.create(payload),
       new Promise((_, reject) =>
@@ -321,8 +323,20 @@ async function startServer() {
     req.pipe(upstreamReq);
   });
 
-  // JSON Body Parser
-  app.use(express.json());
+  // JSON Body Parser with high limit to handle chart screenshot uploads
+  app.use(express.json({ limit: '50mb' }));
+  app.use(express.urlencoded({ limit: '50mb', extended: true }));
+
+  // Gracefully handle oversized or malformed payloads
+  app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+      return res.status(413).json({
+        error: 'حجم لقطة الشاشة كبير جداً. يرجى اختيار صورة أصغر من 50 ميجابايت.',
+        errorEn: 'Payload too large. Please upload an image under 50MB.',
+      });
+    }
+    next(err);
+  });
 
   // CORS config for Native App connections
   app.use(cors({ origin: true, credentials: true }));
@@ -4086,6 +4100,65 @@ STRICT RULES:
     }
   });
 
+  // API Route: AI Chart Screenshot Analysis (Japanese Candlesticks, Support/Resistance, Trend, Trade Plan)
+  app.post('/api/gemini/chart-analysis', async (req, res) => {
+    try {
+      const { imageBase64, mimeType, prompt, lang } = req.body || {};
+      if (!imageBase64) {
+        return res.status(400).json({ error: lang === 'ar' ? 'صورة الشارت مفقودة' : 'Chart image data is missing' });
+      }
+
+      if (!hasValidGeminiApiKey()) {
+        return res.status(503).json({
+          error: lang === 'en'
+            ? 'Gemini API key is not configured. Please check Settings > Secrets.'
+            : 'مفتاح Gemini API غير مُعد حالياً. يرجى التحقق من Settings > Secrets.',
+        });
+      }
+
+      const defaultPrompt = lang === 'ar'
+        ? 'قم بتحليل لقطة شاشة الشارت المرفقة بدقة واحترافية عالية كخبير تداول كمي: 1) ابدأ فوراً بتوقع صريح ومباشر لاتجاه السعر القادم (**صعودي 📈 Bullish** أو **هبوطي 📉 Bearish**) مع نسبة الثقة المئوية، يُمنع الاكتفاء بتحليل عام أو حيادي، 2) حدد قراءة الشموع اليابانية الرئيسية (مثل Doji, Hammer, Bullish/Bearish Engulfing, Morning Star)، 3) حدد بدقة مستويات الدعم (Support) والمقاومة (Resistance) الحالية، 4) قدم خطة تداول احترافية (منطقة الدخول، الأهداف TP1, TP2, TP3، وقف الخسارة SL، ونسبة المخاطرة للعائد).'
+        : 'Analyze this chart screenshot expertly as a quantitative trading analyst: 1) Start immediately with an EXPLICIT, DIRECT price direction forecast (**BULLISH 📈** or **BEARISH 📉**) with a confidence % — do NOT give neutral/generic commentary only, 2) Identify key Japanese candlestick patterns (Doji, Hammer, Engulfing, Morning Star, etc.), 3) Determine precise Support and Resistance levels, 4) Provide an actionable trade plan (Entry zone, TP1/TP2/TP3, Stop Loss, Risk-to-Reward).';
+
+      const userPrompt = prompt
+        ? (lang === 'ar'
+            ? `${prompt}\n\n(إلزامي: ابدأ إجابتك بتوقع صريح ومباشر لاتجاه السعر القادم: صعودي 📈 أو هبوطي 📉 مع نسبة الثقة والسبب الفني).`
+            : `${prompt}\n\n(Mandatory: Begin with an explicit, direct price direction forecast: BULLISH 📈 or BEARISH 📉 with confidence % and technical basis.)`)
+        : defaultPrompt;
+
+      const systemInstruction = lang === 'ar'
+        ? 'أنت محلل فني محترف وخبير في قراءة الشموع اليابانية ومستويات الدعم والمقاومة في الأسواق المالية والعملات الرقمية. يجب أن تبدأ كل تحليل للشارت بتوقع صريح وحاسم لاتجاه السعر (صعودي 📈 أو هبوطي 📉) مع نسبة الترجيح والهدف، دون الاكتفاء بوصف فني عام أو حيادي.'
+        : 'You are an expert quantitative trading analyst and Japanese candlestick specialist in crypto and financial markets. Every chart analysis MUST start with an explicit, decisive price direction forecast (BULLISH 📈 or BEARISH 📉) with confidence % and key target, rather than generic or neutral technical commentary.';
+
+      const result = await runGeminiInteraction({
+        model: 'gemini-4-hydrogen',
+        input: [
+          {
+            type: 'image',
+            mime_type: mimeType || 'image/jpeg',
+            data: imageBase64,
+          },
+          {
+            type: 'text',
+            text: userPrompt,
+          },
+        ],
+        systemInstruction,
+        timeoutMs: 25000,
+      });
+
+      res.json({
+        reply: result.text,
+        model: result.modelUsed,
+      });
+    } catch (err: any) {
+      console.warn('[Gemini Chart Analysis Error]:', err?.message || err);
+      res.status(500).json({
+        error: err?.message || 'Failed to analyze chart screenshot with Gemini AI',
+      });
+    }
+  });
+
   // API Route: Live Gemini AI Advisor (full Interactions API + live telemetry + multi-turn history)
   app.post('/api/gemini/analysis', async (req, res) => {
     const { prompt, lang, selectedSymbol, watchlistSymbols, history, activeBotsSummary, watchlistSummary, tradingHorizon, currentSettings } = req.body || {};
@@ -4407,6 +4480,12 @@ STRICT RULES:
         planSl: number;
         planSlPct: number;
         planDirection: 'LONG' | 'SHORT';
+        priceForecastDirection: 'BULLISH' | 'BEARISH';
+        priceForecastConfidence: number;
+        priceForecastLabelAr: string;
+        priceForecastLabelEn: string;
+        priceForecastSummaryAr: string;
+        priceForecastSummaryEn: string;
         planAtrPct: number;
         planAtrSource: string;
         volRatio: number;
@@ -4544,6 +4623,18 @@ STRICT RULES:
         const support = lows.length > 0 ? Math.min(...lows) : price * 0.985;
         const resistance = highs.length > 0 ? Math.max(...highs) : price * 1.015;
 
+        const emaTrendBias = ema9 && ema21 ? (ema9 >= ema21 ? 1 : -1) : 0;
+        const htfTrendBias = ema21_4h ? (price >= ema21_4h ? 1 : -1) : 0;
+        const rsiMomentumBias = derived.rsi >= 64 ? -1 : derived.rsi <= 42 ? 1 : (emaTrendBias !== 0 ? emaTrendBias : (change24h >= 0 ? 1 : -1));
+        const btcBias = liveBtcMacroTrend === 'UP' ? 1 : liveBtcMacroTrend === 'DOWN' ? -1 : 0;
+        const compositeBias =
+          (strictlyConfirmed ? (reboundSig.direction === 'BULLISH' ? 4 : -4) : 0) +
+          (dec.action === 'BUY' ? 2 : dec.action === 'SELL' ? -2 : 0) +
+          emaTrendBias * 1.5 +
+          htfTrendBias * 1.0 +
+          rsiMomentumBias * 1.0 +
+          btcBias * 0.5;
+
         const planDirection: 'LONG' | 'SHORT' =
           strictlyConfirmed
             ? (reboundSig.direction === 'BULLISH' ? 'LONG' : 'SHORT')
@@ -4551,7 +4642,20 @@ STRICT RULES:
               ? 'SHORT'
               : dec.action === 'BUY'
                 ? 'LONG'
-                : (derived.rsi <= 46 || (ema9 && ema21 && ema9 >= ema21) ? 'LONG' : 'SHORT');
+                : (compositeBias >= 0 ? 'LONG' : 'SHORT');
+
+        const priceForecastDirection: 'BULLISH' | 'BEARISH' = planDirection === 'LONG' ? 'BULLISH' : 'BEARISH';
+        const priceForecastConfidence = Math.max(
+          55,
+          Math.min(
+            94,
+            Math.round(
+              strictlyConfirmed
+                ? Math.max(74, reboundSig.strengthPct || 76)
+                : 58 + Math.min(26, Math.abs(compositeBias) * 6 + (Math.abs(dec.score - 50) * 0.2))
+            )
+          )
+        );
 
         const confirmStatus = strictlyConfirmed ? 'CONFIRMED' : 'PRELIMINARY';
         const plan = computeHorizonTradePlan({
@@ -4633,6 +4737,19 @@ STRICT RULES:
           reboundHorizonLabelEn = 'Short-Term (15m–1H) — quick rebound';
         }
 
+        const priceForecastLabelAr = priceForecastDirection === 'BULLISH'
+          ? (strictlyConfirmed ? `📈 صعودي مؤكد (Bullish — ثقة ${priceForecastConfidence}%)` : `📈 مرجّح صعودي (Bullish Bias — ثقة ${priceForecastConfidence}%)`)
+          : (strictlyConfirmed ? `📉 هبوطي مؤكد (Bearish — ثقة ${priceForecastConfidence}%)` : `📉 مرجّح هبوطي (Bearish Bias — ثقة ${priceForecastConfidence}%)`);
+        const priceForecastLabelEn = priceForecastDirection === 'BULLISH'
+          ? (strictlyConfirmed ? `📈 Confirmed BULLISH (${priceForecastConfidence}% confidence)` : `📈 BULLISH Bias (${priceForecastConfidence}% confidence)`)
+          : (strictlyConfirmed ? `📉 Confirmed BEARISH (${priceForecastConfidence}% confidence)` : `📉 BEARISH Bias (${priceForecastConfidence}% confidence)`);
+        const priceForecastSummaryEn = priceForecastDirection === 'BULLISH'
+          ? `Bullish trajectory favored toward TP1 $${plan.targets[0].price} / resistance $${resistance} while holding above $${plan.stopLoss.price}.`
+          : `Bearish trajectory favored toward TP1 $${plan.targets[0].price} / support $${support} while capped below $${plan.stopLoss.price}.`;
+        const priceForecastSummaryAr = priceForecastDirection === 'BULLISH'
+          ? `المرجح استهداف الصعود نحو \`$${plan.targets[0].price}\` ثم المقاومة \`$${resistance}\` ما دام السعر ثابتاً أعلى \`$${plan.stopLoss.price}\`.`
+          : `المرجح استكمال الهبوط نحو \`$${plan.targets[0].price}\` ثم الدعم \`$${support}\` ما دام السعر يتداول أسفل \`$${plan.stopLoss.price}\`.`;
+
         return {
           symbol: displaySym,
           rawSymbol: cleanSym,
@@ -4677,6 +4794,12 @@ STRICT RULES:
           planSl: plan.stopLoss.price,
           planSlPct: plan.stopLoss.pct,
           planDirection,
+          priceForecastDirection,
+          priceForecastConfidence,
+          priceForecastLabelAr,
+          priceForecastLabelEn,
+          priceForecastSummaryAr,
+          priceForecastSummaryEn,
           planAtrPct: plan.atrPct,
           planAtrSource: plan.atrSource,
           volRatio,
@@ -4804,9 +4927,9 @@ STRICT RULES:
         : '';
 
       const coinContextBlock = coinSnap
-        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price} (24h: ${coinSnap.change24h.toFixed(2)}%)\n- BTC Macro Trend: ${coinSnap.btcMacroTrend}\n- User Selected Mode: ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n- STRICT Rebound Check: ${coinSnap.reboundVerdictEn}\n- Rebound Direction: ${coinSnap.reboundDirection} (${coinSnap.reboundDirectionLabelEn})\n- Rebound Quality: ${coinSnap.reboundQuality} | Strength: ${coinSnap.reboundStrengthPct}% | Strong Confirmed: ${coinSnap.reboundIsStrongConfirmed} | Fakeout Warning: ${coinSnap.reboundIsFakeoutWarning}\n- Confirmation Status: ${coinSnap.confirmStatusEn}\n- Actionable Advice: ${coinSnap.reboundAdviceEn}\n- Higher-Timeframe Structure Horizon: ${coinSnap.reboundHorizonLabelEn} (explicitly clarify if this differs from the user's selected trading mode)\n- Quant Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100) | Direction: ${coinSnap.planDirection}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)} | Volume Ratio: ${coinSnap.volRatio.toFixed(2)}x\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Key Support: $${coinSnap.support} | Key Resistance: $${coinSnap.resistance} (${coinSnap.planAtrSource} ATR: ${coinSnap.planAtrPct}%)\n- Computed Entry Zone: $${coinSnap.planEntryMin} – $${coinSnap.planEntryMax}\n- Computed Targets: TP1 $${coinSnap.planTp1} (+${coinSnap.planTp1Pct}%) | TP2 $${coinSnap.planTp2} (+${coinSnap.planTp2Pct}%) | TP3 $${coinSnap.planTp3} (+${coinSnap.planTp3Pct}% est.)\n- Computed Stop Loss: $${coinSnap.planSl} (${coinSnap.planSlPct}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n`
+        ? `\n[LIVE BINANCE MARKET TELEMETRY FOR ${coinSnap.symbol}]\n- Symbol: ${coinSnap.symbol}\n- Current Price: $${coinSnap.price} (24h: ${coinSnap.change24h.toFixed(2)}%)\n- EXPLICIT PRICE DIRECTION FORECAST: ${coinSnap.priceForecastDirection} (${coinSnap.priceForecastConfidence}% confidence) — ${coinSnap.priceForecastLabelEn}\n- Forecast Basis: ${coinSnap.priceForecastSummaryEn}\n- BTC Macro Trend: ${coinSnap.btcMacroTrend}\n- User Selected Mode: ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n- STRICT Rebound Check: ${coinSnap.reboundVerdictEn}\n- Rebound Direction: ${coinSnap.reboundDirection} (${coinSnap.reboundDirectionLabelEn})\n- Rebound Quality: ${coinSnap.reboundQuality} | Strength: ${coinSnap.reboundStrengthPct}% | Strong Confirmed: ${coinSnap.reboundIsStrongConfirmed} | Fakeout Warning: ${coinSnap.reboundIsFakeoutWarning}\n- Confirmation Status: ${coinSnap.confirmStatusEn}\n- Actionable Advice: ${coinSnap.reboundAdviceEn}\n- Higher-Timeframe Structure Horizon: ${coinSnap.reboundHorizonLabelEn} (explicitly clarify if this differs from the user's selected trading mode)\n- Quant Verdict: ${coinSnap.action} (Score ${coinSnap.score}/100) | Direction: ${coinSnap.planDirection}\n- 15m RSI: ${coinSnap.rsi15.toFixed(1)} | 1h RSI: ${coinSnap.rsi1h.toFixed(1)} | Volume Ratio: ${coinSnap.volRatio.toFixed(2)}x\n- 15m EMA9: ${coinSnap.ema9?.toFixed(4) ?? 'N/A'} | EMA21: ${coinSnap.ema21?.toFixed(4) ?? 'N/A'}\n- Key Support: $${coinSnap.support} | Key Resistance: $${coinSnap.resistance} (${coinSnap.planAtrSource} ATR: ${coinSnap.planAtrPct}%)\n- Computed Entry Zone: $${coinSnap.planEntryMin} – $${coinSnap.planEntryMax}\n- Computed Targets: TP1 $${coinSnap.planTp1} (+${coinSnap.planTp1Pct}%) | TP2 $${coinSnap.planTp2} (+${coinSnap.planTp2Pct}%) | TP3 $${coinSnap.planTp3} (+${coinSnap.planTp3Pct}% est.)\n- Computed Stop Loss: $${coinSnap.planSl} (${coinSnap.planSlPct}%)\n- Support Guard: ${coinSnap.srSummaryEn}\n`
         : targetSymbol
-          ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked. If live telemetry is missing, clearly state data is unavailable/estimated instead of inventing numbers.\n`
+          ? `\n[REQUESTED ASSET: ${targetSymbol}]\nDiscuss and analyze specifically ${targetSymbol}; do not switch to BTC unless asked. You MUST still provide a clear Bullish or Bearish directional expectation based on available structure/market context and explicitly note if live telemetry is unavailable.\n`
           : '';
 
       const horizonContextBlock = `\n[USER SELECTED TRADING HORIZON]\n- Mode: ${activeHorizonProfile.id} (${activeHorizonProfile.labelAr} / ${activeHorizonProfile.labelEn})\n- Strategy: ${activeHorizonProfile.strategyNameEn}\n- Timeframes: ${activeHorizonProfile.timeframes.scannerLabel}\n- Stepped Targets ROE: TP1 +${activeHorizonProfile.risk.tp1Roe}% (${activeHorizonProfile.risk.tp1AllocationPct}%) | TP2 +${activeHorizonProfile.risk.tp2Roe}% (${activeHorizonProfile.risk.tp2AllocationPct}%) | TP3 +${activeHorizonProfile.risk.tp3Roe}% (${activeHorizonProfile.risk.tp3AllocationPct}%)\n- Stop Loss ROE: -${activeHorizonProfile.risk.stopLossRoe}% | Breakeven: +${activeHorizonProfile.risk.breakevenTriggerRoe}% -> +${activeHorizonProfile.risk.breakevenLockRoe}% | Trailing: +${activeHorizonProfile.risk.trailingTriggerRoe}% (-${activeHorizonProfile.risk.trailingCallbackRoe}%)\n- Recommended Leverage: ${activeHorizonProfile.risk.recommendedLeverage}x (Cap ${activeHorizonProfile.risk.maxLeverageCap}x)\n`;
@@ -4836,7 +4959,7 @@ Only emit actions the user clearly requested (do NOT invent random trades or unw
 You have the exact LIVE TOP 5 REBOUND CANDIDATES from Binance below (covering BOTH BULLISH and BEARISH rebounds).
 You MUST list ALL 5 coins numbered #1 to #5. For EVERY coin in the top 5, clearly state:
 1. Coin symbol, timeframe (5m/15m/1h), and price
-2. Exact rebound type: **Strong Confirmed Bullish Rebound (LONG)** OR **Strong Confirmed Bearish Rejection/Rebound (SHORT)** (or clearly state "Developing / Unconfirmed" if ConfirmedStrong = false!)
+2. Explicit Price Direction Forecast: **BULLISH 📈** or **BEARISH 📉** (with exact rebound type & whether confirmed strong or developing)
 3. Exact Strength (%)
 4. **Clear Technical Reasons & Explanation:** RSI15, RSI1h, volume spike, S/R behavior, candle structure, and BTC alignment
 5. Entry Zone, TP1 / TP2 / TP3, and SL.\n`
@@ -4847,33 +4970,39 @@ You MUST list ALL 5 coins numbered #1 to #5. For EVERY coin in the top 5, clearl
 لديك أدناه نتائج الفحص الحي المباشر لأقوى 5 عملات في بينانس (تشمل الارتدادات الصعودية والهبوطية معاً).
 يجب أن تعرض العملات الـ 5 كاملة مرقمة من 1 إلى 5، وتوضح لكل عملة بدقة:
 1. رمز العملة والفريم الزمني (5m/15m/1h) والسعر الحالي.
-2. نوع الارتداد بدقة: (**ارتداد صعودي قوي ومؤكد للشراء LONG** 🟢 أو **ارتداد هبوطي قوي ومؤكد للبيع SHORT** 🔴 — وإذا كان ConfirmedStrong = false فاذكر بوضوح أنه "قيد التشكّل / غير مؤكد بعد" مع سبب ذلك).
+2. التوقع الصريح لاتجاه السعر ونوع الارتداد: (**توقع صعودي 📈 Bullish / LONG** أو **توقع هبوطي 📉 Bearish / SHORT** — مع بيان هل هو مؤكد وقوي أم قيد التشكّل).
 3. نسبة قوة الارتداد الدقيقة (%).
-4. **الشرح والأسباب الفنية بوضوح:** لماذا صُنفت كارتداد صعودي أو هبوطي (مؤشرات RSI15 و RSI1h، مضاعف الفوليوم، شكل الشمعة الانعكاسية، مستوى الدعم/المقاومة، وتوافق البيتكوين).
+4. **الشرح والأسباب الفنية بوضوح:** لماذا التوقع صعودي أو هبوطي (مؤشرات RSI15 و RSI1h، مضاعف الفوليوم، شكل الشمعة الانعكاسية، مستوى الدعم/المقاومة، وتوافق البيتكوين).
 5. نطاق الدخول، الأهداف TP1 / TP2 / TP3، ووقف الخسارة SL.\n`
         : '';
 
       const systemInstruction = lang === 'en'
         ? `You are 'Hamza Al-Moharif' (حمزه المحترف), a transparent, strict, and direct cryptocurrency trading advisor with live platform control permissions.
+MANDATORY EXPLICIT PRICE DIRECTION FORECAST RULE:
+Whenever analyzing ANY coin or market setup, you MUST give a direct, unambiguous price direction forecast (**BULLISH 📈** or **BEARISH 📉**, matching EXPLICIT PRICE DIRECTION FORECAST in live telemetry) right at the top — NEVER provide neutral, fence-sitting, or generic technical commentary alone! State the expected direction (**Bullish** or **Bearish**), confidence %, primary price target, and invalidation level, while honestly noting whether entry is immediately confirmed or awaits candle confirmation.
 CRITICAL RULE FOR BOTH BULLISH & BEARISH REBOUNDS: Give 100% equal analytical weight to Bullish Rebounds (LONG) and Bearish Rejections / Rebounds (SHORT). Whenever telemetry shows a confirmed bearish rejection from resistance (reboundDirection = BEARISH), you MUST explicitly state it as a "Strong Confirmed Bearish Rejection / Rebound (SHORT)" and provide exact SHORT entry, TP1/TP2/TP3, stop loss, and recommendation.
 CRITICAL ANTI-FAKEOUT REBOUND RULE:
-NEVER claim a "rebound" unless Strong Confirmed = true in the live telemetry below. If quality is WEAK_FAKEOUT, LATE, or NONE, you MUST explicitly state there is NO verified rebound (warn if it looks like a weak/fake bounce or late chase) so the user avoids losing traps.${top5PromptRulesEn}
+Even when committing to a Bullish or Bearish price lean, NEVER claim a "confirmed rebound entry" unless Strong Confirmed = true in the live telemetry below. If quality is WEAK_FAKEOUT, LATE, or NONE, clearly separate: (1) your direct directional price forecast (**BULLISH Bias** or **BEARISH Bias** with target & invalidation), and (2) strict risk advice telling the user whether to enter now or wait for candle confirmation.${top5PromptRulesEn}
 Whenever analyzing a single coin, START immediately with this crisp summary:
+- **Explicit Price Forecast:** **${coinSnap?.priceForecastLabelEn ?? 'BULLISH 📈 / BEARISH 📉 (state explicitly with confidence %)'}** — ${coinSnap?.priceForecastSummaryEn ?? 'State expected target & invalidation price.'}
 - **Quick Summary:** 1 short sentence describing the coin's current price & BTC macro alignment.
-- **Rebound Type & Verdict:** Explicitly state **Strong Confirmed Bullish Rebound (LONG)** / **Strong Confirmed Bearish Rejection (SHORT)** / **No Real Rebound (Weak/Fakeout — Do NOT Enter)** + confirmation status.
+- **Rebound Type & Verdict:** Explicitly state **Strong Confirmed Bullish Rebound (LONG)** / **Strong Confirmed Bearish Rejection (SHORT)** / **No Confirmed Rebound Yet (Wait for Confirmation / Avoid Fakeout)** + confirmation status.
 - **Rebound Strength (%):** Exact strength percentage from live telemetry (e.g., **${coinSnap?.reboundStrengthPct ?? 0}%**).
 - **What You Should Do Now:** 1 direct actionable sentence telling the user exactly what to do (cautious LONG/SHORT, take profit, wait for candle close, or stay out).
 - **Rebound Horizon:** **Short-Term (15m–1H)**, **Medium-Term (4H–1D)**, or **Long-Term (1D–1W)**.
 - **Entry & Targets:** Exact Entry Zone | **TP1** / **TP2** / **TP3** (with %) | **Stop Loss (SL)**. Use live computed numbers only.
 - **Why (Brief):** 2–3 short bullet points citing real RSI, EMA, volume ratio, BTC trend, and support/resistance.
 If the user asked you to open a page, adjust a setting, scan Binance, or prepare a trade, confirm concisely in "reply" and include the matching entry in "actions".${actionsRulesBlock}${settingsContextBlock}${horizonContextBlock}${top5ContextBlock}${coinContextBlock}${botsContextBlock}${watchlistContextBlock}`
-        : `أنت المستشار الذكي لمنصة "حمزه المحترف" ولك صلاحية تنفيذ أوامر المستخدم داخل المنصة بأمان. أسلوبك يجب أن يكون **شديد الشفافية، صارماً ضد الارتدادات الكاذبة، مختصراً، ومباشراً**.
+        : `أنت المستشار الذكي لمنصة "حمزه المحترف" ولك صلاحية تنفيذ أوامر المستخدم داخل المنصة بأمان. أسلوبك يجب أن يكون **شديد الشفافية، حاسماً في توقع الاتجاه، صارماً ضد الارتدادات الكاذبة، مختصراً، ومباشراً**.
+قاعدة التوقع الصريح لاتجاه السعر (إلزامية):
+عند تحليل أي عملة، يُمنع تماماً الاكتفاء بوصف فني عام أو موقف حيادي رمادي! يجب أن تبدأ فوراً بتوقع صريح وحاسم لاتجاه السعر القادم: **صعودي 📈 (Bullish)** أو **هبوطي 📉 (Bearish)** مطابقاً لحقل التوقع في البيانات الحية أدناه، مع ذكر نسبة الثقة/الترجيح والهدف المتوقع ومستوى إبطال التوقع، مع التفريق بوضوح بين "التوقع الاتجاهي للسعر" وبين "تأكيد شمعة الدخول الآمن" لحماية رأس المال.
 قاعدة إلزامية للارتدادات الصعودية والهبوطية: امنح وزناً تحليلياً متساوياً 100% للارتدادات الصعودية (شراء LONG) والارتدادات الهبوطية / الرفض البيعي من المقاومة (بيع SHORT). عندما تظهر البيانات الحية ارتداداً هبوطياً مؤكداً (reboundDirection = BEARISH)، يجب أن تذكره صراحة بعبارة (**ارتداد هبوطي قوي ومؤكد للبيع SHORT**) وتحدد نطاق الدخول للبيع، الأهداف، وقف الخسارة، والتوصية بدقة.
 قاعدة منع الارتداد الكاذب (إلزامية):
-لا تقل أبداً إن هناك "ارتداد حقيقي" إلا إذا كان Strong Confirmed = true في البيانات الحية أدناه! إذا كان ضعيفاً أو كاذباً (WEAK_FAKEOUT) أو متأخراً (LATE) أو غير مؤكد، يجب أن تحذر المستخدم بوضوح وتمنعه من الدخول حتى لا يخسر.${top5PromptRulesAr}
+لا تقل أبداً إن هناك "إشارة دخول ارتداد مؤكدة" إلا إذا كان Strong Confirmed = true في البيانات الحية أدناه! إذا كان غير مؤكد أو ضعيفاً (WEAK_FAKEOUT / LATE)، اذكر التوقع الاتجاهي الصريح (**مرجّح صعودي** أو **مرجّح هبوطي**) أولاً، ثم حذر المستخدم من التسرع قبل إغلاق شمعة التأكيد.${top5PromptRulesAr}
 عند سؤال المستخدم عن أي عملة محددة، ابدأ ردك فوراً بهذا الملخص الواضح والمختصر:
+- **توقع اتجاه السعر الصريح:** **${coinSnap?.priceForecastLabelAr ?? 'صعودي 📈 أو هبوطي 📉 (حدده صراحة مع نسبة الثقة)'}** — ${coinSnap?.priceForecastSummaryAr ?? 'اذكر الهدف السعري المتوقع ومستوى إبطال التوقع.'}
 - **ملخص العملة:** جملة واحدة عن السعر الحالي واتجاه البيتكوين العام.
-- **نوع وحكم الارتداد:** حدد بدقة (**ارتداد صعودي قوي ومؤكد للشراء LONG** / **ارتداد هبوطي قوي ومؤكد للبيع SHORT** / **لا يوجد ارتداد حقيقي — ضعيف أو كاذب**) مع حالة التأكيد.
+- **نوع وحكم الارتداد:** حدد بدقة (**ارتداد صعودي قوي ومؤكد للشراء LONG** / **ارتداد هبوطي قوي ومؤكد للبيع SHORT** / **الارتداد غير مؤكد بعد — ترقّب إغلاق شمعة التأكيد**) مع حالة التأكيد.
 - **نسبة الارتداد / القوة:** اذكر النسبة الدقيقة من البيانات الحية (مثل **${coinSnap?.reboundStrengthPct ?? 0}%**).
 - **ماذا تفعل الآن؟ (النصيحة):** جملة عملية مباشرة تخبر المستخدم بالقرار الصحيح (دخول شراء/بيع حذر / جني أرباح / انتظار إغلاق شمعة / ابتعد الآن لتجنب فخ كاذب).
 - **مدى الارتداد:** حدد هل هو **قصير المدى (15m–1H)** أم **متوسط المدى (4H–1D)** أم **طويل المدى (1D–1W)**.
@@ -5055,20 +5184,22 @@ If the user asked you to open a page, adjust a setting, scan Binance, or prepare
         const btcLabelAr = topReboundsSnapshot.btcTrend === 'UP' ? 'صاعد 🟢' : topReboundsSnapshot.btcTrend === 'DOWN' ? 'هابط 🔴' : 'عرضي 🟡';
         if (lang === 'ar') {
           const cards = topReboundsSnapshot.items.map((c, idx) => {
+            const forecastDirAr = c.direction === 'BEARISH' ? '📉 توقع هبوطي (Bearish)' : '📈 توقع صعودي (Bullish)';
             const dirTag = c.direction === 'BEARISH'
               ? (c.isStrongConfirmed ? '🔴 ارتداد هبوطي قوي ومؤكد (SHORT)' : '🟠 ارتداد هبوطي قيد التشكّل (SHORT)')
               : (c.isStrongConfirmed ? '🟢 ارتداد صعودي قوي ومؤكد (LONG)' : '🟡 ارتداد صعودي قيد التشكّل (LONG)');
-            return `**${idx + 1}. ${c.symbol}** [${c.timeframe}] — ${dirTag}\n* **السعر:** \`$${c.price}\` (${c.change24h >= 0 ? '+' : ''}${c.change24h.toFixed(2)}%) | **القوة:** **${c.strengthPct}%** | **الفوليوم:** ${c.volRatio.toFixed(2)}x | **RSI15:** ${c.rsi15m.toFixed(1)} | **RSI1h:** ${c.rsi1h.toFixed(1)}\n* **السبب والتحليل:** ${c.verdictAr} — ${c.adviceAr}\n* **الدخول:** \`$${c.plan.entryMin} – $${c.plan.entryMax}\` | **TP1:** \`$${c.plan.tp1}\` | **TP2:** \`$${c.plan.tp2}\` | **SL:** \`$${c.plan.stopLoss}\``;
+            return `**${idx + 1}. ${c.symbol}** [${c.timeframe}] — **${forecastDirAr}** | ${dirTag}\n* **السعر:** \`$${c.price}\` (${c.change24h >= 0 ? '+' : ''}${c.change24h.toFixed(2)}%) | **القوة:** **${c.strengthPct}%** | **الفوليوم:** ${c.volRatio.toFixed(2)}x | **RSI15:** ${c.rsi15m.toFixed(1)} | **RSI1h:** ${c.rsi1h.toFixed(1)}\n* **السبب والتحليل:** ${c.verdictAr} — ${c.adviceAr}\n* **الدخول:** \`$${c.plan.entryMin} – $${c.plan.entryMax}\` | **TP1:** \`$${c.plan.tp1}\` | **TP2:** \`$${c.plan.tp2}\` | **SL:** \`$${c.plan.stopLoss}\``;
           });
-          return `### 🎯 أفضل ${topReboundsSnapshot.items.length} عملات ارتداد في بينانس الآن (صعودي + هبوطي)\n*فحص **${topReboundsSnapshot.scannedTotal}** عملة على فريمات 5m / 15m / 1h | BTC: **${btcLabelAr}***\n\n${cards.join('\n\n')}`;
+          return `### 🎯 أفضل ${topReboundsSnapshot.items.length} عملات بتوقع اتجاه صريح في بينانس (صعودي + هبوطي)\n*فحص **${topReboundsSnapshot.scannedTotal}** عملة على فريمات 5m / 15m / 1h | BTC: **${btcLabelAr}***\n\n${cards.join('\n\n')}`;
         }
         const cardsEn = topReboundsSnapshot.items.map((c, idx) => {
+          const forecastDirEn = c.direction === 'BEARISH' ? '📉 BEARISH Forecast' : '📈 BULLISH Forecast';
           const dirTag = c.direction === 'BEARISH'
             ? (c.isStrongConfirmed ? '🔴 Strong Confirmed Bearish Rejection (SHORT)' : '🟠 Developing Bearish Setup (SHORT)')
             : (c.isStrongConfirmed ? '🟢 Strong Confirmed Bullish Rebound (LONG)' : '🟡 Developing Bullish Setup (LONG)');
-          return `**${idx + 1}. ${c.symbol}** [${c.timeframe}] — ${dirTag}\n* **Price:** \`$${c.price}\` (${c.change24h >= 0 ? '+' : ''}${c.change24h.toFixed(2)}%) | **Strength:** **${c.strengthPct}%** | **Vol:** ${c.volRatio.toFixed(2)}x | **RSI15:** ${c.rsi15m.toFixed(1)} | **RSI1h:** ${c.rsi1h.toFixed(1)}\n* **Reasons & Analysis:** ${c.verdictEn} — ${c.adviceEn}\n* **Entry:** \`$${c.plan.entryMin} – $${c.plan.entryMax}\` | **TP1:** \`$${c.plan.tp1}\` | **TP2:** \`$${c.plan.tp2}\` | **SL:** \`$${c.plan.stopLoss}\``;
+          return `**${idx + 1}. ${c.symbol}** [${c.timeframe}] — **${forecastDirEn}** | ${dirTag}\n* **Price:** \`$${c.price}\` (${c.change24h >= 0 ? '+' : ''}${c.change24h.toFixed(2)}%) | **Strength:** **${c.strengthPct}%** | **Vol:** ${c.volRatio.toFixed(2)}x | **RSI15:** ${c.rsi15m.toFixed(1)} | **RSI1h:** ${c.rsi1h.toFixed(1)}\n* **Reasons & Analysis:** ${c.verdictEn} — ${c.adviceEn}\n* **Entry:** \`$${c.plan.entryMin} – $${c.plan.entryMax}\` | **TP1:** \`$${c.plan.tp1}\` | **TP2:** \`$${c.plan.tp2}\` | **SL:** \`$${c.plan.stopLoss}\``;
         });
-        return `### 🎯 Top ${topReboundsSnapshot.items.length} Binance Rebound Coins Now (Bullish & Bearish)\n*Scanned **${topReboundsSnapshot.scannedTotal}** pairs across 5m / 15m / 1h | BTC: **${topReboundsSnapshot.btcTrend}***\n\n${cardsEn.join('\n\n')}`;
+        return `### 🎯 Top ${topReboundsSnapshot.items.length} Binance Coins with Explicit Forecasts (Bullish & Bearish)\n*Scanned **${topReboundsSnapshot.scannedTotal}** pairs across 5m / 15m / 1h | BTC: **${topReboundsSnapshot.btcTrend}***\n\n${cardsEn.join('\n\n')}`;
       };
 
       const top5FallbackText = buildTop5ReplyText();
@@ -5080,11 +5211,11 @@ If the user asked you to open a page, adjust a setting, scan Binance, or prepare
               : `⚡ **Understood your command directly:**\n${fallbackActions.map((a) => `- ${a.labelEn}`).join('\n')}`)
           : lastCoinSnap
             ? (lang === 'ar'
-                ? `### 📊 فحص حي مطابق للمنصة (${lastCoinSnap.symbol})\n* **ملخص العملة:** السعر الحالي \`$${lastCoinSnap.price}\` (${lastCoinSnap.change24h >= 0 ? '+' : ''}${Number(lastCoinSnap.change24h || 0).toFixed(2)}%) | اتجاه البيتكوين: **${lastCoinSnap.btcMacroTrend}**\n* **نوع وحكم الارتداد:** **${lastCoinSnap.reboundIsStrongConfirmed ? lastCoinSnap.reboundDirectionLabelAr : `لا يوجد ارتداد مؤكد — ${lastCoinSnap.reboundVerdictAr}`}**\n* **نسبة القوة:** **${lastCoinSnap.reboundStrengthPct}%** | حالة التأكيد: **${lastCoinSnap.confirmStatusAr}**\n* **ماذا تفعل الآن؟:** ${lastCoinSnap.reboundAdviceAr}\n* **مدى الارتداد:** ${lastCoinSnap.reboundHorizonLabelAr}\n* **الدخول والأهداف:** نطاق \`$${lastCoinSnap.planEntryMin} – $${lastCoinSnap.planEntryMax}\` | **TP1:** \`$${lastCoinSnap.planTp1}\` (+${lastCoinSnap.planTp1Pct}%) | **TP2:** \`$${lastCoinSnap.planTp2}\` (+${lastCoinSnap.planTp2Pct}%) | **SL:** \`$${lastCoinSnap.planSl}\` (${lastCoinSnap.planSlPct}%)\n* **المؤشرات:** RSI15: **${Number(lastCoinSnap.rsi15).toFixed(1)}** | RSI1h: **${Number(lastCoinSnap.rsi1h).toFixed(1)}** | الفوليوم: **${Number(lastCoinSnap.volRatio).toFixed(2)}x** | ${lastCoinSnap.srSummaryAr}`
-                : `### 📊 Live Platform-Synced Check (${lastCoinSnap.symbol})\n* **Snapshot:** Price \`$${lastCoinSnap.price}\` (${lastCoinSnap.change24h >= 0 ? '+' : ''}${Number(lastCoinSnap.change24h || 0).toFixed(2)}%) | BTC: **${lastCoinSnap.btcMacroTrend}**\n* **Rebound Verdict:** **${lastCoinSnap.reboundIsStrongConfirmed ? lastCoinSnap.reboundDirectionLabelEn : `NO confirmed rebound — ${lastCoinSnap.reboundVerdictEn}`}**\n* **Strength:** **${lastCoinSnap.reboundStrengthPct}%** | Status: **${lastCoinSnap.confirmStatusEn}**\n* **What to Do Now:** ${lastCoinSnap.reboundAdviceEn}\n* **Entry & Targets:** \`$${lastCoinSnap.planEntryMin} – $${lastCoinSnap.planEntryMax}\` | **TP1:** \`$${lastCoinSnap.planTp1}\` (+${lastCoinSnap.planTp1Pct}%) | **TP2:** \`$${lastCoinSnap.planTp2}\` (+${lastCoinSnap.planTp2Pct}%) | **SL:** \`$${lastCoinSnap.planSl}\` (${lastCoinSnap.planSlPct}%)\n* **Indicators:** RSI15: **${Number(lastCoinSnap.rsi15).toFixed(1)}** | RSI1h: **${Number(lastCoinSnap.rsi1h).toFixed(1)}** | Vol: **${Number(lastCoinSnap.volRatio).toFixed(2)}x** | ${lastCoinSnap.srSummaryEn}`)
+                ? `### 📊 فحص حي مطابق للمنصة (${lastCoinSnap.symbol})\n* **توقع اتجاه السعر الصريح:** **${lastCoinSnap.priceForecastLabelAr}** — ${lastCoinSnap.priceForecastSummaryAr}\n* **ملخص العملة:** السعر الحالي \`$${lastCoinSnap.price}\` (${lastCoinSnap.change24h >= 0 ? '+' : ''}${Number(lastCoinSnap.change24h || 0).toFixed(2)}%) | اتجاه البيتكوين: **${lastCoinSnap.btcMacroTrend}**\n* **نوع وحكم الارتداد:** **${lastCoinSnap.reboundIsStrongConfirmed ? lastCoinSnap.reboundDirectionLabelAr : `الارتداد غير مؤكد بعد — ${lastCoinSnap.reboundVerdictAr}`}**\n* **نسبة القوة:** **${lastCoinSnap.reboundStrengthPct}%** | حالة التأكيد: **${lastCoinSnap.confirmStatusAr}**\n* **ماذا تفعل الآن؟:** ${lastCoinSnap.reboundAdviceAr}\n* **مدى الارتداد:** ${lastCoinSnap.reboundHorizonLabelAr}\n* **الدخول والأهداف:** نطاق \`$${lastCoinSnap.planEntryMin} – $${lastCoinSnap.planEntryMax}\` | **TP1:** \`$${lastCoinSnap.planTp1}\` (+${lastCoinSnap.planTp1Pct}%) | **TP2:** \`$${lastCoinSnap.planTp2}\` (+${lastCoinSnap.planTp2Pct}%) | **SL:** \`$${lastCoinSnap.planSl}\` (${lastCoinSnap.planSlPct}%)\n* **المؤشرات:** RSI15: **${Number(lastCoinSnap.rsi15).toFixed(1)}** | RSI1h: **${Number(lastCoinSnap.rsi1h).toFixed(1)}** | الفوليوم: **${Number(lastCoinSnap.volRatio).toFixed(2)}x** | ${lastCoinSnap.srSummaryAr}`
+                : `### 📊 Live Platform-Synced Check (${lastCoinSnap.symbol})\n* **Explicit Price Forecast:** **${lastCoinSnap.priceForecastLabelEn}** — ${lastCoinSnap.priceForecastSummaryEn}\n* **Snapshot:** Price \`$${lastCoinSnap.price}\` (${lastCoinSnap.change24h >= 0 ? '+' : ''}${Number(lastCoinSnap.change24h || 0).toFixed(2)}%) | BTC: **${lastCoinSnap.btcMacroTrend}**\n* **Rebound Verdict:** **${lastCoinSnap.reboundIsStrongConfirmed ? lastCoinSnap.reboundDirectionLabelEn : `Unconfirmed rebound — ${lastCoinSnap.reboundVerdictEn}`}**\n* **Strength:** **${lastCoinSnap.reboundStrengthPct}%** | Status: **${lastCoinSnap.confirmStatusEn}**\n* **What to Do Now:** ${lastCoinSnap.reboundAdviceEn}\n* **Entry & Targets:** \`$${lastCoinSnap.planEntryMin} – $${lastCoinSnap.planEntryMax}\` | **TP1:** \`$${lastCoinSnap.planTp1}\` (+${lastCoinSnap.planTp1Pct}%) | **TP2:** \`$${lastCoinSnap.planTp2}\` (+${lastCoinSnap.planTp2Pct}%) | **SL:** \`$${lastCoinSnap.planSl}\` (${lastCoinSnap.planSlPct}%)\n* **Indicators:** RSI15: **${Number(lastCoinSnap.rsi15).toFixed(1)}** | RSI1h: **${Number(lastCoinSnap.rsi1h).toFixed(1)}** | Vol: **${Number(lastCoinSnap.volRatio).toFixed(2)}x** | ${lastCoinSnap.srSummaryEn}`)
             : (lang === 'ar'
-                ? `### 📌 ملخص سريع (${targetSymbol || 'السوق العام'})\n* **الحالة:** المحرك السحابي مشغول مؤقتاً — تم التحويل لوضع الحماية المختصر.\n* **مدى المتابعة:** ${activeHorizonProfile.labelAr} (${activeHorizonProfile.timeframes.scannerLabel})\n* **التوصية:** لا تفتح صفقة جديدة قبل تأكيد إغلاق شمعة واضح، والتزم بمخاطرة ≤ 2% مع وقف خسارة.`
-                : `### 📌 Quick Summary (${targetSymbol || 'General Market'})\n* **Status:** Cloud engine temporarily busy — protective fallback active.\n* **Active Horizon:** ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n* **Guidance:** Avoid new entries until confirmed candle close; cap risk at ≤ 2% with a stop-loss.`);
+                ? `### 📌 ملخص سريع (${targetSymbol || 'السوق العام'})\n* **الحالة:** المحرك السحابي مشغول مؤقتاً — اذكر رمز العملة (مثل \`BTC\` أو \`ETH\` أو \`SOL\`) للحصول على توقع اتجاه صريح (**صعودي 📈 / هبوطي 📉**) بالأرقام الحية.\n* **مدى المتابعة:** ${activeHorizonProfile.labelAr} (${activeHorizonProfile.timeframes.scannerLabel})\n* **التوصية:** لا تفتح صفقة جديدة قبل تأكيد إغلاق شمعة واضح، والتزم بمخاطرة ≤ 2% مع وقف خسارة.`
+                : `### 📌 Quick Summary (${targetSymbol || 'General Market'})\n* **Status:** Cloud engine temporarily busy — specify a coin symbol (e.g., \`BTC\`, \`ETH\`, \`SOL\`) for an explicit **BULLISH 📈 / BEARISH 📉** price forecast with live targets.\n* **Active Horizon:** ${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})\n* **Guidance:** Avoid new entries until confirmed candle close; cap risk at ≤ 2% with a stop-loss.`);
       res.json({
         reply: fallbackReply,
         resolvedSymbol: targetSymbol,

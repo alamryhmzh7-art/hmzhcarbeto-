@@ -27,6 +27,7 @@ import {
   loadStoredTradingHorizon,
   resolveEffectiveHorizonProfile,
 } from '../engine/horizonProfiles';
+import AIChartAnalyzer from './AIChartAnalyzer';
 
 interface ActionExecStatus {
   state: 'pending' | 'running' | 'done' | 'cancelled' | 'error';
@@ -102,6 +103,7 @@ export default function AIAnalyst({
     }
   });
   const [loading, setLoading] = useState<boolean>(false);
+  const [subView, setSubView] = useState<'chat' | 'vision'>('chat');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(() => {
     try {
@@ -523,6 +525,39 @@ export default function AIAnalyst({
         </div>
       </div>
 
+      {/* Sub-view tab switcher: Chat Advisor vs AI Chart Vision */}
+      <div className="flex items-center gap-2 mb-5 border-b border-slate-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setSubView('chat')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+            subView === 'chat'
+              ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
+              : 'bg-slate-950/60 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          <Cpu className="w-4 h-4" />
+          <span>{lang === 'ar' ? 'مستشار الدردشة الذكي (Chat)' : 'Live AI Chat Advisor'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubView('vision')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 cursor-pointer ${
+            subView === 'vision'
+              ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
+              : 'bg-slate-950/60 border border-slate-800 text-slate-300 hover:text-white'
+          }`}
+        >
+          <Sparkles className="w-4 h-4 text-yellow-300" />
+          <span>{lang === 'ar' ? 'تحليل الشارتات بالصور (AI Chart Vision)' : 'AI Chart Vision & Candles'}</span>
+        </button>
+      </div>
+
+      {subView === 'vision' ? (
+        <AIChartAnalyzer lang={lang} />
+      ) : (
+        <>
+
       {/* Mandatory Smart Advisor Pre-Trade Gate Audit Feed */}
       <div className="bg-slate-950/75 border border-indigo-900/40 rounded-2xl p-4 mb-5 space-y-3" id="smart-advisor-trade-gate-panel">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
@@ -788,8 +823,8 @@ export default function AIAnalyst({
             type="button"
             onClick={() => {
               const reportPrompt = lang === 'ar'
-                ? `أعطني فحصاً مختصراً وصارماً ضد الارتدادات الكاذبة لزوج ${inspectedPair.symbol} (السعر: $${inspectedPair.currentPrice.toLocaleString()}) على مدى (${activeHorizonProfile.labelAr} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) ملخص سريع للسعر واتجاه البيتكوين، 2) هل يوجد ارتداد حقيقي قوي ومؤكد؟ وحدد نوعه بدقة (ارتداد صعودي / ارتداد هبوطي / لا يوجد أو ضعيف كاذب لا تدخل)، 3) نسبة الارتداد والقوة (%)، 4) ماذا أفعل الآن؟ (نصيحة عملية واضحة)، 5) نطاق الدخول والأهداف TP1/TP2/TP3 ووقف الخسارة SL.`
-                : `Give a strict, concise anti-fakeout check for ${inspectedPair.symbol} (Price: $${inspectedPair.currentPrice.toLocaleString()}) on (${activeHorizonProfile.labelEn} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) brief snapshot & BTC trend, 2) is there a strong confirmed rebound? specify exact type (bullish rebound / bearish rejection / none or weak fakeout — stay out), 3) rebound strength (%), 4) exact actionable advice on what to do now, 5) entry zone, TP1/TP2/TP3, and SL.`;
+                ? `أعطني توقعاً صريحاً ومباشراً لاتجاه السعر (صعودي 📈 أم هبوطي 📉) مع فحص صارم ضد الارتدادات الكاذبة لزوج ${inspectedPair.symbol} (السعر: $${inspectedPair.currentPrice.toLocaleString()}) على مدى (${activeHorizonProfile.labelAr} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) التوقع الصريح لاتجاه السعر (صعودي أو هبوطي مع نسبة الثقة والهدف)، 2) ملخص سريع للسعر واتجاه البيتكوين، 3) هل يوجد ارتداد حقيقي قوي ومؤكد؟ وحدد نوعه بدقة، 4) ماذا أفعل الآن؟ (نصيحة عملية واضحة)، 5) نطاق الدخول والأهداف TP1/TP2/TP3 ووقف الخسارة SL.`
+                : `Give an EXPLICIT, DIRECT price direction forecast (BULLISH 📈 or BEARISH 📉) plus a strict anti-fakeout check for ${inspectedPair.symbol} (Price: $${inspectedPair.currentPrice.toLocaleString()}) on (${activeHorizonProfile.labelEn} — ${activeHorizonProfile.timeframes.scannerLabel}): 1) explicit price direction forecast (Bullish or Bearish with confidence % & target), 2) brief snapshot & BTC trend, 3) is there a strong confirmed rebound?, 4) exact actionable advice on what to do now, 5) entry zone, TP1/TP2/TP3, and SL.`;
               handleSubmitMessage(reportPrompt);
             }}
             disabled={loading}
@@ -1043,16 +1078,16 @@ export default function AIAnalyst({
             <div className="flex flex-wrap gap-1.5">
               {(lang === 'ar'
                 ? [
-                    'ابحث عن أفضل 5 عملات ارتداد (صعودي وهبوطي)',
-                    'حللي هذه العملة (صعودي / هبوطي)',
+                    'ابحث عن أفضل 5 عملات بتوقع صعودي أو هبوطي',
+                    'توقع اتجاه هذه العملة (صعودي / هبوطي)',
                     'شغّل رادار الارتداد',
                     'افتح العقود الآجلة',
                     'اضبط الرافعة على 8x',
                     'خلّي نسبة الارتداد 80%',
                   ]
                 : [
-                    'Find top 5 bullish & bearish rebounds',
-                    'Analyze this coin (Bullish / Bearish)',
+                    'Find top 5 bullish & bearish forecasts',
+                    'Forecast this coin direction (Bullish / Bearish)',
                     'Enable Rebound Radar',
                     'Open Futures page',
                     'Set leverage to 8x',
@@ -1098,6 +1133,8 @@ export default function AIAnalyst({
         </div>
 
       </div>
+      </>
+      )}
 
     </div>
   );
