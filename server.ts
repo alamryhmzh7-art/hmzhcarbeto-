@@ -28,7 +28,7 @@ const ai = new GoogleGenAI({
     headers: {
       'User-Agent': 'aistudio-build',
     },
-    timeout: 12000,
+    timeout: 45000,
   }
 });
 
@@ -74,8 +74,8 @@ function convertLegacySchemaToJsonSchema(schema: any): any {
 interface GeminiInteractionOptions {
   input: any;
   systemInstruction?: string;
-  model?: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
-  thinkingLevel?: 'low' | 'medium' | 'high';
+  model?: 'gemini-helium' | 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
+  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   responseFormat?: {
     type: 'text';
     mime_type: 'application/json';
@@ -104,7 +104,7 @@ async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ t
       : requestedModel;
   const maxRetries = opts.retries ?? 1;
 
-  const invokeModel = async (targetModel: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite') => {
+  const invokeModel = async (targetModel: 'gemini-helium' | 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite') => {
     const payload: any = {
       model: targetModel,
       input: opts.input,
@@ -113,13 +113,15 @@ async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ t
     if (opts.systemInstruction) {
       payload.system_instruction = opts.systemInstruction;
     }
-    if (opts.thinkingLevel && targetModel === 'gemini-4-hydrogen') {
-      payload.generation_config = { thinking_level: opts.thinkingLevel };
+    if (opts.thinkingLevel && (targetModel === 'gemini-4-hydrogen' || targetModel === 'gemini-helium')) {
+      if (!(targetModel === 'gemini-4-hydrogen' && opts.thinkingLevel === 'minimal')) {
+        payload.generation_config = { thinking_level: opts.thinkingLevel };
+      }
     }
     if (opts.responseFormat) {
       payload.response_format = opts.responseFormat;
     }
-    const defaultTimeout = targetModel === 'gemini-4-hydrogen' ? 8500 : 15000;
+    const defaultTimeout = targetModel === 'gemini-4-hydrogen' ? 12000 : 18000;
     const timeoutMs = opts.timeoutMs ?? defaultTimeout;
     const interaction: any = await Promise.race([
       ai.interactions.create(payload),
@@ -145,8 +147,8 @@ async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ t
         throw err;
       }
 
-      if (primaryModel === 'gemini-4-hydrogen') {
-        const shouldCooldownHydrogen =
+      if (primaryModel === 'gemini-4-hydrogen' || primaryModel === 'gemini-helium') {
+        const shouldFallbackToLite =
           err?.status === 429 ||
           err?.status === 503 ||
           errStr.includes('429') ||
@@ -156,8 +158,10 @@ async function runGeminiInteraction(opts: GeminiInteractionOptions): Promise<{ t
           errStr.includes('timeout') ||
           errStr.includes('unavailable') ||
           errStr.includes('high demand');
-        if (shouldCooldownHydrogen) {
-          hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+        if (shouldFallbackToLite) {
+          if (primaryModel === 'gemini-4-hydrogen') {
+            hydrogenCooldownUntil = Date.now() + 10 * 60 * 1000;
+          }
           try {
             return await invokeModel('gemini-3.5-flash-lite');
           } catch (liteErr: any) {
@@ -4131,7 +4135,8 @@ STRICT RULES:
         : 'You are an expert quantitative trading analyst and Japanese candlestick specialist in crypto and financial markets. Every chart analysis MUST start with an explicit, decisive price direction forecast (BULLISH 📈 or BEARISH 📉) with confidence % and key target, rather than generic or neutral technical commentary.';
 
       const result = await runGeminiInteraction({
-        model: 'gemini-4-hydrogen',
+        model: 'gemini-helium',
+        thinkingLevel: 'low',
         input: [
           {
             type: 'image',
@@ -4144,7 +4149,7 @@ STRICT RULES:
           },
         ],
         systemInstruction,
-        timeoutMs: 25000,
+        timeoutMs: 45000,
       });
 
       res.json({

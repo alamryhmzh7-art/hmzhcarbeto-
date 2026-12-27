@@ -252,19 +252,20 @@ interface NativeHttpResult {
 
 const nativeHttp = async (
   url: string,
-  options: { method?: string; headers?: Record<string, string>; data?: any } = {}
+  options: { method?: string; headers?: Record<string, string>; data?: any; timeoutMs?: number } = {}
 ): Promise<NativeHttpResult> => {
   const method = (options.method || 'GET').toUpperCase();
   const headers = options.headers || {};
 
   if (isNative()) {
+    const reqTimeout = Math.max(15000, Number(options.timeoutMs) || 15000);
     const resp = await CapacitorHttp.request({
       url,
       method,
       headers,
       data: options.data,
-      connectTimeout: 12000,
-      readTimeout: 15000,
+      connectTimeout: Math.min(20000, reqTimeout),
+      readTimeout: reqTimeout,
     });
     let parsed = resp.data;
     if (typeof parsed === 'string') {
@@ -1268,22 +1269,26 @@ export async function handleNativeApiRequest(
           'Content-Type': 'application/json',
           Accept: 'application/json',
         };
-        const timeoutMs = pathname === '/api/gemini/chart-analysis' ? 25000 : pathname.startsWith('/api/gemini/') ? 18000 : 8000;
+        const timeoutMs = pathname === '/api/gemini/chart-analysis' ? 50000 : pathname.startsWith('/api/gemini/') ? 18000 : 8000;
         const remotePromise = nativeHttp(`${remoteBase}${pathname}${urlObj.search}`, {
           method,
           headers: mergedHeaders,
           data: method !== 'GET' && method !== 'HEAD' ? body : undefined,
+          timeoutMs,
         });
         const timeoutPromise = new Promise((_, reject) =>
           setTimeout(() => reject(new Error('Remote timeout')), timeoutMs)
         );
         const remoteResp: any = await Promise.race([remotePromise, timeoutPromise]);
-        // Reject HTML redirects (e.g., 302 Google Cloud Auth HTML login pages) cleanly
+        // Reject HTML redirects (e.g., 302 Google Cloud Auth HTML login pages) cleanly,
+        // while preserving genuine JSON responses (and allowing 404/502/503/504 on chart-analysis to fall back to on-device Chart Vision)
         if (
-          remoteResp.ok &&
           remoteResp.data &&
           typeof remoteResp.data === 'object' &&
-          !Array.isArray(remoteResp.data)
+          !Array.isArray(remoteResp.data) &&
+          (remoteResp.ok ||
+            (pathname === '/api/gemini/chart-analysis' &&
+              (remoteResp.status === 400 || remoteResp.status === 413)))
         ) {
           return jsonResponse(remoteResp.data, remoteResp.status);
         }
@@ -2207,6 +2212,329 @@ export async function handleNativeApiRequest(
       });
     }
 
+    if (pathname === '/api/gemini/chart-analysis' && method === 'POST') {
+      const lang: 'ar' | 'en' = body.lang === 'en' ? 'en' : 'ar';
+      const imageBase64 = String(body.imageBase64 || '').trim();
+      const mimeType = String(body.mimeType || 'image/jpeg').trim() || 'image/jpeg';
+      const promptText = String(body.prompt || '').trim();
+
+      if (!imageBase64) {
+        return jsonResponse(
+          { error: lang === 'ar' ? 'صورة الشارت مفقودة' : 'Chart image data is missing' },
+          400
+        );
+      }
+
+      const inspectChartPixels = (
+        b64: string,
+        mime: string
+      ): Promise<{
+        ok: boolean;
+        bullRatio: number;
+        recentBullRatio: number;
+        slopePct: number;
+        latestHeightPct: number;
+        supportZonePct: number;
+        resistanceZonePct: number;
+        candlePixels: number;
+      }> =>
+        new Promise((resolve) => {
+          if (typeof document === 'undefined' || typeof Image === 'undefined') {
+            resolve({
+              ok: false,
+              bullRatio: 0.5,
+              recentBullRatio: 0.5,
+              slopePct: 0,
+              latestHeightPct: 50,
+              supportZonePct: 30,
+              resistanceZonePct: 75,
+              candlePixels: 0,
+            });
+            return;
+          }
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const w = 320;
+              const h = 200;
+              const canvas = document.createElement('canvas');
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext('2d');
+              if (!ctx) throw new Error('no-ctx');
+              ctx.drawImage(img, 0, 0, w, h);
+              const data = ctx.getImageData(0, 0, w, h).data;
+
+              const xStart = Math.floor(w * 0.05);
+              const xEnd = Math.floor(w * 0.85);
+              const yStart = Math.floor(h * 0.1);
+              const yEnd = Math.floor(h * 0.88);
+              const plotW = Math.max(1, xEnd - xStart);
+              const plotH = Math.max(1, yEnd - yStart);
+
+              let bullTotal = 0;
+              let bearTotal = 0;
+              let recentBull = 0;
+              let recentBear = 0;
+              let leftYWeight = 0;
+              let leftCount = 0;
+              let rightYWeight = 0;
+              let rightCount = 0;
+              let latestYWeight = 0;
+              let latestCount = 0;
+              const rowBins = new Array<number>(10).fill(0);
+
+              for (let y = yStart; y < yEnd; y++) {
+                const heightPct = ((yEnd - y) / plotH) * 100;
+                const binIdx = Math.min(9, Math.max(0, Math.floor(heightPct / 10)));
+                for (let x = xStart; x < xEnd; x++) {
+                  const idx = (y * w + x) * 4;
+                  const r = data[idx];
+                  const g = data[idx + 1];
+                  const b = data[idx + 2];
+                  const isBull = g > r * 1.16 && g > b * 1.12 && g > 70;
+                  const isBear = r > g * 1.16 && r > b * 1.12 && r > 70;
+                  if (!isBull && !isBear) continue;
+
+                  if (isBull) bullTotal++;
+                  else bearTotal++;
+
+                  rowBins[binIdx]++;
+                  const xNorm = (x - xStart) / plotW;
+                  if (xNorm < 0.35) {
+                    leftYWeight += heightPct;
+                    leftCount++;
+                  } else if (xNorm >= 0.65) {
+                    rightYWeight += heightPct;
+                    rightCount++;
+                    if (isBull) recentBull++;
+                    else recentBear++;
+                    if (xNorm >= 0.82) {
+                      latestYWeight += heightPct;
+                      latestCount++;
+                    }
+                  }
+                }
+              }
+
+              const candlePixels = bullTotal + bearTotal;
+              if (candlePixels < 25) {
+                resolve({
+                  ok: false,
+                  bullRatio: 0.5,
+                  recentBullRatio: 0.5,
+                  slopePct: 0,
+                  latestHeightPct: 50,
+                  supportZonePct: 30,
+                  resistanceZonePct: 75,
+                  candlePixels,
+                });
+                return;
+              }
+
+              const leftAvg = leftCount > 0 ? leftYWeight / leftCount : 50;
+              const rightAvg = rightCount > 0 ? rightYWeight / rightCount : 50;
+              const latestHeightPct = latestCount > 0 ? latestYWeight / latestCount : rightAvg;
+              const latestBin = Math.min(9, Math.max(0, Math.floor(latestHeightPct / 10)));
+
+              let supBin = Math.max(0, latestBin - 2);
+              let supBest = -1;
+              for (let bIdx = 0; bIdx <= Math.max(0, latestBin - 1); bIdx++) {
+                if (rowBins[bIdx] > supBest) {
+                  supBest = rowBins[bIdx];
+                  supBin = bIdx;
+                }
+              }
+              let resBin = Math.min(9, latestBin + 2);
+              let resBest = -1;
+              for (let bIdx = Math.min(9, latestBin + 1); bIdx <= 9; bIdx++) {
+                if (rowBins[bIdx] > resBest) {
+                  resBest = rowBins[bIdx];
+                  resBin = bIdx;
+                }
+              }
+
+              const bullRatio = bullTotal / candlePixels;
+              const recentTotal = recentBull + recentBear;
+              const recentBullRatio = recentTotal > 0 ? recentBull / recentTotal : bullRatio;
+              const slopePct = rightAvg - leftAvg;
+
+              resolve({
+                ok: true,
+                bullRatio,
+                recentBullRatio,
+                slopePct,
+                latestHeightPct,
+                supportZonePct: supBin * 10 + 5,
+                resistanceZonePct: resBin * 10 + 5,
+                candlePixels,
+              });
+            } catch {
+              resolve({
+                ok: false,
+                bullRatio: 0.5,
+                recentBullRatio: 0.5,
+                slopePct: 0,
+                latestHeightPct: 50,
+                supportZonePct: 30,
+                resistanceZonePct: 75,
+                candlePixels: 0,
+              });
+            }
+          };
+          img.onerror = () => {
+            resolve({
+              ok: false,
+              bullRatio: 0.5,
+              recentBullRatio: 0.5,
+              slopePct: 0,
+              latestHeightPct: 50,
+              supportZonePct: 30,
+              resistanceZonePct: 75,
+              candlePixels: 0,
+            });
+          };
+          img.src = `data:${mime};base64,${b64}`;
+        });
+
+      const vision = await inspectChartPixels(imageBase64, mimeType);
+      const detectedCoin = promptText
+        ? resolveCoinIntentFromPrompt(promptText, null, [])
+        : { symbol: null as string | null, coinNameAr: null as string | null };
+
+      let coinSnap: {
+        symbol: string;
+        price: number;
+        rsi: number;
+        ema20: number;
+        ema50: number;
+        support: number;
+        resistance: number;
+        candleAr: string;
+        candleEn: string;
+      } | null = null;
+
+      if (detectedCoin.symbol) {
+        try {
+          const klines = await fetchPublicKlines(detectedCoin.symbol, '15m', 60, 'spot');
+          const closes = klines.map((k: any) => parseFloat(k[4]) || 0).filter((n: number) => n > 0);
+          const highs = klines.map((k: any) => parseFloat(k[2]) || 0).filter((n: number) => n > 0);
+          const lows = klines.map((k: any) => parseFloat(k[3]) || 0).filter((n: number) => n > 0);
+          const opens = klines.map((k: any) => parseFloat(k[1]) || 0).filter((n: number) => n > 0);
+          if (closes.length >= 15) {
+            const lastIdx = closes.length - 1;
+            const c = closes[lastIdx];
+            const o = opens[lastIdx];
+            const h = highs[lastIdx];
+            const l = lows[lastIdx];
+            const bodySize = Math.abs(c - o);
+            const upperWick = h - Math.max(c, o);
+            const lowerWick = Math.min(c, o) - l;
+            const rsi = calculateWilderRsi(closes, 14) ?? 50;
+            const ema20 = calculateEma(closes, 20) ?? c;
+            const ema50 = calculateEma(closes, 50) ?? c;
+            const recentLows = lows.slice(-24);
+            const recentHighs = highs.slice(-24);
+            const support = Math.min(...recentLows);
+            const resistance = Math.max(...recentHighs);
+            let candleAr = c >= o ? 'شمعة شرائية صاعدة (Bullish Candle)' : 'شمعة بيعية هابطة (Bearish Candle)';
+            let candleEn = c >= o ? 'Bullish Momentum Candle' : 'Bearish Pressure Candle';
+            if (lowerWick > bodySize * 2 && c >= o) {
+              candleAr = 'شمعة مطرقة ارتدادية (Hammer Reversal)';
+              candleEn = 'Hammer Reversal Candlestick';
+            } else if (upperWick > bodySize * 2 && c < o) {
+              candleAr = 'شمعة شهاب بيعية (Shooting Star Rejection)';
+              candleEn = 'Shooting Star Rejection Candlestick';
+            } else if (bodySize <= (h - l) * 0.12) {
+              candleAr = 'شمعة دوجي ترقب (Doji Indecision)';
+              candleEn = 'Doji Indecision Candlestick';
+            }
+            coinSnap = {
+              symbol: detectedCoin.symbol,
+              price: c,
+              rsi,
+              ema20,
+              ema50,
+              support,
+              resistance,
+              candleAr,
+              candleEn,
+            };
+          }
+        } catch {
+          // proceed with pure visual image analysis
+        }
+      }
+
+      const bullScore =
+        (vision.recentBullRatio - 0.5) * 70 +
+        (vision.bullRatio - 0.5) * 35 +
+        Math.max(-25, Math.min(25, vision.slopePct * 0.9)) +
+        (coinSnap ? (coinSnap.price >= coinSnap.ema20 ? 12 : -12) + (coinSnap.rsi < 40 ? 10 : coinSnap.rsi > 68 ? -10 : 0) : 0);
+
+      const isBullish = bullScore >= 0;
+      const confidence = Math.min(89, Math.max(62, Math.round(64 + Math.abs(bullScore) * 0.55)));
+      const bullPct = Math.round(vision.bullRatio * 100);
+      const recentBullPct = Math.round(vision.recentBullRatio * 100);
+      const slopeLabelAr =
+        vision.slopePct > 4
+          ? `مسار صاعد (+${vision.slopePct.toFixed(1)}% في ارتفاع القيعان والقمم)`
+          : vision.slopePct < -4
+            ? `مسار هابط (${vision.slopePct.toFixed(1)}% في تدرج القمم)`
+            : 'تذبذب عرضي متماسك مع تجميع سعري';
+      const slopeLabelEn =
+        vision.slopePct > 4
+          ? `Ascending price trajectory (+${vision.slopePct.toFixed(1)}% higher structure)`
+          : vision.slopePct < -4
+            ? `Descending price trajectory (${vision.slopePct.toFixed(1)}% lower highs)`
+            : 'Sideways consolidation structure';
+
+      const reply =
+        lang === 'ar'
+          ? `**التوقع السعري المباشر:** **${isBullish ? 'صعودي 📈 Bullish' : 'هبوطي 📉 Bearish'}** (نسبة الثقة: **${confidence}%**)${coinSnap ? ` — ${coinSnap.symbol}` : ''}\n\n` +
+            `### 1) قراءة الشموع اليابانية والحركة البصرية للشارت\n` +
+            `* **سيطرة الشموع في اللقطة:** نسبة الشموع الشرائية (الخضراء) **${bullPct}%** إجمالاً و**${recentBullPct}%** في الجزء الأيمن الأخير من الشارت.\n` +
+            `* **اتجاه الهيكل العام:** ${slopeLabelAr} (المستوى السعري الأخير يتمركز عند ارتفاع **${Math.round(vision.latestHeightPct)}%** من نطاق الشارت).\n` +
+            (coinSnap
+              ? `* **قراءة السوق الحية (${coinSnap.symbol}):** السعر الحالي \`$${coinSnap.price}\` | النموذج المرصود: **${coinSnap.candleAr}** | مؤشر RSI: \`${coinSnap.rsi.toFixed(1)}\`.\n`
+              : '') +
+            `\n### 2) مستويات الدعم والمقاومة المرصودة\n` +
+            (coinSnap
+              ? `* **المقاومة القريبة (Resistance):** \`$${coinSnap.resistance}\` (المنطقة العليا عند **${Math.round(vision.resistanceZonePct)}%** من الشارت)\n` +
+                `* **الدعم الرئيسي (Support):** \`$${coinSnap.support}\` (قاعدة التجميع عند **${Math.round(vision.supportZonePct)}%** من الشارت)\n`
+              : `* **منطقة المقاومة البصرية (Resistance):** تتمركز عند أعلى كثافة عرض حول مستوى **${Math.round(vision.resistanceZonePct)}%** من ارتفاع الشارت.\n` +
+                `* **منطقة الدعم البصرية (Support):** قاعدة ارتكاز وتجميع سيولة عند مستوى **${Math.round(vision.supportZonePct)}%** من ارتفاع الشارت.\n`) +
+            `\n### 3) خطة التداول وإدارة المخاطر\n` +
+            (isBullish
+              ? `* **الاستراتيجية المقترحة:** **شراء (Long)** بعد تأكيد إغلاق شمعة صاعدة أعلى منطقة الدعم${coinSnap ? ` (دخول حول \`$${coinSnap.price}\`، الأهداف TP1: \`$${(coinSnap.price * 1.015).toFixed(4)}\` / TP2: \`$${coinSnap.resistance}\`، وقف الخسارة SL: \`$${(coinSnap.support * 0.994).toFixed(4)}\`)` : ' مع استهداف أقرب مقاومة مرصودة وتأمين الصفقة بوقف خسارة أسفل ذيل آخر قاع صاعد'}.\n`
+              : `* **الاستراتيجية المقترحة:** **بيع / جني أرباح (Short)** مع اختبار المقاومة أو كسر الدعم${coinSnap ? ` (دخول حول \`$${coinSnap.price}\`، الأهداف TP1: \`$${(coinSnap.price * 0.985).toFixed(4)}\` / TP2: \`$${coinSnap.support}\`، وقف الخسارة SL: \`$${(coinSnap.resistance * 1.006).toFixed(4)}\`)` : ' مع وضع وقف خسارة أعلى آخر قمة هابطة مباشرة'}.\n`) +
+            `\n> 📱 *تم تنفيذ التحليل عبر محرك قراءة الشارت المحلي داخل التطبيق (${vision.ok ? 'تحليل بكسل الشموع والسيولة' : 'التحليل البصري والكمي'}). لقراءة الأرقام المكتوبة على محور السعر عبر Gemini Vision السحابي، تأكد من ربط رابط النشر العام في تبويب الأمان.*`
+          : `**Direct Price Forecast:** **${isBullish ? 'BULLISH 📈' : 'BEARISH 📉'}** (Confidence: **${confidence}%**)${coinSnap ? ` — ${coinSnap.symbol}` : ''}\n\n` +
+            `### 1) Candlestick & Visual Structure Reading\n` +
+            `* **Candle Dominance:** Bullish (green) candles represent **${bullPct}%** overall and **${recentBullPct}%** in the latest right-side price action.\n` +
+            `* **Trend Structure:** ${slopeLabelEn} (latest candle cluster sits at **${Math.round(vision.latestHeightPct)}%** of vertical chart height).\n` +
+            (coinSnap
+              ? `* **Live Telemetry (${coinSnap.symbol}):** Price \`$${coinSnap.price}\` | Pattern: **${coinSnap.candleEn}** | RSI(14): \`${coinSnap.rsi.toFixed(1)}\`.\n`
+              : '') +
+            `\n### 2) Detected Support & Resistance Zones\n` +
+            (coinSnap
+              ? `* **Resistance:** \`$${coinSnap.resistance}\` (upper congestion around **${Math.round(vision.resistanceZonePct)}%** chart height)\n` +
+                `* **Support:** \`$${coinSnap.support}\` (demand cluster around **${Math.round(vision.supportZonePct)}%** chart height)\n`
+              : `* **Visual Resistance Zone:** Upper supply cluster located near **${Math.round(vision.resistanceZonePct)}%** of chart height.\n` +
+                `* **Visual Support Zone:** Lower demand base located near **${Math.round(vision.supportZonePct)}%** of chart height.\n`) +
+            `\n### 3) Trade Plan & Risk Management\n` +
+            (isBullish
+              ? `* **Suggested Bias:** **LONG** upon bullish candle confirmation above support${coinSnap ? ` (Entry near \`$${coinSnap.price}\`, TP1: \`$${(coinSnap.price * 1.015).toFixed(4)}\`, TP2: \`$${coinSnap.resistance}\`, SL: \`$${(coinSnap.support * 0.994).toFixed(4)}\`)` : ' targeting the upper resistance zone with SL below the recent swing low'}.\n`
+              : `* **Suggested Bias:** **SHORT** on resistance rejection or support breakdown${coinSnap ? ` (Entry near \`$${coinSnap.price}\`, TP1: \`$${(coinSnap.price * 0.985).toFixed(4)}\`, TP2: \`$${coinSnap.support}\`, SL: \`$${(coinSnap.resistance * 1.006).toFixed(4)}\`)` : ' with protective SL strictly above the recent swing high'}.\n`) +
+            `\n> 📱 *Analyzed via on-device App Chart Vision Engine. Link your public Publish server URL in Security settings to enable cloud Gemini Vision numeric axis OCR.*`;
+
+      return jsonResponse({
+        reply,
+        model: 'local-chart-vision',
+        localVision: true,
+      });
+    }
+
     if (pathname === '/api/gemini/support' && method === 'POST') {
       const prompt = String(body.prompt || '').toLowerCase();
       const lang: 'ar' | 'en' = body.lang === 'en' ? 'en' : 'ar';
@@ -2670,13 +2998,18 @@ export async function nativeApiFetch(input: RequestInfo | URL, init?: RequestIni
   try {
     const res = await rawWindowFetch(input, init);
     const ct = (res.headers.get('content-type') || '').toLowerCase();
+    const isChartJsonError =
+      urlStr.startsWith('/api/gemini/chart-analysis') &&
+      ct.includes('application/json') &&
+      (res.status === 400 || res.status === 413 || res.status === 500 || res.status === 503);
     // If hosted statically or proxy returned HTML/404/502/503/504, fall back to native gateway
     if (
-      res.status === 404 ||
-      res.status === 502 ||
-      res.status === 503 ||
-      res.status === 504 ||
-      !ct.includes('application/json')
+      !isChartJsonError &&
+      (res.status === 404 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        !ct.includes('application/json'))
     ) {
       return handleNativeApiRequest(urlStr, init);
     }

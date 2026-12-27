@@ -23,12 +23,15 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     processFile(file);
   };
 
   const processFile = (file: File) => {
-    if (!file.type.startsWith('image/')) {
+    const hasImageExt = /\.(png|jpe?g|webp|gif|bmp|heic|heif)$/i.test(file.name || '');
+    const isImageType = Boolean(file.type && file.type.startsWith('image/'));
+    if (!isImageType && file.type !== '' && !hasImageExt) {
       setErrorMsg(lang === 'ar' ? 'يرجى اختيار ملف صورة صحيح (PNG, JPG, WEBP)' : 'Please select a valid image file');
       return;
     }
@@ -39,8 +42,8 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
       const img = new Image();
       img.onload = () => {
         try {
-          // Normalize dimension to max 1920px while preserving aspect ratio for optimal Gemini Vision OCR & speed
-          const maxDim = 1920;
+          // Normalize dimension to max 1280px for fast mobile/APK upload while preserving sharp candlestick & price detail
+          const maxDim = 1280;
           let width = img.width;
           let height = img.height;
           if (width > maxDim || height > maxDim) {
@@ -58,7 +61,7 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.drawImage(img, 0, 0, width, height);
-            const compressed = canvas.toDataURL('image/jpeg', 0.88);
+            const compressed = canvas.toDataURL('image/jpeg', 0.82);
             const commaIdx = compressed.indexOf(',');
             setImageBase64(commaIdx !== -1 ? compressed.slice(commaIdx + 1) : compressed);
             setMimeType('image/jpeg');
@@ -69,12 +72,12 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
         }
         const commaIdx = resultStr.indexOf(',');
         setImageBase64(commaIdx !== -1 ? resultStr.slice(commaIdx + 1) : resultStr);
-        setMimeType(file.type || 'image/jpeg');
+        setMimeType(isImageType ? file.type : 'image/jpeg');
       };
       img.onerror = () => {
         const commaIdx = resultStr.indexOf(',');
         setImageBase64(commaIdx !== -1 ? resultStr.slice(commaIdx + 1) : resultStr);
-        setMimeType(file.type || 'image/jpeg');
+        setMimeType(isImageType ? file.type : 'image/jpeg');
       };
       img.src = resultStr;
     };
@@ -175,21 +178,29 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
                   alt="Chart Screenshot"
                   className="w-full h-[220px] object-cover"
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImageBase64(null);
-                    setAnalysisResult(null);
-                  }}
-                  className="absolute top-2 right-2 w-7 h-7 rounded-full bg-rose-600/90 hover:bg-rose-600 text-white flex items-center justify-center shadow-lg transition cursor-pointer"
-                  title={lang === 'ar' ? 'إزالة الصورة' : 'Remove image'}
-                >
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                  <label
+                    htmlFor="ai-chart-file-input"
+                    className="px-2.5 h-7 rounded-full bg-slate-900/85 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[10px] font-bold flex items-center justify-center shadow-lg transition cursor-pointer"
+                  >
+                    {lang === 'ar' ? 'تغيير' : 'Change'}
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setImageBase64(null);
+                      setAnalysisResult(null);
+                    }}
+                    className="w-7 h-7 rounded-full bg-rose-600/90 hover:bg-rose-600 text-white flex items-center justify-center shadow-lg transition cursor-pointer"
+                    title={lang === 'ar' ? 'إزالة الصورة' : 'Remove image'}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             ) : (
-              <div
-                onClick={() => fileInputRef.current?.click()}
+              <label
+                htmlFor="ai-chart-file-input"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -209,14 +220,15 @@ export default function AIChartAnalyzer({ lang }: AIChartAnalyzerProps) {
                     {lang === 'ar' ? 'أو اضغط Ctrl+V لصق سكرين شوت من الحافظة مباشرة' : 'Or press Ctrl+V to paste screenshot directly'}
                   </span>
                 </div>
-              </div>
+              </label>
             )}
 
             <input
+              id="ai-chart-file-input"
               ref={fileInputRef}
               type="file"
               accept="image/*"
-              className="hidden"
+              className="sr-only"
               onChange={handleFileChange}
             />
 
