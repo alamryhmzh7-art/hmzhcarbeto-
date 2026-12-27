@@ -224,6 +224,7 @@ export default function FuturesTrading({
     if (!isLiveTrading || !apiConnection?.isConnected) {
       setLiveBalance(null);
       setLiveWalletBalance(null);
+      setOpenOrders([]);
     }
   }, [isLiveTrading, apiConnection?.isConnected]);
 
@@ -270,6 +271,10 @@ export default function FuturesTrading({
         resData = {};
       }
 
+      if (!isLiveTradingRef.current) {
+        return;
+      }
+
       if (!response.ok) {
         if (response.status === 429 && resData.bannedUntil) {
           rateLimitedUntilRef.current = Number(resData.bannedUntil) || (Date.now() + 60000);
@@ -278,6 +283,9 @@ export default function FuturesTrading({
       }
 
       if (resData.success) {
+        if (!isLiveTradingRef.current) {
+          return;
+        }
         const nextAvail = Number(resData.availableBalance ?? resData.usdtBalance);
         const nextWallet = Number(resData.walletBalance ?? resData.usdtBalance);
         if (Number.isFinite(nextAvail)) {
@@ -342,6 +350,9 @@ export default function FuturesTrading({
         throw new Error(resData.error || "Failed to fetch futures data");
       }
     } catch (err: any) {
+      if (!isLiveTradingRef.current) {
+        return;
+      }
       const msg = String(err?.message || "");
       const banMatch = msg.match(/banned until\s+(\d{10,15})/i);
       if (banMatch) {
@@ -2485,6 +2496,10 @@ export default function FuturesTrading({
         const res = await fetch("/api/autopilot/status");
         if (!res.ok) return;
         const data = await res.json();
+        if (!isLiveTradingRef.current || !apiConnectionRef.current?.isConnected) {
+          setServerAutopilotActive(false);
+          return;
+        }
         setServerAutopilotActive(!!data.active);
         if (Number(data.walletBalance) > 0) {
           setLiveWalletBalance((prev) => (prev === null || prev === 0 ? Number(data.walletBalance) : prev));
@@ -2512,7 +2527,7 @@ export default function FuturesTrading({
               if (evt.isMilestone) hasNewTradeEvent = true;
             }
           }
-          if (hasNewTradeEvent) {
+          if (hasNewTradeEvent && isLiveTradingRef.current) {
             fetchRealFuturesData();
           }
         }

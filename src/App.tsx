@@ -209,6 +209,7 @@ const LeverageDropdown = ({ value, onChange }: { value: number; onChange: (v: nu
 
 const DEMO_INITIAL_BALANCE = 500;
 const LIVE_SNAPSHOT_BACKUP_KEY = "almoharif_live_snapshot_backup";
+const DEMO_SNAPSHOT_BACKUP_KEY = "almoharif_demo_snapshot_backup";
 
 export default function App() {
   const [user, loading] = useAuthState(auth);
@@ -698,11 +699,8 @@ export default function App() {
     }
   }, [isLiveTradingSetting]);
 
-  // Synchronized ref for tracking latest live trading setting in background intervals/hooks
+  // Synchronized ref for tracking latest effective Live trading state in background intervals/hooks
   const isLiveTradingRef = useRef<boolean>(false);
-  useEffect(() => {
-    isLiveTradingRef.current = isLiveTradingSetting;
-  }, [isLiveTradingSetting]);
 
   // Navigation (restores exact active tab on reopen)
   const [activeTab, setActiveTab] = useState<string>(() => {
@@ -1009,6 +1007,53 @@ export default function App() {
       !hasConnectedLiveApi ||
       localStorage.getItem("almoharif_user_forced_demo") === "true" ||
       localStorage.getItem("almoharif_is_live_trading") === "false";
+    if (isDemoBoot) {
+      let staleLivePositionsInStorage = false;
+      try {
+        const rawPos = localStorage.getItem("almoharif_futures_positions");
+        if (rawPos) {
+          const parsedPos = JSON.parse(rawPos);
+          staleLivePositionsInStorage =
+            Array.isArray(parsedPos) &&
+            parsedPos.some((p: any) => String(p?.id || "").startsWith("pos-live-"));
+        }
+      } catch {
+        staleLivePositionsInStorage = false;
+      }
+      if (staleLivePositionsInStorage) {
+        try {
+          const rawDemo = localStorage.getItem(DEMO_SNAPSHOT_BACKUP_KEY);
+          if (rawDemo) {
+            const snap = JSON.parse(rawDemo);
+            if (snap?.portfolio && typeof snap.portfolio === "object") {
+              const rp = snap.portfolio;
+              const heldDemoSpot =
+                (Number(rp.btc) || 0) + (Number(rp.eth) || 0) + (Number(rp.sol) || 0) + (Number(rp.bnb) || 0);
+              const rawSpot = Number(rp.usdt);
+              const rawFut = Number(rp.futuresUsdt);
+              return {
+                usdt: Number.isFinite(rawSpot) && (rawSpot > 0 || heldDemoSpot > 0) ? rawSpot : DEMO_INITIAL_BALANCE,
+                futuresUsdt: Number.isFinite(rawFut) && rawFut > 0 ? rawFut : DEMO_INITIAL_BALANCE,
+                btc: Number(rp.btc) || 0,
+                eth: Number(rp.eth) || 0,
+                sol: Number(rp.sol) || 0,
+                bnb: Number(rp.bnb) || 0,
+              };
+            }
+          }
+        } catch {
+          // fallback to clean demo seed below
+        }
+        return {
+          usdt: DEMO_INITIAL_BALANCE,
+          futuresUsdt: DEMO_INITIAL_BALANCE,
+          btc: 0,
+          eth: 0,
+          sol: 0,
+          bnb: 0,
+        };
+      }
+    }
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
@@ -1033,7 +1078,7 @@ export default function App() {
         // ignore corrupt storage
       }
     }
-    return hasConnectedLiveApi
+    return hasConnectedLiveApi && !isDemoBoot
       ? {
           usdt: 0,
           futuresUsdt: 0,
@@ -1061,8 +1106,38 @@ export default function App() {
   // Lifted Futures Positions state for global Equity calculation
   const [futuresPositions, setFuturesPositions] = useState<FuturesPosition[]>(() => {
     const saved = localStorage.getItem("almoharif_futures_positions");
+    let isDemoBoot =
+      localStorage.getItem("almoharif_user_forced_demo") === "true" ||
+      localStorage.getItem("almoharif_is_live_trading") === "false";
+    if (!isDemoBoot) {
+      try {
+        const savedConn = localStorage.getItem("almoharif_api_connection");
+        const c = savedConn ? JSON.parse(savedConn) : null;
+        isDemoBoot = !Boolean(c?.isConnected && c?.apiKey && c?.apiSecret);
+      } catch {
+        isDemoBoot = true;
+      }
+    }
     try {
-      return saved ? JSON.parse(saved) : [];
+      const parsed: FuturesPosition[] = saved ? JSON.parse(saved) : [];
+      if (isDemoBoot && Array.isArray(parsed)) {
+        const hadLive = parsed.some((p) => String(p?.id || "").startsWith("pos-live-"));
+        if (hadLive) {
+          try {
+            const rawDemo = localStorage.getItem(DEMO_SNAPSHOT_BACKUP_KEY);
+            if (rawDemo) {
+              const snap = JSON.parse(rawDemo);
+              if (Array.isArray(snap?.futuresPositions)) {
+                return snap.futuresPositions.filter((p: any) => !String(p?.id || "").startsWith("pos-live-"));
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return parsed.filter((p) => !String(p?.id || "").startsWith("pos-live-"));
+      }
+      return parsed;
     } catch (e) {
       return [];
     }
@@ -1335,6 +1410,7 @@ export default function App() {
   );
 
   const isLiveTrading = hasValidApiConnection && isLiveTradingSetting;
+  isLiveTradingRef.current = isLiveTrading;
 
   // Real-time Futures Equity & Separated Primary Balance vs Margin Calculation
   const totalFuturesPnl = futuresPositions.reduce(
@@ -2433,6 +2509,7 @@ export default function App() {
   const buildSubscriberWorkspacePayload = useCallback(() => {
     const p = portfolioRef.current;
     return {
+      isLiveTrading: isLiveTradingRef.current,
       portfolio: {
         usdt: Number(p.usdt) || 0,
         futuresUsdt: Number(p.futuresUsdt) || 0,
@@ -2663,7 +2740,7 @@ export default function App() {
           setFuturesApiError(null);
           setBalanceSyncError(null);
           if (!prevForcedDemo) {
-            activateDemoWalletRef.current({ forceReset: true, backupLive: wasLiveActive });
+            activateDemoWalletRef.current({ forceReset: false, backupLive: wasLiveActive });
           } else {
             // Heal Demo Spot/Futures balance if either was zeroed by stale cloud data
             activateDemoWalletRef.current({ forceReset: false, backupLive: false });
@@ -2684,6 +2761,38 @@ export default function App() {
         } else {
           const conn = options?.overrideApiConn || apiConnectionRef.current;
           if (conn?.isConnected && conn?.apiKey && conn?.apiSecret) {
+            if (!isLiveTradingRef.current && !supportTargetUserIdRef.current) {
+              try {
+                const demoSnapshot = {
+                  portfolio: portfolioRef.current,
+                  futuresWalletUsdt: futuresWalletUsdtRef.current,
+                  futuresPositions: futuresPositionsRef.current.filter((p) => !String(p?.id || "").startsWith("pos-live-")),
+                  savedAt: Date.now(),
+                };
+                localStorage.setItem(DEMO_SNAPSHOT_BACKUP_KEY, JSON.stringify(demoSnapshot));
+                const rawLive = localStorage.getItem(LIVE_SNAPSHOT_BACKUP_KEY);
+                if (rawLive) {
+                  const snap = JSON.parse(rawLive);
+                  if (snap?.portfolio && typeof snap.portfolio === "object") {
+                    portfolioRef.current = snap.portfolio;
+                    setPortfolio(snap.portfolio);
+                  }
+                  if (typeof snap?.futuresWalletUsdt === "number") {
+                    futuresWalletUsdtRef.current = snap.futuresWalletUsdt;
+                    setFuturesWalletUsdt(snap.futuresWalletUsdt);
+                  }
+                  if (Array.isArray(snap?.futuresPositions)) {
+                    setFuturesPositions(snap.futuresPositions);
+                  }
+                  localStorage.removeItem(LIVE_SNAPSHOT_BACKUP_KEY);
+                } else {
+                  setFuturesPositions((prev) => prev.filter((p) => p.id.startsWith("pos-live-")));
+                }
+              } catch {
+                // ignore storage errors
+              }
+            }
+            isLiveTradingRef.current = true;
             setIsLiveTrading(true);
             setTimeout(() => syncLiveBalancesRef.current?.(true), 120);
             if (prevForcedDemo && hasHydratedFromCloudRef.current && !supportTargetUserIdRef.current) {
@@ -2764,7 +2873,24 @@ export default function App() {
         !isLiveTradingRef.current ||
         localStorage.getItem("almoharif_user_forced_demo") === "true" ||
         localStorage.getItem("almoharif_is_live_trading") === "false";
-      if (!options?.preserveLiveBalances) {
+      const wsHasLivePositions =
+        hasWs &&
+        Array.isArray(ws.futuresPositions) &&
+        ws.futuresPositions.some((p: any) => String(p?.id || "").startsWith("pos-live-"));
+      let hasDemoBackup = false;
+      try {
+        hasDemoBackup = Boolean(localStorage.getItem(DEMO_SNAPSHOT_BACKUP_KEY));
+      } catch {
+        hasDemoBackup = false;
+      }
+      const hasLiveConn = Boolean(apiConnectionRef.current?.isConnected && apiConnectionRef.current?.apiKey);
+      const wsIsLiveOrUntaggedWithLiveAccount =
+        hasWs &&
+        ws.isLiveTrading !== false &&
+        (ws.isLiveTrading === true || wsHasLivePositions || hasLiveConn || hasDemoBackup);
+      const skipLiveOverwritingDemo = isInDemoMode && wsIsLiveOrUntaggedWithLiveAccount && !supportTargetUserIdRef.current;
+
+      if (!options?.preserveLiveBalances && !skipLiveOverwritingDemo) {
         if (hasWs && ws.portfolio && typeof ws.portfolio === "object") {
         let nextUsdt = Number(ws.portfolio.usdt ?? fallbackWalletUsdt ?? 0);
         let nextFuturesUsdt = Number(ws.portfolio.futuresUsdt ?? 0);
@@ -2796,23 +2922,27 @@ export default function App() {
           if (!Number.isFinite(nextFuturesUsdt)) nextFuturesUsdt = 0;
         }
 
-        setPortfolio({
+        const nextPortfolio = {
           usdt: nextUsdt,
           futuresUsdt: nextFuturesUsdt,
           btc: nextBtc,
           eth: nextEth,
           sol: nextSol,
           bnb: nextBnb,
-        });
+        };
+        portfolioRef.current = nextPortfolio;
+        setPortfolio(nextPortfolio);
       } else if (useDefaultsForMissing) {
-        setPortfolio({
+        const nextPortfolio = {
           usdt: typeof fallbackWalletUsdt === "number" ? fallbackWalletUsdt : (isInDemoMode ? DEMO_INITIAL_BALANCE : 0),
           futuresUsdt: isInDemoMode ? DEMO_INITIAL_BALANCE : 0,
           btc: 0,
           eth: 0,
           sol: 0,
           bnb: 0,
-        });
+        };
+        portfolioRef.current = nextPortfolio;
+        setPortfolio(nextPortfolio);
       }
 
       if (hasWs && typeof ws.futuresWalletUsdt === "number") {
@@ -2836,7 +2966,7 @@ export default function App() {
       }
       }
 
-      if (!options?.preserveLiveBalances) {
+      if (!options?.preserveLiveBalances && !skipLiveOverwritingDemo) {
         if (hasWs && Array.isArray(ws.orders)) {
           setOrders(ws.orders);
         } else if (useDefaultsForMissing) {
@@ -2844,7 +2974,11 @@ export default function App() {
         }
 
         if (hasWs && Array.isArray(ws.futuresPositions)) {
-          setFuturesPositions(ws.futuresPositions);
+          setFuturesPositions(
+            isInDemoMode
+              ? ws.futuresPositions.filter((p: any) => !String(p?.id || "").startsWith("pos-live-"))
+              : ws.futuresPositions,
+          );
         } else if (useDefaultsForMissing) {
           setFuturesPositions([]);
         }
@@ -4627,8 +4761,9 @@ export default function App() {
       const forceReset = options?.forceReset === true;
       const shouldBackupLive = options?.backupLive === true;
       const hasLivePos = futuresPositionsRef.current.some((p) => p.id.startsWith("pos-live-"));
+      const switchingFromLive = shouldBackupLive || hasLivePos;
 
-      if (!supportTargetUserIdRef.current && (shouldBackupLive || hasLivePos)) {
+      if (!supportTargetUserIdRef.current && switchingFromLive) {
         try {
           const liveSnapshot = {
             portfolio: portfolioRef.current,
@@ -4642,10 +4777,111 @@ export default function App() {
         }
       }
 
-      if (shouldBackupLive || hasLivePos || forceReset) {
-        setFuturesPositions((prev) =>
-          forceReset ? [] : prev.filter((p) => !p.id.startsWith("pos-live-")),
+      if (forceReset) {
+        const demoPortfolio = {
+          usdt: DEMO_INITIAL_BALANCE,
+          futuresUsdt: DEMO_INITIAL_BALANCE,
+          btc: 0,
+          eth: 0,
+          sol: 0,
+          bnb: 0,
+        };
+        portfolioRef.current = demoPortfolio;
+        futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
+        setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
+        setPortfolio(demoPortfolio);
+        setFuturesPositions([]);
+        if (!supportTargetUserIdRef.current) {
+          try {
+            localStorage.setItem(
+              DEMO_SNAPSHOT_BACKUP_KEY,
+              JSON.stringify({
+                portfolio: demoPortfolio,
+                futuresWalletUsdt: DEMO_INITIAL_BALANCE,
+                futuresPositions: [],
+                savedAt: Date.now(),
+              }),
+            );
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+
+      // When transitioning from Live -> Demo, swap out Live balances/positions for the preserved Demo snapshot
+      if (switchingFromLive) {
+        let restoredDemo: any = null;
+        if (!supportTargetUserIdRef.current) {
+          try {
+            const rawDemo = localStorage.getItem(DEMO_SNAPSHOT_BACKUP_KEY);
+            if (rawDemo) {
+              restoredDemo = JSON.parse(rawDemo);
+            }
+          } catch {
+            restoredDemo = null;
+          }
+        }
+
+        const existingNonLivePos = futuresPositionsRef.current.filter(
+          (p) => !String(p?.id || "").startsWith("pos-live-"),
         );
+        const demoPositions: FuturesPosition[] = Array.isArray(restoredDemo?.futuresPositions)
+          ? restoredDemo.futuresPositions.filter((p: any) => !String(p?.id || "").startsWith("pos-live-"))
+          : existingNonLivePos;
+
+        const rp = restoredDemo?.portfolio && typeof restoredDemo.portfolio === "object"
+          ? restoredDemo.portfolio
+          : null;
+        const heldDemoSpot = rp
+          ? (Number(rp.btc) || 0) + (Number(rp.eth) || 0) + (Number(rp.sol) || 0) + (Number(rp.bnb) || 0)
+          : 0;
+        const rawSpotUsdt = Number(rp?.usdt);
+        const rawFutUsdt = Number(rp?.futuresUsdt);
+        const demoSpotUsdt =
+          Number.isFinite(rawSpotUsdt) && (rawSpotUsdt > 0 || heldDemoSpot > 0)
+            ? rawSpotUsdt
+            : DEMO_INITIAL_BALANCE;
+        const demoFutUsdt =
+          Number.isFinite(rawFutUsdt) && (rawFutUsdt > 0 || demoPositions.length > 0)
+            ? rawFutUsdt
+            : DEMO_INITIAL_BALANCE;
+
+        const demoPortfolio = {
+          usdt: demoSpotUsdt,
+          futuresUsdt: demoFutUsdt,
+          btc: Number(rp?.btc) || 0,
+          eth: Number(rp?.eth) || 0,
+          sol: Number(rp?.sol) || 0,
+          bnb: Number(rp?.bnb) || 0,
+        };
+        const rawDemoWallet = Number(restoredDemo?.futuresWalletUsdt);
+        const demoWalletUsdt =
+          Number.isFinite(rawDemoWallet) && (rawDemoWallet > 0 || demoPositions.length > 0)
+            ? rawDemoWallet
+            : demoFutUsdt;
+
+        portfolioRef.current = demoPortfolio;
+        futuresWalletUsdtRef.current = demoWalletUsdt;
+        setFuturesWalletUsdt(demoWalletUsdt);
+        setPortfolio(demoPortfolio);
+        setFuturesPositions(demoPositions);
+        if (!supportTargetUserIdRef.current) {
+          try {
+            localStorage.setItem(
+              DEMO_SNAPSHOT_BACKUP_KEY,
+              JSON.stringify({
+                portfolio: demoPortfolio,
+                futuresWalletUsdt: demoWalletUsdt,
+                futuresPositions: demoPositions,
+                savedAt: Date.now(),
+              }),
+            );
+          } catch {
+            // ignore
+          }
+        }
+        return;
       }
 
       const currP = portfolioRef.current;
@@ -4662,31 +4898,17 @@ export default function App() {
       const needsSpotSeed = !Number.isFinite(currSpotNum) || (currSpotNum <= 0 && heldSpotAssets <= 0);
       const needsFuturesSeed = !Number.isFinite(currFutNum) || (currFutNum <= 0 && !hasDemoFuturesPos);
 
-      // Preserve existing demo portfolio and positions so demo state persists across mode toggles
-      if (forceReset) {
-        const demoPortfolio = {
-          usdt: DEMO_INITIAL_BALANCE,
-          futuresUsdt: DEMO_INITIAL_BALANCE,
-          btc: 0,
-          eth: 0,
-          sol: 0,
-          bnb: 0,
-        };
-        portfolioRef.current = demoPortfolio;
-        futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
-        setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
-        setPortfolio(demoPortfolio);
-        setFuturesPositions([]);
-      } else if (needsSpotSeed || needsFuturesSeed) {
+      // Preserve existing demo portfolio and positions while healing zeroed/NaN wallets
+      if (needsSpotSeed || needsFuturesSeed) {
         const nextPortfolio = {
           ...currP,
           usdt: needsSpotSeed ? DEMO_INITIAL_BALANCE : currSpotNum,
           futuresUsdt: needsFuturesSeed ? DEMO_INITIAL_BALANCE : currFutNum,
         };
         portfolioRef.current = nextPortfolio;
-        if (needsFuturesSeed) {
-          futuresWalletUsdtRef.current = DEMO_INITIAL_BALANCE;
-          setFuturesWalletUsdt(DEMO_INITIAL_BALANCE);
+        if (needsFuturesSeed || (Number(futuresWalletUsdtRef.current) || 0) <= 0) {
+          futuresWalletUsdtRef.current = nextPortfolio.futuresUsdt;
+          setFuturesWalletUsdt(nextPortfolio.futuresUsdt);
         }
         setPortfolio(nextPortfolio);
       }
@@ -4745,8 +4967,8 @@ export default function App() {
           profit: 0,
           timestamp: Date.now(),
           isMilestone: true,
-          aiExplanationAr: `🧪 تم التحويل إلى الوضع التجريبي الآمن برصيد ${DEMO_INITIAL_BALANCE} USDT (فوري + عقود آجلة) لتجربة المنصة براحة. تم حفظ بياناتك الحقيقية بأمان لحين العودة.`,
-          aiExplanationEn: `🧪 Switched to safe Demo mode with ${DEMO_INITIAL_BALANCE} USDT (Spot & Futures) for testing. Your live balances and positions are safely backed up.`,
+          aiExplanationAr: `🧪 تم التحويل إلى الوضع التجريبي الآمن واسترجاع رصيدك وصفقاتك التجريبية. تم حفظ بياناتك الحقيقية بأمان لحين العودة.`,
+          aiExplanationEn: `🧪 Switched to safe Demo mode and restored your Demo balances & positions. Your live balances are safely backed up.`,
         });
         return;
       }
@@ -4769,6 +4991,20 @@ export default function App() {
       }
 
       if (!supportTargetUserIdRef.current) {
+        // Persist current Demo balances and open Demo positions before switching to Live
+        if (!isLiveTradingRef.current) {
+          try {
+            const demoSnapshot = {
+              portfolio: portfolioRef.current,
+              futuresWalletUsdt: futuresWalletUsdtRef.current,
+              futuresPositions: futuresPositionsRef.current.filter((p) => !p.id.startsWith("pos-live-")),
+              savedAt: Date.now(),
+            };
+            localStorage.setItem(DEMO_SNAPSHOT_BACKUP_KEY, JSON.stringify(demoSnapshot));
+          } catch {
+            // ignore storage quota errors
+          }
+        }
         localStorage.setItem("almoharif_user_forced_demo", "false");
         localStorage.setItem("almoharif_is_live_trading", "true");
         try {
@@ -4788,7 +5024,12 @@ export default function App() {
             }
             localStorage.removeItem(LIVE_SNAPSHOT_BACKUP_KEY);
           } else {
-            // Do not display leftover demo positions as live before first Binance sync finishes
+            // Clear demo balances/positions before first live Binance sync so demo funds don't look like live funds
+            const emptyLive = { usdt: 0, futuresUsdt: 0, btc: 0, eth: 0, sol: 0, bnb: 0 };
+            portfolioRef.current = emptyLive;
+            futuresWalletUsdtRef.current = 0;
+            setFuturesWalletUsdt(0);
+            setPortfolio(emptyLive);
             setFuturesPositions((prev) => prev.filter((p) => p.id.startsWith("pos-live-")));
           }
         } catch {
@@ -7949,17 +8190,59 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     if (conn.isConnected === false) {
       fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
     }
+    const wasLive = isLiveTradingRef.current;
     setApiConnection((prev) => ({ ...prev, ...conn }));
     if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
       if (!supportTargetUserIdRef.current) {
+        if (!wasLive) {
+          try {
+            localStorage.setItem(
+              DEMO_SNAPSHOT_BACKUP_KEY,
+              JSON.stringify({
+                portfolio: portfolioRef.current,
+                futuresWalletUsdt: futuresWalletUsdtRef.current,
+                futuresPositions: futuresPositionsRef.current.filter((p) => !String(p?.id || "").startsWith("pos-live-")),
+                savedAt: Date.now(),
+              }),
+            );
+            const rawLive = localStorage.getItem(LIVE_SNAPSHOT_BACKUP_KEY);
+            if (rawLive) {
+              const snap = JSON.parse(rawLive);
+              if (snap?.portfolio && typeof snap.portfolio === "object") {
+                portfolioRef.current = snap.portfolio;
+                setPortfolio(snap.portfolio);
+              }
+              if (typeof snap?.futuresWalletUsdt === "number") {
+                futuresWalletUsdtRef.current = snap.futuresWalletUsdt;
+                setFuturesWalletUsdt(snap.futuresWalletUsdt);
+              }
+              if (Array.isArray(snap?.futuresPositions)) {
+                setFuturesPositions(snap.futuresPositions);
+              }
+              localStorage.removeItem(LIVE_SNAPSHOT_BACKUP_KEY);
+            } else {
+              const emptyLive = { usdt: 0, futuresUsdt: 0, btc: 0, eth: 0, sol: 0, bnb: 0 };
+              portfolioRef.current = emptyLive;
+              futuresWalletUsdtRef.current = 0;
+              setFuturesWalletUsdt(0);
+              setPortfolio(emptyLive);
+              setFuturesPositions((prev) => prev.filter((p) => String(p?.id || "").startsWith("pos-live-")));
+            }
+          } catch {
+            // ignore storage errors
+          }
+        }
         localStorage.setItem("almoharif_user_forced_demo", "false");
         localStorage.setItem("almoharif_is_live_trading", "true");
       }
+      isLiveTradingRef.current = true;
       setIsLiveTrading(true);
       pendingImmediateSyncRef.current = true;
       setSettingsDirtyBump((n) => n + 1);
       setTimeout(() => syncLiveBalancesRef.current?.(false), 120);
     } else if (conn.isConnected === false) {
+      isLiveTradingRef.current = false;
+      activateDemoWalletRef.current({ forceReset: false, backupLive: wasLive });
       pendingImmediateSyncRef.current = true;
       setSettingsDirtyBump((n) => n + 1);
     }
