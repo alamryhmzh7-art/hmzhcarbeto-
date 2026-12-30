@@ -55,6 +55,9 @@ jobs:
             if ! grep -q "android.permission.ACCESS_NETWORK_STATE" "$MANIFEST"; then
               sed -i '/<manifest/a \    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />' "$MANIFEST"
             fi
+            if ! grep -q "usesCleartextTraffic" "$MANIFEST"; then
+              sed -i 's/<application /<application android:usesCleartextTraffic="true" /' "$MANIFEST"
+            fi
           fi
 
       - name: Build APK

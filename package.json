@@ -8,7 +8,12 @@
     "build": "NODE_ENV=production vite build && NODE_ENV=production esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist/server.cjs",
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist www server.js server.cjs",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "pm2:start": "pm2 start ecosystem.config.cjs && pm2 save",
+    "pm2:restart": "pm2 reload ecosystem.config.cjs --update-env",
+    "pm2:stop": "pm2 stop hamza-trading-bot",
+    "pm2:logs": "pm2 logs hamza-trading-bot",
+    "pm2:status": "pm2 status"
   },
   "dependencies": {
     "@capacitor/android": "^9.2.0",

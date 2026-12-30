@@ -10,8 +10,14 @@ import { encryptForUser } from '../utils/crypto';
 import {
   nativeApiFetch,
   getConfiguredApiBaseUrl,
+  getStoredExplicitServerUrl,
   setConfiguredApiBaseUrl,
   testPlatformServerConnection,
+  getVpsOffloadEnabled,
+  setVpsOffloadEnabled,
+  getVpsAccessToken,
+  setVpsAccessToken,
+  getVpsConnectionMode,
 } from '../utils/nativeExchangeGateway';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
@@ -105,48 +111,89 @@ export default function SecurityManager({
   const [serverOutboundIp, setServerOutboundIp] = useState<string | null>(null);
   const [loadingIp, setLoadingIp] = useState<boolean>(false);
 
-  // Central Platform Server URL sync (unifies APK / PWA with web platform server)
-  const [platformServerUrl, setPlatformServerUrl] = useState<string>(() => getConfiguredApiBaseUrl());
+  // Central VPS / Platform Server URL sync (routes mobile APK & Web processing through VPS)
+  const [platformServerUrl, setPlatformServerUrl] = useState<string>(
+    () => getStoredExplicitServerUrl() || getConfiguredApiBaseUrl()
+  );
+  const [vpsTokenInput, setVpsTokenInput] = useState<string>(() => getVpsAccessToken());
+  const [vpsOffload, setVpsOffload] = useState<boolean>(() => getVpsOffloadEnabled());
+  const [vpsMode, setVpsMode] = useState<'vps' | 'platform' | 'local'>(() => getVpsConnectionMode());
+  const [vpsTelemetry, setVpsTelemetry] = useState<{
+    uptimeSec?: number;
+    memoryMb?: number;
+    autopilotActive?: boolean;
+    botEnabled?: boolean;
+    serverMode?: string;
+  } | null>(null);
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
   const [serverSyncFeedback, setServerSyncFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [copiedIpDone, setCopiedIpDone] = useState<boolean>(false);
+
+  const handleToggleVpsOffload = (next: boolean) => {
+    setVpsOffload(next);
+    setVpsOffloadEnabled(next);
+    setVpsMode(getVpsConnectionMode());
+    void fetchOutboundIp();
+  };
+
+  const handleClearVpsUrl = () => {
+    setConfiguredApiBaseUrl('');
+    setVpsAccessToken('');
+    setPlatformServerUrl('');
+    setVpsTokenInput('');
+    setVpsTelemetry(null);
+    setVpsMode(getVpsConnectionMode());
+    setServerSyncFeedback({
+      ok: true,
+      msg:
+        lang === 'ar'
+          ? 'ℹ️ تم فصل رابط الـ VPS المخصص؛ يعمل التطبيق الآن بالوضع التلقائي.'
+          : 'ℹ️ Custom VPS link cleared; app reverted to automatic mode.',
+    });
+    void fetchOutboundIp();
+  };
 
   const handleSaveAndTestServerUrl = async (targetUrl?: string) => {
     const candidate = (targetUrl ?? platformServerUrl).trim();
     if (!candidate) {
-      setConfiguredApiBaseUrl('');
-      setPlatformServerUrl('');
-      setServerSyncFeedback({
-        ok: true,
-        msg:
-          lang === 'ar'
-            ? 'ℹ️ تم مسح رابط الخادم المخصص؛ يعمل التطبيق الآن بالمحرك المحلي الكمي التلقائي.'
-            : 'ℹ️ Custom server URL cleared; running on built-in local quantitative engine.',
-      });
+      handleClearVpsUrl();
       return;
     }
 
     setServerSyncing(true);
     setServerSyncFeedback(null);
-    const res = await testPlatformServerConnection(candidate);
+    const res = await testPlatformServerConnection(candidate, vpsTokenInput);
     setServerSyncing(false);
 
     if (res.ok) {
       setConfiguredApiBaseUrl(res.normalizedUrl);
+      setVpsAccessToken(vpsTokenInput);
+      setVpsOffloadEnabled(vpsOffload);
       setPlatformServerUrl(res.normalizedUrl);
+      setVpsMode(getVpsConnectionMode());
+      setVpsTelemetry({
+        uptimeSec: res.uptimeSec,
+        memoryMb: res.memoryMb,
+        autopilotActive: res.autopilotActive,
+        botEnabled: res.botEnabled,
+        serverMode: res.serverMode,
+      });
       setServerSyncFeedback({
         ok: true,
         msg:
           lang === 'ar'
-            ? `✅ تم ربط التطبيق بالخادم المركزي (${res.normalizedUrl}) بنجاح! المستشار الذكي والتداول الآلي مطابقان للمنصة 100%.`
-            : `✅ Linked to central platform server (${res.normalizedUrl})! Gemini AI & Autopilot are now 100% identical to web.`,
+            ? `✅ تم ربط تطبيق الجوال بسيرفر الـ VPS (${res.normalizedUrl}) بنجاح! يتم الآن تنفيذ جميع التحليلات، مسح السوق، وتداول البوت على السيرفر 24/7 بدلاً من موارد الهاتف.`
+            : `✅ Mobile app linked to VPS (${res.normalizedUrl})! All AI, market scanning & 24/7 bot execution now run on the VPS instead of phone resources.`,
       });
+      void fetchOutboundIp();
     } else {
+      setVpsTelemetry(null);
       setServerSyncFeedback({
         ok: false,
         msg:
           lang === 'ar'
-            ? `⚠️ ${res.error || 'تعذر التحقق من رابط الخادم.'}`
-            : `⚠️ ${res.error || 'Failed to verify platform server URL.'}`,
+            ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'}`
+            : `⚠️ ${res.error || 'Failed to verify VPS server URL.'}`,
       });
     }
   };
@@ -1219,21 +1266,38 @@ export default function SecurityManager({
                 </div>
               </div>
 
-              {/* Central Platform Server URL Sync (Unifies Web & APK 100%) */}
-              <div className="border-t border-slate-800 pt-6 space-y-3">
+              {/* VPS / Central Server API Bridge (Runs 24/7 Bot & Heavy Processing on VPS Instead of Phone) */}
+              <div className="border-t border-slate-800 pt-6 space-y-3.5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2.5">
                     <Bot className="w-5 h-5 text-emerald-400 shrink-0" />
                     <div>
-                      <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wide">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wide">
+                          {lang === 'ar'
+                            ? '🚀 ربط تطبيق الجوال بسيرفر الـ VPS (تشغيل 24/7 + معالجة سحابية)'
+                            : '🚀 VPS Server API Link (24/7 PM2 Bot & Cloud Offload)'}
+                        </h4>
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                            vpsMode === 'vps'
+                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              : vpsMode === 'platform'
+                                ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                                : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          }`}
+                        >
+                          {vpsMode === 'vps'
+                            ? (lang === 'ar' ? '⚡ متصل بـ VPS (المعالجة على السيرفر)' : '⚡ VPS Connected')
+                            : vpsMode === 'platform'
+                              ? (lang === 'ar' ? '☁️ متصل بخادم المنصة' : '☁️ Platform Linked')
+                              : (lang === 'ar' ? '📱 وضع الهاتف المحلي' : '📱 Local Phone Mode')}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 mt-0.5">
                         {lang === 'ar'
-                          ? '🔗 ربط التطبيق بالخادم المركزي للمنصة (توحيد المستشار الذكي والروبوتات)'
-                          : '🔗 Central Platform Server Sync (Unify Web & Mobile AI)'}
-                      </h4>
-                      <p className="text-[10px] text-slate-400">
-                        {lang === 'ar'
-                          ? 'أدخل رابط المنصة المنشور (Publish URL) ليعمل المستشار المالي Gemini ورادار الحيتان والبوت التلقائي داخل التطبيق بنفس النظام تماماً.'
-                          : 'Enter your published web platform URL so mobile APK shares the exact live Gemini AI, Whale Relay & 24/7 Autopilot.'}
+                          ? 'أدخل عنوان الـ VPS الخاص بك (مثل http://YOUR_VPS_IP:3000 أو https://bot.yourdomain.com) لتمرير كافة أوامر التداول، الفحص، والذكاء الاصطناعي عبر السيرفر 24/7 بدلاً من الهاتف.'
+                          : 'Enter your VPS URL (e.g. http://YOUR_VPS_IP:3000 or https://bot.yourdomain.com) so all trading, scanning, and AI offload to your 24/7 PM2 VPS.'}
                       </p>
                     </div>
                   </div>
@@ -1246,30 +1310,96 @@ export default function SecurityManager({
                         onClick={() => handleSaveAndTestServerUrl(window.location.origin)}
                         className="text-[10px] px-2.5 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-bold cursor-pointer shrink-0"
                       >
-                        {lang === 'ar' ? 'استخدام رابط هذه المنصة تلقائياً' : 'Use Current Platform URL'}
+                        {lang === 'ar' ? 'استخدام رابط هذا السيرفر تلقائياً' : 'Use Current Server URL'}
                       </button>
                     )}
                 </div>
 
-                <div className="flex flex-col sm:flex-row gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
                     type="url"
                     dir="ltr"
                     value={platformServerUrl}
                     onChange={(e) => setPlatformServerUrl(e.target.value)}
-                    placeholder="https://your-published-app.run.app"
-                    className="flex-1 bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
+                    placeholder="http://YOUR_VPS_IP:3000 or https://bot.yourdomain.com"
+                    className="sm:col-span-2 bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
                   />
-                  <button
-                    type="button"
-                    disabled={serverSyncing}
-                    onClick={() => handleSaveAndTestServerUrl()}
-                    className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-bold rounded-lg transition flex items-center justify-center gap-2 cursor-pointer shrink-0"
-                  >
-                    {serverSyncing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
-                    <span>{lang === 'ar' ? 'حفظ وفحص التطابق' : 'Save & Verify Link'}</span>
-                  </button>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    value={vpsTokenInput}
+                    onChange={(e) => setVpsTokenInput(e.target.value)}
+                    placeholder={lang === 'ar' ? 'VPS_ACCESS_TOKEN (اختياري)' : 'VPS_ACCESS_TOKEN (optional)'}
+                    className="bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-2">
+                  <label className="flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={vpsOffload}
+                      onChange={(e) => handleToggleVpsOffload(e.target.checked)}
+                      className="w-4 h-4 accent-emerald-500 rounded cursor-pointer"
+                    />
+                    <span className="text-[11px] font-semibold text-slate-200">
+                      {lang === 'ar'
+                        ? 'اعتماد كلي على السيرفر (توجيه كل الطلبات والمعالجة إلى الـ VPS لتخفيف الحمل عن الهاتف)'
+                        : 'Full VPS Offload (route all exchange, scanner & AI API calls through VPS)'}
+                    </span>
+                  </label>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {platformServerUrl && (
+                      <button
+                        type="button"
+                        onClick={handleClearVpsUrl}
+                        className="px-3 py-2 bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[11px] font-bold rounded-lg transition cursor-pointer"
+                      >
+                        {lang === 'ar' ? 'فصل' : 'Disconnect'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={serverSyncing}
+                      onClick={() => handleSaveAndTestServerUrl()}
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 text-white text-xs font-bold rounded-lg transition flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                    >
+                      {serverSyncing ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle className="w-3.5 h-3.5" />}
+                      <span>{lang === 'ar' ? 'حفظ وربط السيرفر' : 'Save & Connect VPS'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {vpsTelemetry && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono">
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                      <span className="text-slate-500 block">{lang === 'ar' ? 'وضع السيرفر' : 'MODE'}</span>
+                      <span className="text-emerald-400 font-bold">{vpsTelemetry.serverMode || 'production'}</span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                      <span className="text-slate-500 block">{lang === 'ar' ? 'مدة التشغيل' : 'UPTIME'}</span>
+                      <span className="text-slate-200 font-bold">
+                        {typeof vpsTelemetry.uptimeSec === 'number'
+                          ? vpsTelemetry.uptimeSec >= 3600
+                            ? `${Math.floor(vpsTelemetry.uptimeSec / 3600)}h ${Math.floor((vpsTelemetry.uptimeSec % 3600) / 60)}m`
+                            : `${Math.floor(vpsTelemetry.uptimeSec / 60)}m ${vpsTelemetry.uptimeSec % 60}s`
+                          : 'LIVE'}
+                      </span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                      <span className="text-slate-500 block">{lang === 'ar' ? 'الذاكرة' : 'RAM'}</span>
+                      <span className="text-sky-400 font-bold">{vpsTelemetry.memoryMb ? `${vpsTelemetry.memoryMb} MB` : 'OK'}</span>
+                    </div>
+                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                      <span className="text-slate-500 block">{lang === 'ar' ? 'بوت 24/7' : '24/7 BOT'}</span>
+                      <span className={vpsTelemetry.autopilotActive ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                        {vpsTelemetry.autopilotActive
+                          ? (lang === 'ar' ? '🟢 نشط' : '🟢 ACTIVE')
+                          : (lang === 'ar' ? '🟡 جاهز' : '🟡 STANDBY')}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 {serverSyncFeedback && (
                   <div
@@ -1290,10 +1420,10 @@ export default function SecurityManager({
                   <Server className="w-5 h-5 text-indigo-400 shrink-0" />
                   <div>
                     <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wide">
-                      {lang === 'ar' ? '🌐 خادم السيرفر وعناوين الـ IP الآمنة لـ Binance' : '🌐 Application Server Outbound IP Whitelisting'}
+                      {lang === 'ar' ? '🌐 عنوان IP الخادم الموثوق لـ Binance API' : '🌐 Server Outbound IP Whitelisting'}
                     </h4>
                     <p className="text-[10px] text-slate-400">
-                      {lang === 'ar' ? 'استخدم الـ IP التالي في إعدادات Binance API لتأمين حسابك بالكامل من أي اختراقات خارجية.' : 'White list the current server egress IP inside Binance Management console to lock calls down.'}
+                      {lang === 'ar' ? 'عند ربطك بالـ VPS يظهر هنا IP سيرفر الـ VPS مباشرة لتثبيته في إعدادات Binance API وحماية حسابك.' : 'Whitelist your VPS outbound IP inside Binance API Management to restrict trading access.'}
                     </p>
                   </div>
                 </div>
@@ -1301,10 +1431,12 @@ export default function SecurityManager({
                 <div className="bg-slate-950/40 border border-slate-800 p-4 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                   <div className="space-y-1">
                     <span className="text-[11px] font-bold text-slate-300 block">
-                      {lang === 'ar' ? '🎯 الآي بي الخارج من خادم جوجل حالياً:' : '🎯 Current Active Server Egress IP:'}
+                      {vpsMode === 'vps'
+                        ? (lang === 'ar' ? '🎯 عنوان IP الصادر من سيرفر الـ VPS:' : '🎯 Active VPS Outbound IP:')
+                        : (lang === 'ar' ? '🎯 عنوان IP الصادر من الخادم الحالي:' : '🎯 Current Server Outbound IP:')}
                     </span>
                     <p className="text-[10px] text-slate-500 leading-normal">
-                      {lang === 'ar' ? 'هذا عنوان IP المعتمد الذي ترسل منه العمليات لتأكيد الصفقات الهجينة والفيوتشرز.' : 'Outbound cloud container client network interface address.'}
+                      {lang === 'ar' ? 'هذا عنوان الـ IP المعتمد الذي تُرسل منه الصفقات والاتصالات إلى المنصة.' : 'Outbound server IP used when routing exchange requests.'}
                     </p>
                   </div>
 
@@ -1320,13 +1452,14 @@ export default function SecurityManager({
                           type="button"
                           onClick={() => {
                             if (serverOutboundIp) {
-                              navigator.clipboard.writeText(serverOutboundIp);
-                              alert(lang === 'ar' ? 'تم نسخ عنوان IP الخادم!' : 'Server Outbound IP Copied!');
+                              void navigator.clipboard?.writeText(serverOutboundIp);
+                              setCopiedIpDone(true);
+                              setTimeout(() => setCopiedIpDone(false), 2000);
                             }
                           }}
                           className="text-[10px] text-indigo-400 hover:text-indigo-300 font-bold cursor-pointer"
                         >
-                          {lang === 'ar' ? 'نسخ' : 'Copy'}
+                          {copiedIpDone ? (lang === 'ar' ? 'تم النسخ ✓' : 'Copied ✓') : (lang === 'ar' ? 'نسخ' : 'Copy')}
                         </button>
                       </div>
                     )}
@@ -1341,7 +1474,13 @@ export default function SecurityManager({
                 </div>
 
                 <div className="bg-amber-950/10 border border-amber-900/20 p-3 rounded-xl text-[10px] leading-relaxed text-slate-400">
-                  ⚠️ <strong>{lang === 'ar' ? 'تنويه ديناميكي هام:' : 'Dynamic Pool Notice:'}</strong> {lang === 'ar' ? 'نظراً لأن خوادم Google Cloud Run مرنة وتتوزع على مخرجات IP ديناميكية، يوصى دائماً باختيار "Unrestricted IP access" في Binance مع إغلاق صلاحيات السحب تماماً (Withdrawals Off) فهذا أسهل وأكثر استقراراً في الاستجابة الآلية اللحظية.' : 'Google Cloud Run utilizes dynamic shared cloud egress interfaces. Choosing Unrestricted IP setup in Binance with withdrawals disabled completely is recommended for seamless 24/7 background operation.'}
+                  {vpsMode === 'vps'
+                    ? (lang === 'ar'
+                        ? '✅ ميزة الـ VPS: يمتلك سيرفر الـ VPS عنوان IP ثابتاً؛ يمكنك لصقه بأمان في خانة "Restrict access to trusted IPs only" داخل Binance API مع تفعيل صلاحية التداول فقط وإغلاق السحب.'
+                        : '✅ VPS Advantage: Your VPS has a static outbound IP you can safely whitelist in Binance API ("Restrict access to trusted IPs only") with withdrawals disabled.')
+                    : (lang === 'ar'
+                        ? '⚠️ ملاحظة الخوادم السحابية: إذا كنت تستخدم خادماً سحابياً مرناً بـ IP متغير فاختر Unrestricted IP في بينانس، أما عند الربط بـ VPS ثابت فثبّت الـ IP الظاهر أعلاه.'
+                        : '⚠️ Cloud Note: Dynamic cloud servers use rotating egress IPs, whereas a dedicated VPS provides a static IP you can whitelist above.')}
                 </div>
               </div>
             </div>

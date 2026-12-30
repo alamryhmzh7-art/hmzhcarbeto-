@@ -4,6 +4,12 @@ coverage/
 *.log
 .env*
 !.env.example
+logs/
+dist/
 bot_state.json
 bot_trades.json
+bot_cooldowns.json
+advisor_reviews.json
+binance_ratelimit.json
 .autopilot_*
+.futures_snapshot.enc

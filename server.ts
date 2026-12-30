@@ -252,7 +252,8 @@ let geminiRateLimitActiveUntil = 0;
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
+  app.set('trust proxy', 1);
 
   // Transparent same-origin proxy for Cloud Firestore WebChannel & REST traffic
   // (mounted before express.json() so streaming/plain-text payloads pipe untouched).
@@ -342,8 +343,44 @@ async function startServer() {
     next(err);
   });
 
-  // CORS config for Native App connections
-  app.use(cors({ origin: true, credentials: true }));
+  // CORS config for Native App connections (Capacitor Android/iOS, PWA, and custom VPS domains)
+  const corsOptions: cors.CorsOptions = {
+    origin: true,
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-VPS-Token'],
+    maxAge: 86400,
+  };
+  app.use(cors(corsOptions));
+  app.options('*', cors(corsOptions));
+
+  // Optional VPS_ACCESS_TOKEN protection when deployed publicly on a VPS
+  const configuredVpsToken = String(process.env.VPS_ACCESS_TOKEN || '').trim();
+  const extractRequestVpsToken = (req: express.Request): string => {
+    const headerToken = req.header('x-vps-token');
+    if (headerToken) return headerToken.trim();
+    const authHeader = req.header('authorization') || '';
+    if (authHeader.toLowerCase().startsWith('bearer ')) {
+      return authHeader.slice(7).trim();
+    }
+    return '';
+  };
+
+  app.use('/api', (req, res, next) => {
+    if (!configuredVpsToken || req.method === 'OPTIONS' || req.path === '/health') {
+      return next();
+    }
+    const provided = extractRequestVpsToken(req);
+    if (provided && provided === configuredVpsToken) {
+      return next();
+    }
+    return res.status(401).json({
+      success: false,
+      error: 'رمز الوصول إلى السيرفر (VPS_ACCESS_TOKEN) غير صحيح أو مفقود.',
+      errorEn: 'Invalid or missing VPS access token.',
+      tokenRequired: true,
+    });
+  });
 
   // Logging middleware
   app.use((req, res, next) => {
@@ -3192,7 +3229,7 @@ STRICT RULES:
 
   startServerBinanceWebSocket();
 
-  setInterval(() => {
+  const autopilotInterval = setInterval(() => {
     runServerAutopilotTick();
   }, 12000);
 
@@ -3326,11 +3363,21 @@ STRICT RULES:
   });
 
   app.get('/api/health', (req, res) => {
+    const mem = process.memoryUsage();
+    const providedToken = extractRequestVpsToken(req);
+    const tokenValid = !configuredVpsToken || providedToken === configuredVpsToken;
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
+      serverMode: process.env.NODE_ENV || 'development',
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round(mem.rss / (1024 * 1024)),
       botEnabled,
-      autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey)
+      autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
+      activePositionsCount: autopilotState.activePositionsCount,
+      lastTickAt: autopilotState.lastTickAt || null,
+      tokenRequired: Boolean(configuredVpsToken),
+      tokenValid,
     });
   });
 
@@ -7555,9 +7602,41 @@ Communication Guidelines:
     }
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server initiated. Routing port: ${PORT}`);
+  const server = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server initiated. Routing port: ${PORT} (${process.env.NODE_ENV || 'development'})`);
   });
+
+  // Graceful shutdown for PM2 reload/restart/stop on VPS
+  let isShuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[VPS/PM2] Received ${signal}. Flushing bot state and shutting down gracefully...`);
+    serverWsStopped = true;
+    clearInterval(autopilotInterval);
+    if (serverWsReconnectTimer) clearTimeout(serverWsReconnectTimer);
+    try {
+      serverMarketWs?.close();
+    } catch { /* ignore */ }
+    try {
+      if (autopilotSession) saveEncryptedAutopilotSession(autopilotSession);
+      fs.writeFileSync(botStateFile, JSON.stringify({ botEnabled }));
+      fs.writeFileSync(botTradesFile, JSON.stringify(botTrades));
+      persistCooldowns();
+    } catch { /* ignore */ }
+    server.close(() => {
+      console.log('[VPS/PM2] HTTP server closed cleanly.');
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[Process Warning] Unhandled promise rejection:', reason);
+});
 
 startServer();

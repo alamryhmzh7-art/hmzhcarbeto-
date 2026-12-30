@@ -5,7 +5,8 @@ const config: CapacitorConfig = {
   appName: 'تداول حمزه المحترف',
   webDir: 'www',
   server: {
-    androidScheme: 'https'
+    androidScheme: 'https',
+    cleartext: true
   },
   plugins: {
     SystemBars: {
