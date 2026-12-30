@@ -27,6 +27,7 @@ import Header from "./components/Header";
 import InteractiveChart from "./components/InteractiveChart";
 import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculateWilderRsi, deriveMarketMetrics, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, normalizeTradingHorizon, classifyOpportunityHorizon, getHorizonBadgeClasses, HORIZON_PROFILES } from "./engine";
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
+import { resolveCoinIntentFromPrompt } from "./utils/coinResolver";
 import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, saveFuturesPositionTargets, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
 import { getDeviceId, beginApplyingCloudConfig, isApplyingCloudConfig, emitCloudConfigApplied, SETTINGS_DIRTY_EVENT } from "./utils/cloudSyncBus";
 import TradingHorizonControl from "./components/TradingHorizonControl";
@@ -95,6 +96,7 @@ import {
   AlertCircle,
   Languages,
   Globe,
+  Search,
 } from "lucide-react";
 import { useAuthState } from "react-firebase-hooks/auth";
 import { verifyPasswordResetCode, confirmPasswordReset } from "firebase/auth";
@@ -1391,6 +1393,10 @@ export default function App() {
   // Dynamic custom coin/trading pair selection manager states
   const [isAddCoinOpen, setIsAddCoinOpen] = useState<boolean>(false);
   const [addCoinSearchQuery, setAddCoinSearchQuery] = useState<string>("");
+  const [inlineCoinSearch, setInlineCoinSearch] = useState<string>("");
+  const [liveCatalogCoins, setLiveCatalogCoins] = useState<BinanceCatalogCoin[]>([]);
+  const [loadingLiveCatalog, setLoadingLiveCatalog] = useState<boolean>(false);
+  const liveCatalogFetchedRef = useRef<boolean>(false);
   const [addCoinFeedback, setAddCoinFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -1595,7 +1601,7 @@ export default function App() {
   };
 
   // Handle to add a custom coin and dynamically validate it on Binance
-  const handleAddCustomCoin = async (tokenSymbol: string) => {
+  const handleAddCustomCoin = async (tokenSymbol: string, selectImmediately = false) => {
     setAddCoinFeedback(null);
     const raw = tokenSymbol.toUpperCase().replace("/", "").trim();
     if (!raw) {
@@ -1611,14 +1617,20 @@ export default function App() {
 
     let base = raw;
     let parsedSymbol = "";
-    if (raw.endsWith("USDT")) {
+    if (raw.endsWith("USDT") && raw.length > 4) {
       base = raw.slice(0, -4);
       parsedSymbol = `${base}/USDT`;
     } else {
       parsedSymbol = `${raw}/USDT`;
     }
 
-    if (pairs.some((p) => p.symbol === parsedSymbol)) {
+    const existingIdx = pairsRef.current.findIndex((p) => p.symbol === parsedSymbol);
+    if (existingIdx >= 0) {
+      if (selectImmediately) {
+        setSelectedPairIndex(existingIdx);
+        setInlineCoinSearch("");
+        return;
+      }
       setAddCoinFeedback({
         type: "error",
         text:
@@ -1711,12 +1723,17 @@ export default function App() {
         }));
       }
 
+      const targetIdx = pairsRef.current.length;
       setPairs((prev) => {
         if (prev.some((p) => p.symbol === parsedSymbol)) {
           return prev;
         }
         return [...prev, newPair];
       });
+      if (selectImmediately) {
+        setSelectedPairIndex(targetIdx);
+        setInlineCoinSearch("");
+      }
       setAddCoinSearchQuery("");
       setAddCoinFeedback({
         type: "success",
@@ -1746,10 +1763,16 @@ export default function App() {
   };
 
   // Instant one-click add from the live Binance USDT catalog with real price/24h/volume
-  const handleAddCatalogCoin = (coin: BinanceCatalogCoin) => {
+  const handleAddCatalogCoin = (coin: BinanceCatalogCoin, selectImmediately = false) => {
     const base = coin.baseAsset.toUpperCase();
     const parsedSymbol = `${base}/USDT`;
-    if (pairs.some((p) => p.symbol === parsedSymbol)) {
+    const existingIdx = pairsRef.current.findIndex((p) => p.symbol === parsedSymbol);
+    if (existingIdx >= 0) {
+      if (selectImmediately) {
+        setSelectedPairIndex(existingIdx);
+        setInlineCoinSearch("");
+        return;
+      }
       setAddCoinFeedback({
         type: "error",
         text:
@@ -1777,10 +1800,15 @@ export default function App() {
       setPortfolio((prev) => ({ ...prev, [baseLower]: 0.0 }));
     }
 
+    const targetIdx = pairsRef.current.length;
     setPairs((prev) => {
       if (prev.some((p) => p.symbol === parsedSymbol)) return prev;
       return [...prev, newPair];
     });
+    if (selectImmediately) {
+      setSelectedPairIndex(targetIdx);
+      setInlineCoinSearch("");
+    }
     setAddCoinFeedback({
       type: "success",
       text:
@@ -1790,6 +1818,90 @@ export default function App() {
     });
     setSettingsDirtyBump((n) => n + 1);
   };
+
+  const ensureLiveCatalogLoaded = useCallback(async () => {
+    if (liveCatalogFetchedRef.current || loadingLiveCatalog) return;
+    liveCatalogFetchedRef.current = true;
+    setLoadingLiveCatalog(true);
+    try {
+      const res = await nativeApiFetch("/api/gateway/binance-coins");
+      if (res.ok) {
+        const data = await res.json().catch(() => ({}));
+        if (Array.isArray(data?.coins) && data.coins.length > 0) {
+          setLiveCatalogCoins(data.coins);
+        } else {
+          liveCatalogFetchedRef.current = false;
+        }
+      } else {
+        liveCatalogFetchedRef.current = false;
+      }
+    } catch {
+      liveCatalogFetchedRef.current = false;
+    } finally {
+      setLoadingLiveCatalog(false);
+    }
+  }, [loadingLiveCatalog]);
+
+  const inlineCoinMatches = useMemo(() => {
+    const qRaw = inlineCoinSearch.trim();
+    if (!qRaw) {
+      return {
+        watched: pairs.map((p, idx) => ({ p, idx })),
+        catalog: [] as BinanceCatalogCoin[],
+        aliasSymbol: null as string | null,
+      };
+    }
+
+    const qLower = qRaw.toLowerCase();
+    const qClean = qRaw.toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/USDT$/, "");
+    const resolved = resolveCoinIntentFromPrompt(
+      qRaw,
+      null,
+      pairs.map((p) => p.symbol),
+    );
+    const aliasSymbol = resolved.explicitCoinFound ? resolved.symbol : null;
+    const aliasBase = aliasSymbol ? aliasSymbol.split("/")[0].toUpperCase() : "";
+
+    const watchedWithScore = pairs
+      .map((p, idx) => {
+        const baseU = p.baseAsset.toUpperCase();
+        const symU = p.symbol.toUpperCase();
+        const nameL = p.name.toLowerCase();
+        const exactMatch = (qClean && baseU === qClean) || (aliasBase && baseU === aliasBase);
+        const prefixMatch = qClean && baseU.startsWith(qClean);
+        const subMatch =
+          (qClean && (baseU.includes(qClean) || symU.includes(qClean))) ||
+          nameL.includes(qLower);
+        if (!exactMatch && !prefixMatch && !subMatch) return null;
+        const score = exactMatch ? 3 : prefixMatch ? 2 : 1;
+        return { p, idx, score };
+      })
+      .filter((x): x is { p: MarketPair; idx: number; score: number } => Boolean(x))
+      .sort((a, b) => b.score - a.score);
+
+    const existingBaseSet = new Set(pairs.map((p) => p.baseAsset.toUpperCase()));
+    const catalogMatches = liveCatalogCoins
+      .map((c) => {
+        const baseU = c.baseAsset.toUpperCase();
+        if (existingBaseSet.has(baseU)) return null;
+        const exactMatch = (qClean && baseU === qClean) || (aliasBase && baseU === aliasBase);
+        const prefixMatch = qClean && baseU.startsWith(qClean);
+        const subMatch = qClean && (baseU.includes(qClean) || c.symbol.toUpperCase().includes(qClean));
+        if (!exactMatch && !prefixMatch && !subMatch) return null;
+        const score = exactMatch ? 3 : prefixMatch ? 2 : 1;
+        return { c, score };
+      })
+      .filter((x): x is { c: BinanceCatalogCoin; score: number } => Boolean(x))
+      .sort((a, b) => (b.score !== a.score ? b.score - a.score : b.c.volume24h - a.c.volume24h))
+      .slice(0, 10)
+      .map((x) => x.c);
+
+    return {
+      watched: watchedWithScore.map(({ p, idx }) => ({ p, idx })),
+      catalog: catalogMatches,
+      aliasSymbol,
+    };
+  }, [inlineCoinSearch, pairs, liveCatalogCoins]);
 
   // Jump straight from Whale Tracker to Advisor analysis, Spot, or Futures for any coin
   const handleOpenSymbolFromWhale = (symbol: string, targetTab: "ai" | "spot" | "futures") => {
@@ -9422,95 +9534,232 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
               </div>
             </div>
 
-            <div className="flex overflow-x-auto gap-2 no-scrollbar pb-1">
-              {pairs.map((p, idx) => {
-                const active = idx === selectedPairIndex;
-                const isProfit = p.change24h >= 0;
-                return (
-                  <div
-                    key={`${p.symbol}-${idx}`}
-                    className={`relative group/paircard shrink-0 w-[145px] p-2.5 rounded border transition-all flex flex-col justify-between ${
-                      active
-                        ? "bg-gradient-to-tr from-slate-900 to-indigo-950/40 border-indigo-500 shadow-sm shadow-indigo-900/10"
-                        : "bg-slate-900/60 border-slate-800 hover:border-slate-750"
-                    }`}
-                  >
-                    {/* Upper Selectable Area */}
-                    <div
-                      onClick={() => setSelectedPairIndex(idx)}
-                      className="cursor-pointer text-right mb-2.5 select-none"
-                    >
-                      <div className="flex justify-between items-center mb-1.5">
-                        <span className="text-[10px] font-bold font-mono text-slate-200 block truncate leading-none">
-                          {p.symbol}
-                        </span>
-                        <span
-                          className={`text-[10px] font-semibold block leading-none ${isProfit ? "text-emerald-400" : "text-rose-400"}`}
-                        >
-                          {isProfit ? "+" : ""}
-                          {p.change24h.toFixed(2)}%
-                        </span>
-                      </div>
-                      <div className="flex justify-between items-end">
-                        <span className="text-[10px] text-slate-500 font-bold block truncate max-w-[65px] leading-none">
-                          {lang === "ar"
-                            ? p.name.includes("/")
-                              ? p.name.split("/")[1]?.trim()
-                              : p.name
-                            : p.name.includes("/")
-                              ? p.name.split("/")[0]?.trim()
-                              : p.name}
-                        </span>
-                        <span className="text-[10.5px] font-extrabold block font-mono leading-none text-slate-100">
-                          $
-                          {p.currentPrice.toLocaleString(undefined, {
-                            minimumFractionDigits: 1,
-                          })}
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Quick Market Buy Button */}
+            <div className="flex flex-col sm:flex-row sm:items-stretch gap-2">
+              {/* Inline Quick Coin Search Box right beside the coins */}
+              <div className="shrink-0 w-full sm:w-[215px] bg-slate-900/80 border border-slate-800 focus-within:border-indigo-500 rounded-lg p-2 flex flex-col justify-between gap-1.5 transition">
+                <div className="flex items-center gap-1.5">
+                  <Search className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                  <input
+                    id="inline-coin-search-input"
+                    type="text"
+                    value={inlineCoinSearch}
+                    onFocus={() => { void ensureLiveCatalogLoaded(); }}
+                    onChange={(e) => {
+                      setInlineCoinSearch(e.target.value);
+                      void ensureLiveCatalogLoaded();
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && inlineCoinSearch.trim()) {
+                        if (inlineCoinMatches.watched.length > 0) {
+                          setSelectedPairIndex(inlineCoinMatches.watched[0].idx);
+                          setInlineCoinSearch("");
+                        } else if (inlineCoinMatches.catalog.length > 0) {
+                          handleAddCatalogCoin(inlineCoinMatches.catalog[0], true);
+                        } else {
+                          const targetTicker =
+                            inlineCoinMatches.aliasSymbol || inlineCoinSearch.trim();
+                          void handleAddCustomCoin(targetTicker, true);
+                        }
+                      } else if (e.key === "Escape") {
+                        setInlineCoinSearch("");
+                      }
+                    }}
+                    placeholder={
+                      lang === "ar"
+                        ? "ابحث باسم العملة (BTC، سولانا)..."
+                        : "Search coin (BTC, SOL...)"
+                    }
+                    className="w-full min-w-0 bg-transparent text-[11px] font-bold text-slate-100 placeholder-slate-500 outline-none"
+                  />
+                  {inlineCoinSearch && (
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleQuickMarketBuy(p);
-                      }}
-                      className="w-full bg-emerald-500/10 hover:bg-emerald-600 border border-emerald-500/20 hover:border-emerald-500/40 text-emerald-400 hover:text-white transition duration-200 text-[10px] font-extrabold py-1 px-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer"
+                      type="button"
+                      onClick={() => setInlineCoinSearch("")}
+                      className="text-slate-400 hover:text-white p-0.5 rounded cursor-pointer shrink-0"
+                      title={lang === "ar" ? "مسح البحث" : "Clear"}
                     >
-                      <span className="animate-pulse text-emerald-400 group-hover/paircard:text-white">⚡</span>
-                      <span>{lang === "ar" ? "شراء سريع" : "Quick Buy"}</span>
+                      <X className="w-3.5 h-3.5" />
                     </button>
+                  )}
+                </div>
+                <div className="flex items-center justify-between text-[9.5px] text-slate-500 px-0.5">
+                  <span>
+                    {inlineCoinSearch.trim()
+                      ? loadingLiveCatalog
+                        ? lang === "ar"
+                          ? "جاري البحث في بينانس..."
+                          : "Searching Binance..."
+                        : lang === "ar"
+                          ? `النتائج: ${inlineCoinMatches.watched.length + inlineCoinMatches.catalog.length}`
+                          : `Matches: ${inlineCoinMatches.watched.length + inlineCoinMatches.catalog.length}`
+                      : lang === "ar"
+                        ? "اكتب اسم العملة لتظهر فوراً"
+                        : "Type coin name to filter"}
+                  </span>
+                  {inlineCoinSearch.trim() && (
+                    <span className="text-indigo-400 font-mono font-bold">Enter ↵</span>
+                  )}
+                </div>
+              </div>
 
-                    {/* Quick remove button on hover */}
-                    {pairs.length > 1 && (
+              <div className="flex-1 flex overflow-x-auto gap-2 no-scrollbar pb-1 items-stretch">
+                {inlineCoinMatches.watched.map(({ p, idx }) => {
+                  const active = idx === selectedPairIndex;
+                  const isProfit = p.change24h >= 0;
+                  return (
+                    <div
+                      key={`${p.symbol}-${idx}`}
+                      className={`relative group/paircard shrink-0 w-[145px] p-2.5 rounded border transition-all flex flex-col justify-between ${
+                        active
+                          ? "bg-gradient-to-tr from-slate-900 to-indigo-950/40 border-indigo-500 shadow-sm shadow-indigo-900/10"
+                          : "bg-slate-900/60 border-slate-800 hover:border-slate-750"
+                      }`}
+                    >
+                      {/* Upper Selectable Area */}
+                      <div
+                        onClick={() => setSelectedPairIndex(idx)}
+                        className="cursor-pointer text-right mb-2.5 select-none"
+                      >
+                        <div className="flex justify-between items-center mb-1.5">
+                          <span className="text-[10px] font-bold font-mono text-slate-200 block truncate leading-none">
+                            {p.symbol}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold block leading-none ${isProfit ? "text-emerald-400" : "text-rose-400"}`}
+                          >
+                            {isProfit ? "+" : ""}
+                            {p.change24h.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-end">
+                          <span className="text-[10px] text-slate-500 font-bold block truncate max-w-[65px] leading-none">
+                            {lang === "ar"
+                              ? p.name.includes("/")
+                                ? p.name.split("/")[1]?.trim()
+                                : p.name
+                              : p.name.includes("/")
+                                ? p.name.split("/")[0]?.trim()
+                                : p.name}
+                          </span>
+                          <span className="text-[10.5px] font-extrabold block font-mono leading-none text-slate-100">
+                            $
+                            {p.currentPrice.toLocaleString(undefined, {
+                              minimumFractionDigits: p.currentPrice < 1 ? 4 : 1,
+                            })}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Quick Market Buy Button */}
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleRemoveCoin(idx);
+                          handleQuickMarketBuy(p);
                         }}
-                        title={lang === "ar" ? "إزالة العملة" : "Remove Coin"}
-                        className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-500 border border-slate-800 hover:bg-rose-600 flex items-center justify-center text-white text-[8px] font-black cursor-pointer scale-0 group-hover/paircard:scale-100 transition z-10"
+                        className="w-full bg-emerald-500/10 hover:bg-emerald-600 border border-emerald-500/20 hover:border-emerald-500/40 text-emerald-400 hover:text-white transition duration-200 text-[10px] font-extrabold py-1 px-1.5 rounded-lg flex items-center justify-center gap-1 cursor-pointer"
                       >
-                        ✕
+                        <span className="animate-pulse text-emerald-400 group-hover/paircard:text-white">⚡</span>
+                        <span>{lang === "ar" ? "شراء سريع" : "Quick Buy"}</span>
                       </button>
-                    )}
-                  </div>
-                );
-              })}
 
-              {/* Add Custom Coin shortcut card */}
-              <button
-                onClick={() => {
-                  setAddCoinFeedback(null);
-                  setIsAddCoinOpen(true);
-                }}
-                className="shrink-0 w-[110px] p-2 rounded border border-dashed border-slate-850 bg-slate-950/40 hover:bg-slate-950/70 hover:border-indigo-500/40 text-slate-500 hover:text-indigo-400 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer h-full"
-              >
-                <span className="font-bold text-[10px] text-center leading-tight">
-                  {lang === "ar" ? "أضف عملة" : "+ Add Coin"}
-                </span>
-              </button>
+                      {/* Quick remove button on hover */}
+                      {pairs.length > 1 && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveCoin(idx);
+                          }}
+                          title={lang === "ar" ? "إزالة العملة" : "Remove Coin"}
+                          className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-rose-500 border border-slate-800 hover:bg-rose-600 flex items-center justify-center text-white text-[8px] font-black cursor-pointer scale-0 group-hover/paircard:scale-100 transition z-10"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {/* Instant Live Binance Catalog Matches (appear right beside coins when searching!) */}
+                {inlineCoinMatches.catalog.map((coin) => {
+                  const isUp = coin.change24h >= 0;
+                  return (
+                    <button
+                      key={`inline-cat-${coin.symbol}`}
+                      type="button"
+                      onClick={() => handleAddCatalogCoin(coin, true)}
+                      className="shrink-0 w-[148px] p-2.5 rounded border border-indigo-500/40 bg-indigo-950/25 hover:bg-indigo-950/50 hover:border-indigo-400 transition-all flex flex-col justify-between text-start cursor-pointer"
+                    >
+                      <div className="w-full mb-2">
+                        <div className="flex justify-between items-center mb-1.5">
+                          <span className="text-[10px] font-bold font-mono text-indigo-200 truncate">
+                            {coin.symbol}
+                          </span>
+                          <span
+                            className={`text-[10px] font-semibold ${isUp ? "text-emerald-400" : "text-rose-400"}`}
+                          >
+                            {isUp ? "+" : ""}
+                            {coin.change24h.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="flex justify-between items-end">
+                          <span className="text-[9px] text-indigo-300/80 font-bold">
+                            {coin.isFutures
+                              ? lang === "ar" ? "فوري + آجل" : "Spot + Fut"
+                              : lang === "ar" ? "فوري" : "Spot"}
+                          </span>
+                          <span className="text-[10.5px] font-extrabold font-mono text-slate-100">
+                            $
+                            {coin.currentPrice.toLocaleString(undefined, {
+                              minimumFractionDigits: coin.currentPrice < 1 ? 4 : 2,
+                            })}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="w-full bg-indigo-600/80 hover:bg-indigo-500 text-white text-[10px] font-extrabold py-1 px-1.5 rounded-lg text-center block">
+                        {lang === "ar" ? "+ فتح مباشر ⚡" : "+ Open Coin ⚡"}
+                      </span>
+                    </button>
+                  );
+                })}
+
+                {/* Direct lookup fallback button when typing a custom ticker not in watchlist or cached catalog */}
+                {inlineCoinSearch.trim().length >= 2 &&
+                  inlineCoinMatches.watched.length === 0 &&
+                  inlineCoinMatches.catalog.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetTicker =
+                          inlineCoinMatches.aliasSymbol || inlineCoinSearch.trim();
+                        void handleAddCustomCoin(targetTicker, true);
+                      }}
+                      className="shrink-0 w-[160px] p-2.5 rounded border border-emerald-500/40 bg-emerald-950/25 hover:bg-emerald-950/50 text-emerald-300 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <span className="font-mono font-black text-xs">
+                        {(
+                          inlineCoinMatches.aliasSymbol ||
+                          inlineCoinSearch.trim().toUpperCase().replace(/USDT$/i, "") + "/USDT"
+                        )}
+                      </span>
+                      <span className="text-[10px] font-bold">
+                        {lang === "ar" ? "جلب وفتح العملة ⚡" : "Fetch & Open Coin ⚡"}
+                      </span>
+                    </button>
+                  )}
+
+                {/* Add Custom Coin shortcut card */}
+                <button
+                  onClick={() => {
+                    setAddCoinFeedback(null);
+                    setIsAddCoinOpen(true);
+                  }}
+                  className="shrink-0 w-[110px] p-2 rounded border border-dashed border-slate-850 bg-slate-950/40 hover:bg-slate-950/70 hover:border-indigo-500/40 text-slate-500 hover:text-indigo-400 transition-all flex flex-col items-center justify-center gap-1 cursor-pointer"
+                >
+                  <span className="font-bold text-[10px] text-center leading-tight">
+                    {lang === "ar" ? "أضف عملة" : "+ Add Coin"}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         )}
