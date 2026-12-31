@@ -21,6 +21,22 @@ class TopErrorBoundary extends Component<{ children: ReactNode }, State> {
 
   public componentDidCatch(error: Error, errorInfo: any) {
     console.error('App top-level crash caught:', error, errorInfo);
+    const msg = String(error?.message || '').toLowerCase();
+    if (
+      msg.includes('failed to fetch dynamically imported module') ||
+      msg.includes('importing a module script failed') ||
+      msg.includes('loading chunk')
+    ) {
+      try {
+        const lastReload = Number(sessionStorage.getItem('almoharif_chunk_reload_ts') || '0');
+        if (Date.now() - lastReload > 12000) {
+          sessionStorage.setItem('almoharif_chunk_reload_ts', String(Date.now()));
+          window.location.reload();
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
   }
 
   private handleClearAndReload = () => {

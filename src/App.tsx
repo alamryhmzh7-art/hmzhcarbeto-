@@ -41,17 +41,109 @@ import HamzaLiveMarkets from "./components/HamzaLiveMarkets";
 import CommandPerformanceDashboard from "./components/CommandPerformanceDashboard";
 import type { BinanceCatalogCoin } from "./components/BinanceCoinCatalog";
 
-// Code-split heavy secondary tabs and modals with React.lazy to minimize initial JS bundle size
-const FuturesTrading = React.lazy(() => import("./components/FuturesTrading"));
-const BotTrading = React.lazy(() => import("./components/BotTrading"));
-const WhaleTracker = React.lazy(() => import("./components/WhaleTracker"));
-const Backtester = React.lazy(() => import("./components/Backtester"));
-const SecurityManager = React.lazy(() => import("./components/SecurityManager"));
-const AIAnalyst = React.lazy(() => import("./components/AIAnalyst"));
-const OwnerDashboard = React.lazy(() => import("./components/OwnerDashboard"));
-const OrderHistory = React.lazy(() => import("./components/OrderHistory"));
-const BinanceCoinCatalog = React.lazy(() => import("./components/BinanceCoinCatalog"));
-const AdvancedRiskAndIntelligenceHub = React.lazy(() => import("./components/AdvancedRiskAndIntelligenceHub"));
+const isDynamicImportError = (err: unknown): boolean => {
+  const msg = String((err as any)?.message || err || "").toLowerCase();
+  return (
+    msg.includes("failed to fetch dynamically imported module") ||
+    msg.includes("importing a module script failed") ||
+    msg.includes("error loading dynamically imported module") ||
+    msg.includes("loading chunk")
+  );
+};
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    const delays = [400, 1000, 2000];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportError(err) || attempt === delays.length) break;
+        await new Promise((r) => setTimeout(r, delays[attempt]));
+      }
+    }
+    if (typeof window !== "undefined" && isDynamicImportError(lastError)) {
+      try {
+        const lastReload = Number(window.sessionStorage.getItem("almoharif_chunk_reload_ts") || "0");
+        if (Date.now() - lastReload > 12000) {
+          window.sessionStorage.setItem("almoharif_chunk_reload_ts", String(Date.now()));
+          window.location.reload();
+          return await new Promise<{ default: T }>(() => {});
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    throw lastError;
+  });
+}
+
+class TabChunkErrorBoundary extends React.Component<
+  { children: React.ReactNode; resetKey?: string },
+  { hasError: boolean; message: string }
+> {
+  public state = { hasError: false, message: "" };
+
+  public static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error?.message || "Failed to load tab module" };
+  }
+
+  public componentDidUpdate(prevProps: { resetKey?: string }) {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false, message: "" });
+    }
+  }
+
+  public componentDidCatch(error: Error) {
+    console.warn("[TabChunkErrorBoundary] Tab load recovered cleanly:", error?.message || error);
+  }
+
+  public render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full py-12 px-4 flex flex-col items-center justify-center text-center bg-slate-900/60 border border-slate-800 rounded-2xl space-y-3" dir="rtl">
+          <p className="text-xs font-bold text-amber-300">
+            تعذر تحميل وحدة هذا التبويب مؤقتاً بسبب تحديث الخادم أو ضعف الشبكة.
+          </p>
+          <p className="text-[11px] font-mono text-slate-400 max-w-md break-all">{this.state.message}</p>
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: "" })}
+              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold cursor-pointer"
+            >
+              إعادة محاولة التحميل
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold cursor-pointer"
+            >
+              تحديث الصفحة
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+// Code-split heavy secondary tabs and modals with resilient React.lazy retries
+const FuturesTrading = lazyWithRetry(() => import("./components/FuturesTrading"));
+const BotTrading = lazyWithRetry(() => import("./components/BotTrading"));
+const WhaleTracker = lazyWithRetry(() => import("./components/WhaleTracker"));
+const Backtester = lazyWithRetry(() => import("./components/Backtester"));
+const SecurityManager = lazyWithRetry(() => import("./components/SecurityManager"));
+const AIAnalyst = lazyWithRetry(() => import("./components/AIAnalyst"));
+const OwnerDashboard = lazyWithRetry(() => import("./components/OwnerDashboard"));
+const OrderHistory = lazyWithRetry(() => import("./components/OrderHistory"));
+const BinanceCoinCatalog = lazyWithRetry(() => import("./components/BinanceCoinCatalog"));
+const AdvancedRiskAndIntelligenceHub = lazyWithRetry(() => import("./components/AdvancedRiskAndIntelligenceHub"));
 
 const TabSuspenseFallback = () => (
   <div className="w-full py-16 flex flex-col items-center justify-center text-slate-500 animate-pulse">
@@ -10241,7 +10333,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
         {/* Tab route triggers switcher */}
         <div className="transition-all duration-305">
-          <React.Suspense fallback={<TabSuspenseFallback />}>
+          <TabChunkErrorBoundary resetKey={activeTab}>
+            <React.Suspense fallback={<TabSuspenseFallback />}>
             {activeTab === "dashboard" && (
               <>
                 <CommandPerformanceDashboard
@@ -10446,6 +10539,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
               />
             </div>
           </React.Suspense>
+          </TabChunkErrorBoundary>
         </div>
       </main>
 
