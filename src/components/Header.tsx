@@ -457,22 +457,40 @@ export default function Header({
                           ? `تم تشغيل الإغلاق والإنقاذ التلقائي وتجميد الصفقات.`
                           : `Emergency system shutdown performed and orders canceled.`;
                       } else if (item.isMilestone) {
+                        const isNonCloseItem =
+                          item.botId === 'sweep-scanner-bot' ||
+                          item.botId === 'rebound-radar' ||
+                          item.botId === 'full-binance-rebound-hunter' ||
+                          item.botId === 'decision-engine' ||
+                          item.botId === 'whale-tracker-bot' ||
+                          item.botId === 'mode-switch' ||
+                          item.botId === 'cloud-sync' ||
+                          item.botId === 'owner-support' ||
+                          item.botId === 'system' ||
+                          (item.id && item.id.startsWith('srv-opp-'));
                         const hasPct = typeof item.milestonePercentage === 'number' && Number.isFinite(item.milestonePercentage);
-                        desc = hasPct && hasNumericProfit
+                        desc = !isNonCloseItem && hasPct && hasNumericProfit
                           ? (lang === 'ar'
                               ? `إغلاق صفقة ${item.symbol} بنسبة ${item.milestonePercentage >= 0 ? '+' : ''}${item.milestonePercentage}% (الصافي: ${profitFormatted} USDT)`
                               : `${item.symbol} closed at ${item.milestonePercentage >= 0 ? '+' : ''}${item.milestonePercentage}% (Net: ${profitFormatted} USDT)`)
                           : (lang === 'ar'
-                              ? (item.aiExplanationAr || (hasNumericProfit ? `إشعار صفقة لزوج ${item.symbol} (${profitFormatted} USDT)` : `تحديث صفقة لزوج ${item.symbol}`))
-                              : (item.aiExplanationEn || (hasNumericProfit ? `${item.symbol} update (${profitFormatted} USDT)` : `${item.symbol} update`)));
+                              ? (item.aiExplanationAr || (hasNumericProfit && !isNonCloseItem ? `إشعار صفقة لزوج ${item.symbol} (${profitFormatted} USDT)` : `تحديث لزوج ${item.symbol}`))
+                              : (item.aiExplanationEn || (hasNumericProfit && !isNonCloseItem ? `${item.symbol} update (${profitFormatted} USDT)` : `${item.symbol} update`)));
                       } else {
-                        desc = hasNumericProfit
+                        const isNonCloseGeneric =
+                          item.botId === 'system' ||
+                          item.botId === 'mode-switch' ||
+                          item.botId === 'cloud-sync' ||
+                          item.botId === 'owner-support' ||
+                          item.botId === 'whale-tracker-bot' ||
+                          item.botId === 'price-alert';
+                        desc = hasNumericProfit && !isNonCloseGeneric
                           ? (lang === 'ar'
                               ? `صفقة آلية لزوج ${item.symbol}: الصافي المحقق ${profitFormatted} USDT`
                               : `Auto trade for ${item.symbol}: net realized ${profitFormatted} USDT`)
                           : (lang === 'ar'
-                              ? (item.aiExplanationAr || `تم فتح/تحديث صفقة آلية لزوج ${item.symbol}`)
-                              : (item.aiExplanationEn || `Auto trade opened/updated for ${item.symbol}`));
+                              ? (item.aiExplanationAr || `تم تحديث لزوج ${item.symbol}`)
+                              : (item.aiExplanationEn || `Updated ${item.symbol}`));
                       }
 
                       const hasAI = item.aiExplanationAr || item.aiExplanationEn;

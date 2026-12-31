@@ -416,6 +416,7 @@ async function startServer() {
   const autopilotKeyFile = path.join(process.cwd(), '.autopilot_key');
   const autopilotSessionFile = path.join(process.cwd(), '.autopilot_session.enc');
   const telegramConfigFile = path.join(process.cwd(), '.telegram_config.enc');
+  const telegramCooldownsFile = path.join(process.cwd(), 'telegram_cooldowns.json');
 
   let botEnabled = true;
   let botTrades: any[] = [];
@@ -557,6 +558,10 @@ async function startServer() {
     whaleAlertsEnabled?: boolean;
     whaleMinUsd?: number;
     whaleCooldownSec?: number;
+    opportunityAlertsEnabled?: boolean;
+    reboundTimeframe?: string;
+    reboundMinStrength?: number;
+    tradingHorizon?: string;
     lang?: 'ar' | 'en';
     updatedAt: number;
   }
@@ -611,6 +616,16 @@ async function startServer() {
           whaleCooldownSec: Number.isFinite(Number(parsed.whaleCooldownSec)) && Number(parsed.whaleCooldownSec) >= 30
             ? Number(parsed.whaleCooldownSec)
             : 300,
+          opportunityAlertsEnabled: parsed.opportunityAlertsEnabled !== false,
+          reboundTimeframe: typeof parsed.reboundTimeframe === 'string' && parsed.reboundTimeframe.trim()
+            ? parsed.reboundTimeframe.trim()
+            : '5m',
+          reboundMinStrength: Number.isFinite(Number(parsed.reboundMinStrength))
+            ? Math.max(68, Math.min(95, Number(parsed.reboundMinStrength)))
+            : 78,
+          tradingHorizon: typeof parsed.tradingHorizon === 'string' && parsed.tradingHorizon.trim()
+            ? parsed.tradingHorizon.trim()
+            : 'SHORT_TERM',
           lang: parsed.lang === 'en' ? 'en' : 'ar',
           updatedAt: Number(parsed.updatedAt) || Date.now(),
         };
@@ -621,11 +636,70 @@ async function startServer() {
     }
   };
 
+  const sanitizeTelegramCredential = (raw: unknown): string => {
+    let v = String(raw || '')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1).trim();
+    }
+    return v;
+  };
+
+  const getEnvTelegramFallback = (): ServerTelegramConfig | null => {
+    const botToken = sanitizeTelegramCredential(process.env.TELEGRAM_BOT_TOKEN);
+    const chatId = sanitizeTelegramCredential(process.env.TELEGRAM_CHAT_ID);
+    if (!botToken || !chatId) return null;
+    const rawWhaleEnabled = String(process.env.TELEGRAM_WHALE_ALERTS_ENABLED || '').trim().toLowerCase();
+    const minUsd = Number(process.env.TELEGRAM_WHALE_MIN_USD);
+    const cooldownSec = Number(process.env.TELEGRAM_WHALE_COOLDOWN_SEC);
+    return {
+      botToken,
+      chatId,
+      whaleAlertsEnabled: rawWhaleEnabled === 'true' || rawWhaleEnabled === '1',
+      whaleMinUsd: Number.isFinite(minUsd) && minUsd >= 50000 ? minUsd : 500000,
+      whaleCooldownSec: Number.isFinite(cooldownSec) && cooldownSec >= 30 ? cooldownSec : 300,
+      opportunityAlertsEnabled: !['false', '0'].includes(String(process.env.TELEGRAM_OPPORTUNITY_ALERTS_ENABLED || '').trim().toLowerCase()),
+      reboundTimeframe: String(process.env.TELEGRAM_REBOUND_TIMEFRAME || '5m').trim() || '5m',
+      reboundMinStrength: Number.isFinite(Number(process.env.TELEGRAM_REBOUND_MIN_STRENGTH))
+        ? Math.max(68, Math.min(95, Number(process.env.TELEGRAM_REBOUND_MIN_STRENGTH)))
+        : 78,
+      tradingHorizon: String(process.env.TELEGRAM_TRADING_HORIZON || 'SHORT_TERM').trim() || 'SHORT_TERM',
+      lang: String(process.env.TELEGRAM_LANG || '').trim().toLowerCase() === 'en' ? 'en' : 'ar',
+      updatedAt: Date.now(),
+    };
+  };
+
+  const getEffectiveTelegramConfig = (): (ServerTelegramConfig & { source: 'file' | 'session' | 'env' }) | null => {
+    if (serverTelegramConfig?.botToken && serverTelegramConfig?.chatId) {
+      return { ...serverTelegramConfig, source: 'file' };
+    }
+    const sessToken = sanitizeTelegramCredential(autopilotSession?.telegramBotToken);
+    const sessChatId = sanitizeTelegramCredential(autopilotSession?.telegramChatId);
+    if (sessToken && sessChatId) {
+      return {
+        botToken: sessToken,
+        chatId: sessChatId,
+        whaleAlertsEnabled: false,
+        whaleMinUsd: 500000,
+        whaleCooldownSec: 300,
+        lang: 'ar',
+        updatedAt: autopilotSession?.updatedAt || Date.now(),
+        source: 'session',
+      };
+    }
+    const envCfg = getEnvTelegramFallback();
+    if (envCfg) {
+      return { ...envCfg, source: 'env' };
+    }
+    return null;
+  };
+
   let serverTelegramConfig: ServerTelegramConfig | null = loadEncryptedTelegramConfig();
   if (!serverTelegramConfig && autopilotSession?.telegramBotToken?.trim() && autopilotSession?.telegramChatId?.trim()) {
     serverTelegramConfig = {
-      botToken: autopilotSession.telegramBotToken.trim(),
-      chatId: autopilotSession.telegramChatId.trim(),
+      botToken: sanitizeTelegramCredential(autopilotSession.telegramBotToken),
+      chatId: sanitizeTelegramCredential(autopilotSession.telegramChatId),
       whaleAlertsEnabled: false,
       whaleMinUsd: 500000,
       whaleCooldownSec: 300,
@@ -636,51 +710,212 @@ async function startServer() {
   }
   if (serverTelegramConfig) {
     console.log('[24/7 Telegram] Restored persistent encrypted Telegram alert config.');
+  } else if (getEnvTelegramFallback()) {
+    console.log('[24/7 Telegram] Using .env TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID fallback config.');
   }
 
   let lastTelegramSentAt: number | null = null;
   let lastTelegramError: string | null = null;
-  const lastServerWhaleTelegramAt: Record<string, number> = {};
+  let lastTelegramDedupedAt: number | null = null;
+  let telegramDedupSkippedCount = 0;
 
-  const dispatchServerTelegramMessage = async (
-    text: string,
-    opts?: { parseMode?: 'HTML' | null }
-  ): Promise<boolean> => {
-    const tgToken = (
-      serverTelegramConfig?.botToken ||
-      autopilotSession?.telegramBotToken ||
-      ''
-    ).trim();
-    const tgChatId = (
-      serverTelegramConfig?.chatId ||
-      autopilotSession?.telegramChatId ||
-      ''
-    ).trim();
-    if (!tgToken || !tgChatId || !text) return false;
+  const loadTelegramCooldowns = (): Record<string, number> => {
     try {
+      if (!fs.existsSync(telegramCooldownsFile)) return {};
+      const parsed = JSON.parse(fs.readFileSync(telegramCooldownsFile, 'utf8'));
+      const map: Record<string, number> = {};
+      if (parsed && typeof parsed === 'object') {
+        const now = Date.now();
+        for (const [k, v] of Object.entries(parsed)) {
+          const ts = Number(v);
+          // Drop stale cooldown entries older than 24h on boot
+          if (Number.isFinite(ts) && ts > 0 && now - ts < 86400000) {
+            map[k] = ts;
+          }
+        }
+      }
+      return map;
+    } catch {
+      return {};
+    }
+  };
+
+  const telegramAlertCooldownMap: Record<string, number> = loadTelegramCooldowns();
+  const telegramInFlightKeys = new Set<string>();
+
+  const persistTelegramCooldowns = () => {
+    try {
+      const entries = Object.entries(telegramAlertCooldownMap)
+        .filter(([, ts]) => Number.isFinite(ts) && Date.now() - ts < 86400000)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 250);
+      const pruned: Record<string, number> = {};
+      for (const [k, ts] of entries) {
+        pruned[k] = ts;
+      }
+      for (const k of Object.keys(telegramAlertCooldownMap)) {
+        if (!(k in pruned)) delete telegramAlertCooldownMap[k];
+      }
+      fs.writeFileSync(telegramCooldownsFile, JSON.stringify(pruned), { mode: 0o600 });
+    } catch { /* non-fatal */ }
+  };
+
+  const sendTelegramRequestWithRetry = async (
+    botToken: string,
+    chatId: string,
+    text: string,
+    parseMode?: 'HTML' | null
+  ): Promise<{ ok: boolean; error?: string; status?: number; usedPlainFallback?: boolean; attempts: number }> => {
+    const cleanToken = sanitizeTelegramCredential(botToken);
+    const cleanChatId = sanitizeTelegramCredential(chatId);
+    const url = `https://api.telegram.org/bot${encodeURIComponent(cleanToken)}/sendMessage`;
+    const backoffDelaysMs = [1500, 3000];
+    let currentParseMode: 'HTML' | null = parseMode || null;
+    let usedPlainFallback = false;
+    let lastErrMsg = 'Telegram dispatch failed';
+    let lastStatus: number | undefined;
+    let attempts = 0;
+
+    for (let retryIdx = 0; retryIdx <= backoffDelaysMs.length; retryIdx++) {
+      attempts += 1;
       const payload: Record<string, unknown> = {
-        chat_id: tgChatId,
+        chat_id: cleanChatId,
         text,
         disable_web_page_preview: true,
       };
-      if (opts?.parseMode) payload.parse_mode = opts.parseMode;
-      const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
-      const data: any = await resp.json().catch(() => ({}));
-      if (resp.ok && data?.ok) {
-        lastTelegramSentAt = Date.now();
+      if (currentParseMode) {
+        payload.parse_mode = currentParseMode;
+      }
+
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(15000),
+        });
+        lastStatus = resp.status;
+        const data: any = await resp.json().catch(() => ({}));
+
+        if (resp.ok && data?.ok) {
+          return { ok: true, status: resp.status, usedPlainFallback, attempts };
+        }
+
+        const apiDesc = String(data?.description || `HTTP ${resp.status}`);
+        lastErrMsg = apiDesc;
+
+        // Fallback: if HTML parse_mode caused HTTP 400, retry immediately as plain text without parse_mode
+        if (
+          resp.status === 400 &&
+          currentParseMode !== null &&
+          /parse entities|unsupported start tag|unexpected end tag|can't find end tag|entity|parse_mode|html/i.test(apiDesc)
+        ) {
+          console.warn(`[Telegram] HTTP 400 HTML parse error (${apiDesc}); retrying without parse_mode.`);
+          currentParseMode = null;
+          usedPlainFallback = true;
+          attempts += 1;
+          const plainResp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: cleanChatId,
+              text,
+              disable_web_page_preview: true,
+            }),
+            signal: AbortSignal.timeout(15000),
+          });
+          lastStatus = plainResp.status;
+          const plainData: any = await plainResp.json().catch(() => ({}));
+          if (plainResp.ok && plainData?.ok) {
+            return { ok: true, status: plainResp.status, usedPlainFallback: true, attempts };
+          }
+          lastErrMsg = String(plainData?.description || `HTTP ${plainResp.status}`);
+          return { ok: false, error: lastErrMsg, status: plainResp.status, usedPlainFallback: true, attempts };
+        }
+
+        // Non-retryable 4xx (except 429 rate limit)
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
+          return { ok: false, error: lastErrMsg, status: resp.status, usedPlainFallback, attempts };
+        }
+
+        if (retryIdx < backoffDelaysMs.length) {
+          const retryAfterSec = Number(data?.parameters?.retry_after);
+          const waitMs = resp.status === 429 && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(10000, retryAfterSec * 1000)
+            : backoffDelaysMs[retryIdx];
+          console.warn(`[Telegram] Attempt ${attempts} failed (${apiDesc}). Retrying in ${waitMs}ms...`);
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      } catch (err: any) {
+        const realCause = err?.cause?.code || err?.name || err?.message || 'Unknown error';
+        lastErrMsg = String(realCause);
+        console.warn(`[Telegram] Attempt ${attempts} exception:`, realCause);
+        if (retryIdx < backoffDelaysMs.length) {
+          const waitMs = backoffDelaysMs[retryIdx];
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      }
+    }
+
+    return { ok: false, error: lastErrMsg, status: lastStatus, usedPlainFallback, attempts };
+  };
+
+  const dispatchServerTelegramMessage = async (
+    text: string,
+    opts?: { parseMode?: 'HTML' | null; dedupKey?: string; cooldownMs?: number }
+  ): Promise<boolean> => {
+    const effective = getEffectiveTelegramConfig();
+    if (!effective || !text) return false;
+    const tgToken = effective.botToken;
+    const tgChatId = effective.chatId;
+
+    const now = Date.now();
+    const normalizedTextHash = crypto
+      .createHash('sha256')
+      .update(text.replace(/\s+/g, ' ').trim().slice(0, 500))
+      .digest('hex')
+      .slice(0, 16);
+    const textDedupKey = `txt:${normalizedTextHash}`;
+    const explicitKey = opts?.dedupKey ? String(opts.dedupKey).trim().slice(0, 120) : '';
+    const explicitCooldownMs = Number.isFinite(opts?.cooldownMs) && (opts?.cooldownMs ?? 0) > 0
+      ? Number(opts?.cooldownMs)
+      : 120000;
+    const textCooldownMs = 60000;
+
+    if (
+      (explicitKey && (telegramInFlightKeys.has(explicitKey) || now - (telegramAlertCooldownMap[explicitKey] || 0) < explicitCooldownMs)) ||
+      telegramInFlightKeys.has(textDedupKey) ||
+      now - (telegramAlertCooldownMap[textDedupKey] || 0) < textCooldownMs
+    ) {
+      telegramDedupSkippedCount += 1;
+      lastTelegramDedupedAt = now;
+      return false;
+    }
+
+    if (explicitKey) telegramInFlightKeys.add(explicitKey);
+    telegramInFlightKeys.add(textDedupKey);
+
+    try {
+      const result = await sendTelegramRequestWithRetry(tgToken, tgChatId, text, opts?.parseMode);
+      if (result.ok) {
+        const sentTs = Date.now();
+        lastTelegramSentAt = sentTs;
         lastTelegramError = null;
+        if (explicitKey) telegramAlertCooldownMap[explicitKey] = sentTs;
+        telegramAlertCooldownMap[textDedupKey] = sentTs;
+        persistTelegramCooldowns();
         return true;
       }
-      lastTelegramError = String(data?.description || `HTTP ${resp.status}`);
+      lastTelegramError = String(result.error || 'Telegram dispatch failed');
       return false;
     } catch (err: any) {
-      lastTelegramError = String(err?.message || 'Telegram dispatch failed');
+      const realCause = err?.cause?.code || err?.name || err?.message || 'Telegram dispatch failed';
+      lastTelegramError = String(realCause);
+      console.warn('[Telegram] Background dispatch error:', realCause);
       return false;
+    } finally {
+      if (explicitKey) telegramInFlightKeys.delete(explicitKey);
+      telegramInFlightKeys.delete(textDedupKey);
     }
   };
 
@@ -921,20 +1156,19 @@ async function startServer() {
                 }
               }
               // 24/7 Server-side Whale Alert dispatch to Telegram even when user phone/app is off
+              const effectiveTg = getEffectiveTelegramConfig();
               if (
-                serverTelegramConfig?.whaleAlertsEnabled &&
-                serverTelegramConfig.botToken &&
-                serverTelegramConfig.chatId &&
-                usdValue >= Math.max(50000, Number(serverTelegramConfig.whaleMinUsd) || 500000)
+                effectiveTg?.whaleAlertsEnabled &&
+                usdValue >= Math.max(50000, Number(effectiveTg.whaleMinUsd) || 500000)
               ) {
                 const nowWs = Date.now();
-                const cooldownMs = Math.max(30, Number(serverTelegramConfig.whaleCooldownSec) || 300) * 1000;
-                const prevSent = lastServerWhaleTelegramAt[sym] || 0;
-                if (nowWs - prevSent >= cooldownMs) {
-                  lastServerWhaleTelegramAt[sym] = nowWs;
-                  const isAr = serverTelegramConfig.lang !== 'en';
+                const cooldownMs = Math.max(30, Number(effectiveTg.whaleCooldownSec) || 300) * 1000;
+                const isSell = Boolean(payload.m);
+                const whaleKey = `whale:${sym}`;
+                const prevSent = telegramAlertCooldownMap[whaleKey] || 0;
+                if (nowWs - prevSent >= cooldownMs && !telegramInFlightKeys.has(whaleKey)) {
+                  const isAr = effectiveTg.lang !== 'en';
                   const usdFmt = Math.round(usdValue).toLocaleString('en-US');
-                  const isSell = Boolean(payload.m);
                   const dirText = isAr
                     ? (isSell ? 'ضغط بيع حيتاني 🔴' : 'تجميع / شراء حيتاني 🟢')
                     : (isSell ? 'Whale Sell Pressure 🔴' : 'Whale Buy Accumulation 🟢');
@@ -950,7 +1184,11 @@ async function startServer() {
                       `💵 Price: <code>${safePrice}</code>\n` +
                       `🧭 Direction: <b>${dirText}</b>\n` +
                       `⏰ ${new Date(nowWs).toLocaleTimeString()}`;
-                  void dispatchServerTelegramMessage(msgHtml, { parseMode: 'HTML' });
+                  void dispatchServerTelegramMessage(msgHtml, {
+                    parseMode: 'HTML',
+                    dedupKey: whaleKey,
+                    cooldownMs,
+                  });
                 }
               }
             }
@@ -1397,6 +1635,7 @@ async function startServer() {
     // Dispatch instant Telegram alert on 24/7 background trade opens/exits/closes/protections/errors even when user closed app
     const isTradeOrAlertEvent =
       evt.id.startsWith('srv-open-') ||
+      evt.id.startsWith('srv-opp-') ||
       evt.id.startsWith('srv-close-') ||
       evt.id.startsWith('srv-exit-') ||
       evt.id.startsWith('srv-tp-') ||
@@ -1405,12 +1644,76 @@ async function startServer() {
       evt.id.startsWith('srv-err-') ||
       evt.id.startsWith('srv-min-notional-');
     if (isTradeOrAlertEvent) {
+      const effectiveTg = getEffectiveTelegramConfig();
       const msgText =
-        serverTelegramConfig?.lang === 'en'
+        effectiveTg?.lang === 'en'
           ? `${evt.aiExplanationEn || evt.aiExplanationAr || evt.symbol}`
           : `${evt.aiExplanationAr || evt.aiExplanationEn || evt.symbol}`;
-      void dispatchServerTelegramMessage(msgText, { parseMode: null });
+      const normSym = String(evt.symbol || 'GLOBAL').toUpperCase().replace(/[^A-Z0-9]/g, '');
+      let dedupKey = `evt:${evt.id}`;
+      let cooldownMs = 120000;
+      if (evt.id.startsWith('srv-min-notional-')) {
+        dedupKey = 'min-notional';
+        cooldownMs = 600000;
+      } else if (evt.id.startsWith('srv-err-')) {
+        dedupKey = `err:${normSym}`;
+        cooldownMs = 180000;
+      } else if (evt.id.startsWith('srv-opp-')) {
+        // Group opportunity alerts per symbol so repeated scans never spam
+        dedupKey = `opp:${normSym}:${evt.id.includes('-BEARISH') ? 'BEARISH' : evt.id.includes('-BULLISH') ? 'BULLISH' : 'ANY'}`;
+        cooldownMs = 900000;
+      } else if (evt.id.startsWith('srv-exit-') || evt.id.startsWith('srv-close-')) {
+        dedupKey = `exit:${normSym}:${evt.profit ?? ''}`;
+        cooldownMs = 60000;
+      } else if (evt.id.startsWith('srv-tp-') || evt.id.startsWith('srv-sl-') || evt.id.startsWith('srv-trail-')) {
+        dedupKey = `prot:${normSym}:${evt.milestonePercentage ?? ''}`;
+        cooldownMs = 90000;
+      } else if (evt.id.startsWith('srv-open-')) {
+        dedupKey = `open:${evt.id}`;
+        cooldownMs = 300000;
+      }
+      void dispatchServerTelegramMessage(msgText, { parseMode: null, dedupKey, cooldownMs });
     }
+  };
+
+  let lastOpportunityAlertAt: number | null = null;
+  let lastOpportunitySymbol: string | null = null;
+
+  const formatReboundOpportunityText = (
+    top: ReboundScanCandidate,
+    opts: { timeframe: string; btcTrend: string; scannedTotal?: number; lang: 'ar' | 'en'; mode: 'OPPORTUNITY' | 'OPENED'; leverage?: number }
+  ): string => {
+    const isBuy = top.signal === 'BUY' || top.direction === 'BULLISH';
+    const dirTagAr = isBuy ? 'شراء صعودي (LONG 📈)' : 'بيع هبوطي (SHORT 📉)';
+    const dirTagEn = isBuy ? 'BUY / LONG 📈' : 'SELL / SHORT 📉';
+    const scanMetaAr = opts.scannedTotal ? ` • فحص ${opts.scannedTotal} عملة` : '';
+    const scanMetaEn = opts.scannedTotal ? ` • Scanned ${opts.scannedTotal}` : '';
+    if (opts.lang === 'en') {
+      const header = opts.mode === 'OPENED'
+        ? `🎯 [24/7 Trade Opened • Confirmed Rebound ${top.strengthPct}%] ${top.symbol} (${dirTagEn}${opts.leverage ? ` • ${opts.leverage}x` : ''})`
+        : `🔎 [24/7 Opportunity Radar • ${opts.timeframe}${scanMetaEn}] ${top.symbol} (${dirTagEn})`;
+      return (
+        `${header}\n` +
+        `🛡️ Rebound Strength: ${top.strengthPct}%\n` +
+        `📌 Rebound Type: ${top.directionLabelEn}\n` +
+        `📖 Explanation: ${top.verdictEn}\n` +
+        `💡 Advice: ${top.adviceEn}\n` +
+        `💵 Price: $${top.price} | Vol: ${top.volRatio}x | RSI15: ${top.rsi15m} | BTC: ${opts.btcTrend}\n` +
+        `🎯 TP1: $${top.plan.tp1} | TP2: $${top.plan.tp2} | SL: $${top.plan.stopLoss}`
+      );
+    }
+    const header = opts.mode === 'OPENED'
+      ? `🎯 [تم فتح صفقة 24/7 • ارتداد مؤكد ${top.strengthPct}%] ${top.symbol} (${dirTagAr}${opts.leverage ? ` • رافعة ${opts.leverage}x` : ''})`
+      : `🔎 [رادار الفرص 24/7 • ${opts.timeframe}${scanMetaAr}] ${top.symbol} (${dirTagAr})`;
+    return (
+      `${header}\n` +
+      `🛡️ نسبة الارتداد: ${top.strengthPct}%\n` +
+      `📌 نوع الارتداد: ${top.directionLabelAr}\n` +
+      `📖 الشرح والتحليل: ${top.verdictAr}\n` +
+      `💡 النصيحة: ${top.adviceAr}\n` +
+      `💵 السعر: $${top.price} | الفوليوم: ${top.volRatio}x | RSI15: ${top.rsi15m} | BTC: ${opts.btcTrend}\n` +
+      `🎯 TP1: $${top.plan.tp1} | TP2: $${top.plan.tp2} | SL: $${top.plan.stopLoss}`
+    );
   };
 
   const getFuturesSymbolLimits = async (
@@ -2976,6 +3279,7 @@ STRICT RULES:
       let bestRsi = 50;
       let bestLimits: { decimals: number; priceDecimals: number; minNotional: number } = { decimals: 1, priceDecimals: 2, minNotional: 5 };
       let bestReboundStrength = 0;
+      let bestReboundCandidate: ReboundScanCandidate | null = null;
 
       let lastHuntDiag: { scannedTotal: number; closestSymbol?: string; closestPct?: number; closestVerdictAr?: string; closestVerdictEn?: string; minStr: number } | null = null;
       // Full-Binance Strong Confirmed Rebound Hunter (up to 98%): prioritizes #1 verified rebound across ALL liquid USDT Futures
@@ -3052,6 +3356,7 @@ STRICT RULES:
               bestRsi = top.rsi15m;
               bestLimits = topLimits;
               bestReboundStrength = top.strengthPct;
+              bestReboundCandidate = top;
               bestDecision = {
                 action: top.signal,
                 score: Math.max(top.strengthPct, top.decisionScore),
@@ -3377,16 +3682,31 @@ STRICT RULES:
           }
         } catch { /* server loop still enforces -12% SL */ }
 
+        const openTf = sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m');
         pushAutopilotEvent({
           id: `srv-open-${orderData.orderId}-${Date.now()}`,
           symbol: bestPairSym,
           timestamp: Date.now(),
-          aiExplanationAr: bestReboundStrength >= 75
-            ? `🎯 [صيد ارتداد قوي مؤكد ${bestReboundStrength}%] تم فتح صفقة ${tradeSide === 'LONG' ? 'شراء صعودي 📈' : 'بيع هبوطي 📉'} على ${bestPairSym} تلقائياً بعد فحص بينانس بالكامل (رافعة ${currentLev}x | وقف -12% | هدف +26%).`
-            : `🤖 [تداول خلفي آمن 24/7] تم فتح صفقة ${tradeSide === 'LONG' ? 'شراء 📈' : 'بيع 📉'} لزوج ${bestPairSym} بتوافق BTC والـ 1H والـ 5M (تقييم ${bestDecision.score} | رافعة ${currentLev}x | وقف -12% | هدف +26%).`,
-          aiExplanationEn: bestReboundStrength >= 75
-            ? `🎯 [Strong Confirmed Rebound ${bestReboundStrength}%] Auto-entered ${tradeSide} on ${bestPairSym} from full-Binance scan (${currentLev}x | -12% SL | +26% TP).`
-            : `🤖 [24/7 Safe Autopilot] Opened ${tradeSide} on ${bestPairSym} aligned with BTC+1H+5M (Score ${bestDecision.score} | ${currentLev}x | -12% SL | +26% TP).`
+          aiExplanationAr: bestReboundCandidate
+            ? formatReboundOpportunityText(bestReboundCandidate, {
+                timeframe: openTf,
+                btcTrend,
+                scannedTotal: lastHuntDiag?.scannedTotal,
+                lang: 'ar',
+                mode: 'OPENED',
+                leverage: currentLev,
+              })
+            : `🤖 [تداول خلفي آمن 24/7] تم فتح صفقة ${tradeSide === 'LONG' ? 'شراء 📈' : 'بيع 📉'} لزوج ${bestPairSym} بتوافق BTC والـ 1H والـ 5M (تقييم ${bestDecision.score} | رافعة ${currentLev}x | وقف -${hRisk.stopLossRoe}% | هدف +${hRisk.tp2Roe}%).`,
+          aiExplanationEn: bestReboundCandidate
+            ? formatReboundOpportunityText(bestReboundCandidate, {
+                timeframe: openTf,
+                btcTrend,
+                scannedTotal: lastHuntDiag?.scannedTotal,
+                lang: 'en',
+                mode: 'OPENED',
+                leverage: currentLev,
+              })
+            : `🤖 [24/7 Safe Autopilot] Opened ${tradeSide} on ${bestPairSym} aligned with BTC+1H+5M (Score ${bestDecision.score} | ${currentLev}x | -${hRisk.stopLossRoe}% SL | +${hRisk.tp2Roe}% TP).`
         });
       } else {
         const lastWarn = autopilotState.lastErrorToastAt[cleanTarget] || 0;
@@ -3409,11 +3729,89 @@ STRICT RULES:
     }
   };
 
+  // Independent 24/7 Opportunity Radar: scans Binance & alerts Telegram whenever a confirmed rebound exists,
+  // even when the user's phone/app is closed or Autopilot trading is paused/full.
+  let isOpportunityRadarRunning = false;
+  const runServerOpportunityRadarTick = async () => {
+    if (isOpportunityRadarRunning) return;
+    const effectiveTg = getEffectiveTelegramConfig();
+    if (!effectiveTg || effectiveTg.opportunityAlertsEnabled === false) return;
+
+    isOpportunityRadarRunning = true;
+    try {
+      const tf = effectiveTg.reboundTimeframe || autopilotSession?.reboundTimeframe || '5m';
+      const minStr = Math.max(68, Math.min(95, Number(effectiveTg.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78)));
+      const horizon = normalizeTradingHorizon(effectiveTg.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const isTestnet = autopilotSession?.useTestnet === true;
+      const lev = Math.max(1, Math.min(50, Number(autopilotSession?.leverage) || 8));
+
+      const hunt = await scanAllBinanceForBestRebound({
+        timeframe: tf,
+        minStrength: minStr,
+        horizon,
+        sideBias: autopilotSession?.sideBias,
+        leverage: lev,
+        isTestnet,
+      });
+
+      const top = hunt.bestConfirmed;
+      if (!top || !top.isStrongConfirmed || top.strengthPct < minStr || (top.signal !== 'BUY' && top.signal !== 'SELL')) {
+        return;
+      }
+
+      const normSym = formatFuturesSymbol(top.symbol);
+      const oppKey = `opp:${normSym}:${top.direction}`;
+      if (
+        telegramInFlightKeys.has(oppKey) ||
+        Date.now() - (telegramAlertCooldownMap[oppKey] || 0) < 900000
+      ) {
+        return;
+      }
+
+      const msgAr = formatReboundOpportunityText(top, {
+        timeframe: tf,
+        btcTrend: hunt.btcTrend,
+        scannedTotal: hunt.scannedTotal,
+        lang: 'ar',
+        mode: 'OPPORTUNITY',
+      });
+      const msgEn = formatReboundOpportunityText(top, {
+        timeframe: tf,
+        btcTrend: hunt.btcTrend,
+        scannedTotal: hunt.scannedTotal,
+        lang: 'en',
+        mode: 'OPPORTUNITY',
+      });
+
+      lastOpportunityAlertAt = Date.now();
+      lastOpportunitySymbol = top.symbol;
+      pushAutopilotEvent({
+        id: `srv-opp-${Date.now()}-${normSym}-${top.direction}`,
+        symbol: top.symbol,
+        timestamp: lastOpportunityAlertAt,
+        isMilestone: true,
+        aiExplanationAr: msgAr,
+        aiExplanationEn: msgEn,
+      });
+    } catch {
+      // Keep radar quiet on transient network blips
+    } finally {
+      isOpportunityRadarRunning = false;
+    }
+  };
+
   startServerBinanceWebSocket();
 
   const autopilotInterval = setInterval(() => {
     runServerAutopilotTick();
   }, 12000);
+
+  setTimeout(() => {
+    void runServerOpportunityRadarTick();
+  }, 15000);
+  const opportunityRadarInterval = setInterval(() => {
+    void runServerOpportunityRadarTick();
+  }, 60000);
 
   // Sync 24/7 Server Background Autopilot Config & Encrypted Session
   app.post('/api/autopilot/sync', (req, res) => {
@@ -3491,12 +3889,12 @@ STRICT RULES:
           ? body.reboundTimeframe.trim()
           : (autopilotSession?.reboundTimeframe ?? '5m'),
         telegramBotToken:
-          typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
-            ? body.telegramBotToken.trim()
+          typeof body.telegramBotToken === 'string' && sanitizeTelegramCredential(body.telegramBotToken)
+            ? sanitizeTelegramCredential(body.telegramBotToken)
             : (autopilotSession?.telegramBotToken || serverTelegramConfig?.botToken || ''),
         telegramChatId:
-          typeof body.telegramChatId === 'string' && body.telegramChatId.trim()
-            ? body.telegramChatId.trim()
+          typeof body.telegramChatId === 'string' && sanitizeTelegramCredential(body.telegramChatId)
+            ? sanitizeTelegramCredential(body.telegramChatId)
             : (autopilotSession?.telegramChatId || serverTelegramConfig?.chatId || ''),
         updatedAt: Date.now()
       };
@@ -3534,7 +3932,7 @@ STRICT RULES:
       res.json({
         success: true,
         active: true,
-        telegramConfigured: Boolean(serverTelegramConfig?.botToken && serverTelegramConfig?.chatId),
+        telegramConfigured: Boolean(getEffectiveTelegramConfig()),
         managedSymbols: autopilotSession.managedSymbols
       });
     } catch (err: any) {
@@ -3542,7 +3940,7 @@ STRICT RULES:
     }
   });
 
-  // Standalone 24/7 Telegram configuration sync (persists even when Autopilot is idle or paused)
+  // Standalone 24/7 Telegram configuration sync (persists even when Autopilot is idle or paused; supports .env fallback)
   app.post('/api/autopilot/telegram', (req, res) => {
     try {
       const body = req.body || {};
@@ -3554,22 +3952,31 @@ STRICT RULES:
           autopilotSession.telegramChatId = '';
           saveEncryptedAutopilotSession(autopilotSession);
         }
-        res.json({ success: true, telegramConfigured: false, whaleAlertsEnabled: false });
+        const envFallback = getEnvTelegramFallback();
+        res.json({
+          success: true,
+          telegramConfigured: Boolean(envFallback),
+          telegramSource: envFallback ? 'env' : null,
+          whaleAlertsEnabled: Boolean(envFallback?.whaleAlertsEnabled),
+        });
         return;
       }
 
-      const incomingToken = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
-      const incomingChatId = typeof body.telegramChatId === 'string' ? body.telegramChatId.trim() : '';
-      const nextToken = incomingToken || serverTelegramConfig?.botToken || autopilotSession?.telegramBotToken || '';
-      const nextChatId = incomingChatId || serverTelegramConfig?.chatId || autopilotSession?.telegramChatId || '';
+      const incomingToken = sanitizeTelegramCredential(body.telegramBotToken);
+      const incomingChatId = sanitizeTelegramCredential(body.telegramChatId);
+      const currentEffective = getEffectiveTelegramConfig();
+      const nextToken = incomingToken || currentEffective?.botToken || '';
+      const nextChatId = incomingChatId || currentEffective?.chatId || '';
 
       if (!nextToken || !nextChatId) {
         res.json({
           success: true,
           telegramConfigured: false,
+          telegramSource: null,
           whaleAlertsEnabled: false,
           lastTelegramSentAt,
           lastTelegramError,
+          telegramDedupSkippedCount,
         });
         return;
       }
@@ -3580,16 +3987,32 @@ STRICT RULES:
         whaleAlertsEnabled:
           typeof body.whaleAlertsEnabled === 'boolean'
             ? body.whaleAlertsEnabled
-            : (serverTelegramConfig?.whaleAlertsEnabled ?? false),
+            : (currentEffective?.whaleAlertsEnabled ?? false),
         whaleMinUsd:
           Number.isFinite(Number(body.whaleMinUsd)) && Number(body.whaleMinUsd) > 0
             ? Number(body.whaleMinUsd)
-            : (serverTelegramConfig?.whaleMinUsd ?? 500000),
+            : (currentEffective?.whaleMinUsd ?? 500000),
         whaleCooldownSec:
           Number.isFinite(Number(body.whaleCooldownSec)) && Number(body.whaleCooldownSec) >= 30
             ? Number(body.whaleCooldownSec)
-            : (serverTelegramConfig?.whaleCooldownSec ?? 300),
-        lang: body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (serverTelegramConfig?.lang ?? 'ar')),
+            : (currentEffective?.whaleCooldownSec ?? 300),
+        opportunityAlertsEnabled:
+          typeof body.opportunityAlertsEnabled === 'boolean'
+            ? body.opportunityAlertsEnabled
+            : (currentEffective?.opportunityAlertsEnabled ?? true),
+        reboundTimeframe:
+          typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
+            ? body.reboundTimeframe.trim()
+            : (currentEffective?.reboundTimeframe ?? autopilotSession?.reboundTimeframe ?? '5m'),
+        reboundMinStrength:
+          Number.isFinite(Number(body.reboundMinStrength))
+            ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
+            : (currentEffective?.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78),
+        tradingHorizon:
+          typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()
+            ? body.tradingHorizon.trim()
+            : (currentEffective?.tradingHorizon ?? autopilotSession?.tradingHorizon ?? 'SHORT_TERM'),
+        lang: body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (currentEffective?.lang ?? 'ar')),
         updatedAt: Date.now(),
       };
       saveEncryptedTelegramConfig(serverTelegramConfig);
@@ -3600,12 +4023,20 @@ STRICT RULES:
         saveEncryptedAutopilotSession(autopilotSession);
       }
 
+      // Kick off an immediate background opportunity scan when Telegram config is saved/updated
+      setTimeout(() => void runServerOpportunityRadarTick(), 1500);
+
       res.json({
         success: true,
         telegramConfigured: true,
+        telegramSource: 'file',
         whaleAlertsEnabled: Boolean(serverTelegramConfig.whaleAlertsEnabled),
+        opportunityAlertsEnabled: serverTelegramConfig.opportunityAlertsEnabled !== false,
+        lastOpportunityAlertAt,
+        lastOpportunitySymbol,
         lastTelegramSentAt,
         lastTelegramError,
+        telegramDedupSkippedCount,
       });
     } catch (err: any) {
       res.status(500).json({ success: false, error: err?.message || 'Failed to save Telegram config' });
@@ -3613,16 +4044,20 @@ STRICT RULES:
   });
 
   app.get('/api/autopilot/status', (_req, res) => {
+    const effectiveTg = getEffectiveTelegramConfig();
     res.json({
       success: true,
       active: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
-      telegramConfigured: Boolean(
-        (serverTelegramConfig?.botToken && serverTelegramConfig?.chatId) ||
-        (autopilotSession?.telegramBotToken && autopilotSession?.telegramChatId)
-      ),
-      whaleAlertsEnabled: Boolean(serverTelegramConfig?.whaleAlertsEnabled),
+      telegramConfigured: Boolean(effectiveTg),
+      telegramSource: effectiveTg?.source || null,
+      whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
+      opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
+      lastOpportunityAlertAt,
+      lastOpportunitySymbol,
       lastTelegramSentAt,
       lastTelegramError,
+      lastTelegramDedupedAt,
+      telegramDedupSkippedCount,
       lastTickAt: autopilotState.lastTickAt,
       activePositionsCount: autopilotState.activePositionsCount,
       walletBalance: autopilotState.walletBalance,
@@ -3651,6 +4086,7 @@ STRICT RULES:
     const mem = process.memoryUsage();
     const providedToken = extractRequestVpsToken(req);
     const tokenValid = !enforceVpsToken || providedToken === configuredVpsToken;
+    const effectiveTg = getEffectiveTelegramConfig();
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
@@ -3659,12 +4095,14 @@ STRICT RULES:
       memoryMb: Math.round(mem.rss / (1024 * 1024)),
       botEnabled,
       autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
-      telegramConfigured: Boolean(
-        (serverTelegramConfig?.botToken && serverTelegramConfig?.chatId) ||
-        (autopilotSession?.telegramBotToken && autopilotSession?.telegramChatId)
-      ),
-      whaleAlertsEnabled: Boolean(serverTelegramConfig?.whaleAlertsEnabled),
+      telegramConfigured: Boolean(effectiveTg),
+      telegramSource: effectiveTg?.source || null,
+      whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
+      opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
+      lastOpportunityAlertAt,
+      lastOpportunitySymbol,
       lastTelegramSentAt,
+      telegramDedupSkippedCount,
       activePositionsCount: autopilotState.activePositionsCount,
       lastTickAt: autopilotState.lastTickAt || null,
       tokenRequired: enforceVpsToken,
@@ -7409,42 +7847,21 @@ Communication Guidelines:
         return;
       }
 
-      const telegramUrl = `https://api.telegram.org/bot${encodeURIComponent(String(botToken).trim())}/sendMessage`;
-
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 10000);
-
-      try {
-        const response = await fetch(telegramUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            chat_id: String(chatId).trim(),
-            text: message,
-            parse_mode: 'HTML'
-          }),
-          signal: controller.signal
-        });
-
-        clearTimeout(timeoutId);
-
-        const responseData: any = await response.json();
-        if (response.ok && responseData.ok) {
-          lastTelegramSentAt = Date.now();
-          lastTelegramError = null;
-          res.json({ success: true });
-        } else {
-          lastTelegramError = responseData.description || 'Telegram API rejected the message.';
-          res.status(400).json({ success: false, error: lastTelegramError });
-        }
-      } catch (fetchErr: any) {
-        clearTimeout(timeoutId);
-        lastTelegramError = String(fetchErr?.message || 'Telegram dispatch failed');
-        throw fetchErr;
+      const result = await sendTelegramRequestWithRetry(String(botToken), String(chatId), String(message), 'HTML');
+      if (result.ok) {
+        lastTelegramSentAt = Date.now();
+        lastTelegramError = null;
+        res.json({ success: true, usedPlainFallback: Boolean(result.usedPlainFallback), attempts: result.attempts });
+      } else {
+        lastTelegramError = String(result.error || 'Telegram API rejected the message.');
+        const httpStatus = result.status && result.status >= 400 && result.status < 500 ? 400 : 502;
+        res.status(httpStatus).json({ success: false, error: lastTelegramError, attempts: result.attempts });
       }
     } catch (err: any) {
-      console.warn('Telegram API proxy dispatcher warning (suppressed):', err.message || err);
-      res.status(500).json({ success: false, error: err.message || 'Fatal error dispatching message to Telegram gateway.' });
+      const realCause = err?.cause?.code || err?.name || err?.message || 'Fatal error dispatching message to Telegram gateway.';
+      lastTelegramError = String(realCause);
+      console.warn('Telegram API proxy dispatcher warning:', realCause);
+      res.status(500).json({ success: false, error: String(realCause) });
     }
   });
 

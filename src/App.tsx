@@ -1588,6 +1588,9 @@ export default function App() {
   const [protectionSettings, setProtectionSettings] = useState<ProtectionSettings>(() => loadProtectionSettings());
   const protectionSettingsRef = useRef<ProtectionSettings>(protectionSettings);
   const lastWhaleTelegramMapRef = useRef<Record<string, number>>({});
+  const lastTelegramToastMapRef = useRef<Record<string, number>>({});
+  const serverTelegramWhaleActiveRef = useRef<boolean>(false);
+  const serverTelegramOppActiveRef = useRef<boolean>(false);
   const flushCloudSyncNowRef = useRef<(force?: boolean) => void>(() => {});
   const inflightCloudSyncHashRef = useRef<string>("");
   const loadingRef = useRef<boolean>(loading);
@@ -1846,10 +1849,10 @@ export default function App() {
       handleTriggerToast({
         id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
         botId: "system",
-        botType: "GRID",
         symbol: parsedSymbol,
-        profit: 0.0,
         timestamp: Date.now(),
+        aiExplanationAr: `✅ تم إضافة ${parsedSymbol} إلى قائمة المراقبة.`,
+        aiExplanationEn: `✅ Added ${parsedSymbol} to your watch-list.`,
       });
     } catch (e) {
       setAddCoinFeedback({
@@ -2065,10 +2068,10 @@ export default function App() {
     handleTriggerToast({
       id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
       botId: "system",
-      botType: "GRID",
       symbol: pairToRemove.symbol,
-      profit: 0.0,
       timestamp: Date.now(),
+      aiExplanationAr: `🗑️ تم إزالة ${pairToRemove.symbol} من قائمة المراقبة.`,
+      aiExplanationEn: `🗑️ Removed ${pairToRemove.symbol} from your watch-list.`,
     });
   };
 
@@ -2105,10 +2108,10 @@ export default function App() {
     handleTriggerToastRef.current({
       id: `toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
       botId: "system",
-      botType: "GRID",
       symbol: pairToRemove.symbol,
-      profit: 0.0,
       timestamp: Date.now(),
+      aiExplanationAr: `🗑️ تم إزالة ${pairToRemove.symbol} من قائمة المراقبة.`,
+      aiExplanationEn: `🗑️ Removed ${pairToRemove.symbol} from your watch-list.`,
     });
   }, [setPairs]);
 
@@ -2148,6 +2151,20 @@ export default function App() {
 
   // Helper to send beautiful, real-time Telegram alerts with custom ASCII charts (رسوم بيانية)
   const sendTelegramNotification = useCallback(async (toast: ToastNotification) => {
+    // Server-originated 24/7 Autopilot events (srv-*) are already dispatched directly by server.ts
+    if (toast.id && toast.id.startsWith("srv-")) {
+      return;
+    }
+    // Skip redundant frontend Telegram alert when 24/7 server opportunity radar is actively dispatching alerts
+    if (
+      serverTelegramOppActiveRef.current &&
+      (toast.botId === "full-binance-rebound-hunter" || toast.botId === "rebound-radar") &&
+      !(toast.aiExplanationAr || "").includes("تم دخول") &&
+      !(toast.aiExplanationEn || "").includes("Auto-entered")
+    ) {
+      return;
+    }
+
     // Read from ref to always ensure we get the latest saved token/ID in real-time background threads
     const { telegramBotToken, telegramChatId } = apiConnectionRef.current || {};
     
@@ -2159,6 +2176,23 @@ export default function App() {
         "[Telegram Guard] Telegram notifications skipped: User did not configure telegram credentials.",
       );
       return;
+    }
+
+    // Anti-spam deduplication for UI-originated alerts (60s cooldown per identical alert key)
+    const nowTg = Date.now();
+    const dedupKey = `${toast.symbol || "GLOBAL"}:${toast.isError ? "err" : "ok"}:${(toast.aiExplanationAr || toast.aiExplanationEn || "").replace(/\s+/g, " ").trim().slice(0, 80)}`;
+    const prevTg = lastTelegramToastMapRef.current[dedupKey] || 0;
+    if (nowTg - prevTg < 60000) {
+      return;
+    }
+    lastTelegramToastMapRef.current[dedupKey] = nowTg;
+    const tgKeys = Object.keys(lastTelegramToastMapRef.current);
+    if (tgKeys.length > 100) {
+      for (const k of tgKeys) {
+        if (nowTg - lastTelegramToastMapRef.current[k] > 300000) {
+          delete lastTelegramToastMapRef.current[k];
+        }
+      }
     }
 
     const isAr = lang === "ar";
@@ -2210,31 +2244,62 @@ export default function App() {
         ? `📋 <b>حصة تأمين المحفظة (Safety Guarantee Break):</b>\n<code>[████████████████████] 100% SECURED</code>\n<code>الرصيد المحرر: $${recoveredSum} USDT</code>\n<code>مستوى الأمان: 100% (أقصى درجات الحماية الاستباقية)</code>`
         : `📋 <b>Portfolio Safety Standing Visual Chart:</b>\n<code>[████████████████████] 100% SECURED</code>\n<code>Liquidated Balance: $${recoveredSum} USDT</code>\n<code>Vulnerability Risk: 0% (Fully Shielded)</code>`;
     } else if (toast.isMilestone) {
-      title = (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" || toast.botId === "decision-engine")
-        ? `🔎 <b>تنبيه ماسح الفرص${resolvedHorizon ? ` — ${toast.horizonLabelAr || resolvedHorizon.shortLabelAr}` : ""}</b>`
-        : "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
-      const hasProfitNum = typeof toast.profit === "number" && Number.isFinite(toast.profit);
+      const isScannerToast =
+        toast.botId === "sweep-scanner-bot" ||
+        toast.botId === "rebound-radar" ||
+        toast.botId === "full-binance-rebound-hunter" ||
+        toast.botId === "decision-engine";
+      const isNonCloseSystemToast =
+        toast.botId === "whale-tracker-bot" ||
+        toast.botId === "mode-switch" ||
+        toast.botId === "cloud-sync" ||
+        toast.botId === "owner-support" ||
+        toast.botId === "system";
+      title = isScannerToast
+        ? `🔎 <b>${isAr ? "تنبيه فرصة جديدة — ماسح الارتداد" : "New Rebound Opportunity Alert"}${resolvedHorizon ? ` — ${isAr ? (toast.horizonLabelAr || resolvedHorizon.shortLabelAr) : (toast.horizonLabelEn || resolvedHorizon.labelEn)}` : ""}</b>`
+        : isNonCloseSystemToast
+          ? `🔔 <b>${isAr ? "تحديث النظام / الصفقة" : "System / Trade Update"}</b>`
+          : "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
+      const hasProfitNum = !isScannerToast && !isNonCloseSystemToast && typeof toast.profit === "number" && Number.isFinite(toast.profit);
       const profitVal = hasProfitNum ? toast.profit!.toFixed(2) : null;
-      const hasPct = typeof toast.milestonePercentage === "number" && Number.isFinite(toast.milestonePercentage);
+      const hasPct = !isScannerToast && !isNonCloseSystemToast && typeof toast.milestonePercentage === "number" && Number.isFinite(toast.milestonePercentage);
 
-      body = isAr
-        ? `🎉 ${toast.symbol}:${horizonLineAr}\n${hasPct ? `نسبة العائد <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" ? "تم رصد فرصة جديدة من ماسح الفرص" : "تم إغلاق صفقة بنجاح")}${profitVal ? `\n💸 الصافي المضاف للرصيد: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationAr ? `\n\n📌 ${toast.aiExplanationAr}` : ""}`
-        : `🎉 ${toast.symbol}:${horizonLineEn}\n${hasPct ? `Net ROI <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : (toast.botId === "sweep-scanner-bot" || toast.botId === "rebound-radar" ? "New opportunity detected by scanner" : "Trade closed profitably")}${profitVal ? `\n💸 Net Profit Credited: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationEn ? `\n\n📌 ${toast.aiExplanationEn}` : ""}`;
-
-      if (hasPct) {
-        const mPercent = Math.abs(toast.milestonePercentage!);
-        const filled = Math.min(10, Math.max(1, Math.round(mPercent / 5)));
-        const empty = 10 - filled;
-        const progress = "█".repeat(filled) + "░".repeat(empty);
-        asciiChart = isAr
-          ? `📊 <b>مؤشر العائد:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`
-          : `📊 <b>Net Return Chart:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`;
-      } else {
+      if (isScannerToast || isNonCloseSystemToast) {
+        body = isAr
+          ? `${toast.aiExplanationAr || `تم رصد تحديث لزوج ${toast.symbol}`}${horizonLineAr}`
+          : `${toast.aiExplanationEn || `Update detected for ${toast.symbol}`}${horizonLineEn}`;
         asciiChart = "";
+      } else {
+        body = isAr
+          ? `🎉 ${toast.symbol}:${horizonLineAr}\n${hasPct ? `نسبة العائد <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "تم إغلاق صفقة بنجاح"}${profitVal ? `\n💸 الصافي المضاف للرصيد: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationAr ? `\n\n📌 ${toast.aiExplanationAr}` : ""}`
+          : `🎉 ${toast.symbol}:${horizonLineEn}\n${hasPct ? `Net ROI <b>${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</b>` : "Trade closed profitably"}${profitVal ? `\n💸 Net Profit Credited: <b>${toast.profit! >= 0 ? "+" : ""}$${profitVal} USDT</b>` : ""}${toast.aiExplanationEn ? `\n\n📌 ${toast.aiExplanationEn}` : ""}`;
+
+        if (hasPct) {
+          const mPercent = Math.abs(toast.milestonePercentage!);
+          const filled = Math.min(10, Math.max(1, Math.round(mPercent / 5)));
+          const empty = 10 - filled;
+          const progress = "█".repeat(filled) + "░".repeat(empty);
+          asciiChart = isAr
+            ? `📊 <b>مؤشر العائد:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`
+            : `📊 <b>Net Return Chart:</b>\n<code>[${progress}] ${toast.milestonePercentage! >= 0 ? "+" : ""}${toast.milestonePercentage}%</code>`;
+        } else {
+          asciiChart = "";
+        }
       }
     } else {
-      title = "📊 <b>تحديث التداول الآلي (Almoharif Trading Order)</b>";
-      const hasProfitNum = typeof toast.profit === "number" && Number.isFinite(toast.profit);
+      const isNonCloseGeneric =
+        toast.botId === "system" ||
+        toast.botId === "mode-switch" ||
+        toast.botId === "cloud-sync" ||
+        toast.botId === "owner-support" ||
+        toast.botId === "whale-tracker-bot" ||
+        toast.botId === "price-alert" ||
+        toast.botId === "full-binance-rebound-hunter" ||
+        toast.botId === "rebound-radar";
+      title = isNonCloseGeneric
+        ? `🔔 <b>${isAr ? "تحديث النظام والتداول" : "System & Trading Update"}</b>`
+        : "📊 <b>تحديث التداول الآلي (Almoharif Trading Order)</b>";
+      const hasProfitNum = !isNonCloseGeneric && typeof toast.profit === "number" && Number.isFinite(toast.profit);
       const profitLineAr = hasProfitNum
         ? `\n💵 الصافي المحقق: <b>${toast.profit! >= 0 ? "+" : ""}${toast.profit!.toFixed(2)} USDT</b>`
         : "";
@@ -2242,8 +2307,12 @@ export default function App() {
         ? `\n💵 Net Realized PnL: <b>${toast.profit! >= 0 ? "+" : ""}${toast.profit!.toFixed(2)} USDT</b>`
         : "";
       body = isAr
-        ? `🤖 تم معالجة وتحديث الصفقة!\n📊 زوج الأصول: <b>${toast.symbol}</b>${horizonLineAr}\n🦾 الأداة المشغلة: <b>${toast.botType || "AUTO"} System</b>${profitLineAr}` + (toast.aiExplanationAr ? `\n\n📌 <b>التفاصيل الفنية:</b>\n${toast.aiExplanationAr}` : '')
-        : `🤖 Automated trade update!\n📊 Market Pair: <b>${toast.symbol}</b>${horizonLineEn}\n🦾 Module: <b>${toast.botType || "AUTO"} System</b>${profitLineEn}` + (toast.aiExplanationEn ? `\n\n📌 <b>Technical Details:</b>\n${toast.aiExplanationEn}` : '');
+        ? (isNonCloseGeneric && toast.aiExplanationAr
+            ? `${toast.aiExplanationAr}${horizonLineAr}`
+            : `🤖 تم معالجة وتحديث الصفقة!\n📊 زوج الأصول: <b>${toast.symbol}</b>${horizonLineAr}\n🦾 الأداة المشغلة: <b>${toast.botType || "AUTO"} System</b>${profitLineAr}` + (toast.aiExplanationAr ? `\n\n📌 <b>التفاصيل الفنية:</b>\n${toast.aiExplanationAr}` : ''))
+        : (isNonCloseGeneric && toast.aiExplanationEn
+            ? `${toast.aiExplanationEn}${horizonLineEn}`
+            : `🤖 Automated trade update!\n📊 Market Pair: <b>${toast.symbol}</b>${horizonLineEn}\n🦾 Module: <b>${toast.botType || "AUTO"} System</b>${profitLineEn}` + (toast.aiExplanationEn ? `\n\n📌 <b>Technical Details:</b>\n${toast.aiExplanationEn}` : ''));
 
       asciiChart = "";
     }
@@ -2312,7 +2381,10 @@ export default function App() {
         return updated;
       });
 
-      sendTelegramNotification(enrichedToast);
+      // Skip frontend Telegram dispatch for events already sent 24/7 by server.ts
+      if (!(enrichedToast.id && enrichedToast.id.startsWith("srv-"))) {
+        sendTelegramNotification(enrichedToast);
+      }
     }, 0);
   }, [sendTelegramNotification]);
   handleTriggerToastRef.current = handleTriggerToast;
@@ -3037,11 +3109,8 @@ export default function App() {
             handleTriggerToast({
               id: `remote-mode-demo-${Date.now()}`,
               botId: "cloud-sync",
-              botType: "GRID",
               symbol: "SYNC",
-              profit: 0,
               timestamp: Date.now(),
-              isMilestone: true,
               aiExplanationAr: "🔄 تم التحويل تلقائياً إلى الوضع التجريبي مطابقاً لتعديلك في الجهاز الآخر.",
               aiExplanationEn: "🔄 Automatically switched to Demo mode to match your other device.",
             });
@@ -3087,11 +3156,8 @@ export default function App() {
               handleTriggerToast({
                 id: `remote-mode-live-${Date.now()}`,
                 botId: "cloud-sync",
-                botType: "GRID",
                 symbol: "SYNC",
-                profit: 0,
                 timestamp: Date.now(),
-                isMilestone: true,
                 aiExplanationAr: "🔄 تم تفعيل الوضع الحقيقي تلقائياً مطابقاً لتعديلك في الجهاز الآخر.",
                 aiExplanationEn: "🔄 Automatically switched to Live mode to match your other device.",
               });
@@ -3452,11 +3518,8 @@ export default function App() {
       handleTriggerToast({
         id: `support-enter-${Date.now()}`,
         botId: "owner-support",
-        botType: "GRID",
         symbol: freshSubscriber.email || "USER",
-        profit: 0,
         timestamp: Date.now(),
-        isMilestone: true,
         aiExplanationAr: `🛠️ تم الدخول الفعلي إلى حساب المشترك (${freshSubscriber.email || freshSubscriber.id}).`,
         aiExplanationEn: `🛠️ Entered subscriber account (${freshSubscriber.email || freshSubscriber.id}) in Support Mode.`,
       });
@@ -3563,11 +3626,8 @@ export default function App() {
       handleTriggerToast({
         id: `owner-fix-applied-${Date.now()}`,
         botId: "owner-support",
-        botType: "GRID",
         symbol: "SYSTEM",
-        profit: 0,
         timestamp: Date.now(),
-        isMilestone: true,
         aiExplanationAr: "🛠️ تم تحديث وإصلاح إعدادات حسابك من قبل الإدارة بنجاح.",
         aiExplanationEn: "🛠️ Your account settings were updated and repaired by support.",
       });
@@ -3882,11 +3942,8 @@ export default function App() {
       handleTriggerToast({
         id: `remote-repair-${Date.now()}`,
         botId: "owner-support",
-        botType: "GRID",
         symbol: "REPAIR",
-        profit: 0,
         timestamp: Date.now(),
-        isMilestone: true,
         aiExplanationAr: "🔧 تم تنفيذ أمر الإصلاح عن بُعد لحسابك من قبل الإدارة.",
         aiExplanationEn: "🔧 Remote account repair completed by platform support.",
       });
@@ -4451,14 +4508,13 @@ export default function App() {
             handleTriggerToast({
               id: `alert-toast-${Date.now()}-${Math.random().toString().substring(2, 7)}`,
               botId: "price-alert",
-              botType: "GRID", // Or handle dynamically
               symbol: alert.symbol,
-              profit: 0,
               timestamp: Date.now(),
               condition: alert.condition,
               type: alert.type,
               value: alert.value,
-              aiExplanationAr: `⚠️ ${alert.symbol} alert triggered!\n\n${aiAnalysis}`
+              aiExplanationAr: `⚠️ تنبيه سعر لعملة ${alert.symbol}!\n\n${aiAnalysis}`,
+              aiExplanationEn: `⚠️ ${alert.symbol} alert triggered!\n\n${aiAnalysis}`,
             } as any);
           });
         }
@@ -5381,11 +5437,8 @@ export default function App() {
     handleTriggerToast({
       id: `demo-reset-${Date.now()}`,
       botId: "mode-switch",
-      botType: "GRID",
       symbol: "DEMO",
-      profit: 0,
       timestamp: Date.now(),
-      isMilestone: true,
       aiExplanationAr: `🔄 تم إعادة تعيين الرصيد التجريبي إلى ${DEMO_INITIAL_BALANCE} USDT (فوري + عقود آجلة) وتنظيف الصفقات التجريبية.`,
       aiExplanationEn: `🔄 Demo balance reset to ${DEMO_INITIAL_BALANCE} USDT (Spot & Futures) and demo positions cleared.`,
     });
@@ -5423,11 +5476,8 @@ export default function App() {
         handleTriggerToast({
           id: `mode-demo-${Date.now()}`,
           botId: "mode-switch",
-          botType: "GRID",
           symbol: "DEMO",
-          profit: 0,
           timestamp: Date.now(),
-          isMilestone: true,
           aiExplanationAr: `🧪 تم التحويل إلى الوضع التجريبي الآمن واسترجاع رصيدك وصفقاتك التجريبية. تم حفظ بياناتك الحقيقية بأمان لحين العودة.`,
           aiExplanationEn: `🧪 Switched to safe Demo mode and restored your Demo balances & positions. Your live balances are safely backed up.`,
         });
@@ -5441,11 +5491,8 @@ export default function App() {
           handleTriggerToast({
             id: `mode-live-verifying-${Date.now()}`,
             botId: "mode-switch",
-            botType: "GRID",
             symbol: "API",
-            profit: 0,
             timestamp: Date.now(),
-            isMilestone: true,
             aiExplanationAr: "⏳ جاري فحص مفاتيح بينانس المحفوظة وتفعيل التداول الحقيقي...",
             aiExplanationEn: "⏳ Verifying saved Binance API keys to activate Live trading...",
           });
@@ -5478,11 +5525,8 @@ export default function App() {
                 handleTriggerToast({
                   id: `mode-live-verified-${Date.now()}`,
                   botId: "mode-switch",
-                  botType: "GRID",
                   symbol: "LIVE",
-                  profit: 0,
                   timestamp: Date.now(),
-                  isMilestone: true,
                   aiExplanationAr: "⚡ تم تأكيد ربط بينانس وتفعيل وضع التداول الحقيقي بنجاح!",
                   aiExplanationEn: "⚡ Binance API connection verified and Live trading activated!",
                 });
@@ -5500,9 +5544,7 @@ export default function App() {
                 handleTriggerToast({
                   id: `mode-live-verify-failed-${Date.now()}`,
                   botId: "mode-switch",
-                  botType: "GRID",
                   symbol: "API",
-                  profit: 0,
                   timestamp: Date.now(),
                   isVolatilityWarning: true,
                   aiExplanationAr: errMsgAr,
@@ -5515,9 +5557,7 @@ export default function App() {
               handleTriggerToast({
                 id: `mode-live-verify-err-${Date.now()}`,
                 botId: "mode-switch",
-                botType: "GRID",
                 symbol: "API",
-                profit: 0,
                 timestamp: Date.now(),
                 isVolatilityWarning: true,
                 aiExplanationAr: `⚠️ تعذر الاتصال بالخادم لفحص المفاتيح (${err?.message || "Network error"}).`,
@@ -5535,9 +5575,7 @@ export default function App() {
         handleTriggerToast({
           id: `mode-live-blocked-${Date.now()}`,
           botId: "mode-switch",
-          botType: "GRID",
           symbol: "API",
-          profit: 0,
           timestamp: Date.now(),
           isVolatilityWarning: true,
           aiExplanationAr: "⚠️ لا يوجد ربط API صالح حالياً. تم الإبقاء على الوضع التجريبي، يرجى ربط مفاتيح بينانس في تبويب الأمان لتفعيل التداول الحقيقي.",
@@ -5600,11 +5638,8 @@ export default function App() {
       handleTriggerToast({
         id: `mode-live-${Date.now()}`,
         botId: "mode-switch",
-        botType: "GRID",
         symbol: "LIVE",
-        profit: 0,
         timestamp: Date.now(),
-        isMilestone: true,
         aiExplanationAr: "⚡ تم تفعيل وضع التداول الحقيقي ومزامنته فوراً مع التطبيق والمنصة.",
         aiExplanationEn: "⚡ Live trading mode activated and synced instantly across app & web.",
       });
@@ -7406,8 +7441,9 @@ export default function App() {
     classification_ar: string;
     classification_en: string;
   }) => {
-    // External Telegram Whale Alert Channel (independent of auto-trading switch, honors min USD & cooldown)
+    // External Telegram Whale Alert Channel (skip client send when 24/7 VPS WebSocket is already dispatching whale alerts)
     if (
+      !serverTelegramWhaleActiveRef.current &&
       protectionSettingsRef.current.telegramWhaleAlertsEnabled &&
       signal.usdValue >= protectionSettingsRef.current.telegramWhaleMinUsd
     ) {
@@ -7601,17 +7637,16 @@ export default function App() {
         });
       }
 
-      // Dispatch visual feedback
+      // Dispatch open-trade feedback (NOT a closed-trade milestone or 0.0% profit)
       handleTriggerToast({
         id: `whale-autotrade-${Date.now()}`,
         botId: "whale-tracker-bot",
         botType: "DCA",
         symbol: matchedPair.symbol,
-        profit: 0,
         timestamp: Date.now(),
-        isMilestone: true,
-        aiExplanationAr: `🐳 [رادار صفقات الحيتان] صفقة عقود آجلة (Futures) تلقائية رافعة (${defaultLeverage}x)! حركة حوت لعملة ${signal.symbol}.. تم الدخول الفوري بصفقة ${tradeSide === 'BUY' ? 'شراء (Long) 📈' : 'بيع (Short) 📉'} بقيمة هامش $${sizeInUsdt} بسعر $${coinPrice}.`,
-        aiExplanationEn: `🐳 [Whale radar system] Auto-Futures Trade leveraging ${defaultLeverage}x! Detected whale activity on ${signal.symbol}. Automated engine instantly triggered a ${tradeSide === 'BUY' ? 'BUY (Long)' : 'SELL (Short)'} position margin $${sizeInUsdt} at $${coinPrice}.`,
+        isMilestone: false,
+        aiExplanationAr: `🐳 [رادار صفقات الحيتان — فتح صفقة ${isLiveTradingRef.current ? "حقيقية" : "تجريبية"}] رافعة (${defaultLeverage}x)!\nتم رصد حركة حوت على ${signal.symbol} والدخول الفوري بصفقة ${tradeSide === 'BUY' ? 'شراء (Long) 📈' : 'بيع (Short) 📉'} بهامش $${sizeInUsdt} بسعر $${coinPrice}.`,
+        aiExplanationEn: `🐳 [Whale Radar — ${isLiveTradingRef.current ? "Live" : "Demo"} Entry] Leverage (${defaultLeverage}x)!\nDetected whale activity on ${signal.symbol}. Entered ${tradeSide === 'BUY' ? 'BUY (Long)' : 'SELL (Short)'} with $${sizeInUsdt} margin at $${coinPrice}.`,
       });
     } catch (err: any) {
       console.warn("Failed to dispatch automated whale-triggered futures trade:", err.message || err);
@@ -7975,6 +8010,21 @@ export default function App() {
           rsi15m: best.rsi15m,
         }, ...prev.slice(0, 49)]);
 
+        const fullDetailAr =
+          `🛡️ نسبة الارتداد: ${best.strengthPct}%\n` +
+          `📌 نوع الارتداد: ${best.directionLabelAr}\n` +
+          `📖 الشرح والتحليل: ${best.verdictAr || best.adviceAr}\n` +
+          `💡 النصيحة: ${best.adviceAr}\n` +
+          `📊 الفوليوم: ${best.volRatio}x | RSI15: ${best.rsi15m} | BTC: ${data.btcTrend}\n` +
+          `🎯 TP1: $${best.plan.tp1} | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`;
+        const fullDetailEn =
+          `🛡️ Rebound Strength: ${best.strengthPct}%\n` +
+          `📌 Rebound Type: ${best.directionLabelEn}\n` +
+          `📖 Explanation: ${best.verdictEn || best.adviceEn}\n` +
+          `💡 Advice: ${best.adviceEn}\n` +
+          `📊 Vol: ${best.volRatio}x | RSI15: ${best.rsi15m} | BTC: ${data.btcTrend}\n` +
+          `🎯 TP1: $${best.plan.tp1} | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`;
+
         handleTriggerToast({
           id: `full-rebound-${now}`,
           botId: "full-binance-rebound-hunter",
@@ -7986,11 +8036,11 @@ export default function App() {
           horizonLabelEn: scanHorizon.labelEn,
           timeframe: tf,
           aiExplanationAr: autoEntered
-            ? `⚡ تم دخول ${best.signal === "BUY" ? "شراء (LONG)" : "بيع (SHORT)"} تلقائياً على ${best.symbol} — ${best.directionLabelAr} (${best.strengthPct}%) | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`
-            : `🎯 أفضل ارتداد قوي مؤكد في بينانس: ${best.symbol} — ${best.directionLabelAr} (${best.strengthPct}%)`,
+            ? `⚡ تم دخول ${best.signal === "BUY" ? "شراء (LONG)" : "بيع (SHORT)"} تلقائياً على ${best.symbol}\n${fullDetailAr}`
+            : `🎯 أفضل ارتداد قوي مؤكد في بينانس: ${best.symbol} (${best.signal === "BUY" ? "شراء 📈" : "بيع 📉"})\n${fullDetailAr}`,
           aiExplanationEn: autoEntered
-            ? `⚡ Auto-entered ${best.signal} on ${best.symbol} — ${best.directionLabelEn} (${best.strengthPct}%) | TP2: $${best.plan.tp2} | SL: $${best.plan.stopLoss}`
-            : `🎯 Top verified Binance rebound: ${best.symbol} — ${best.directionLabelEn} (${best.strengthPct}%)`,
+            ? `⚡ Auto-entered ${best.signal} on ${best.symbol}\n${fullDetailEn}`
+            : `🎯 Top verified Binance rebound: ${best.symbol} (${best.signal})\n${fullDetailEn}`,
         });
       } else if (opts.force || now - lastRadarSummaryTimeRef.current > 180000) {
         const closest = data.closestCandidate;
@@ -8308,7 +8358,6 @@ export default function App() {
             botId: "decision-engine",
             botType: "RSI",
             symbol: coin.symbol,
-            profit: 0,
             timestamp: now,
             horizon: aiHorizon.id,
             horizonLabelAr: aiHorizon.labelAr,
@@ -8690,9 +8739,23 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
           whaleAlertsEnabled: Boolean(protectionSettings.telegramWhaleAlertsEnabled),
           whaleMinUsd: protectionSettings.telegramWhaleMinUsd || 500000,
           whaleCooldownSec: protectionSettings.telegramWhaleCooldownSec || 300,
+          opportunityAlertsEnabled: true,
+          reboundTimeframe: reboundRadarTimeframe || "5m",
+          reboundMinStrength: reboundAutoEnterMinStrength || 78,
+          tradingHorizon: tradingHorizon || "SHORT_TERM",
           lang: lang === "en" ? "en" : "ar",
         }),
-      }).catch(() => {});
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => ({}));
+          const okModern = Boolean(res.ok && data?.success && !data?.routeMissing && data?.telegramConfigured);
+          serverTelegramWhaleActiveRef.current = okModern && Boolean(data?.whaleAlertsEnabled);
+          serverTelegramOppActiveRef.current = okModern && Boolean(data?.opportunityAlertsEnabled);
+        })
+        .catch(() => {
+          serverTelegramWhaleActiveRef.current = false;
+          serverTelegramOppActiveRef.current = false;
+        });
     };
 
     pushTelegramToServer();
@@ -8715,6 +8778,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     protectionSettings.telegramWhaleAlertsEnabled,
     protectionSettings.telegramWhaleMinUsd,
     protectionSettings.telegramWhaleCooldownSec,
+    reboundRadarTimeframe,
+    reboundAutoEnterMinStrength,
+    tradingHorizon,
     lang,
   ]);
 
@@ -9843,11 +9909,11 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                           horizonLabelEn: scanHorizon.labelEn,
                           timeframe: reboundRadarTimeframe,
                           aiExplanationAr: isConfirmed
-                            ? `✅ ${bestCoin.symbol}: ${rb.directionLabelAr} (${rb.strengthPct}%) — ${rb.adviceAr}`
-                            : `🛡️ لا يوجد ارتداد قوي مؤكد — الأقرب ${bestCoin.symbol} (${rb.directionLabelAr} ${rb.strengthPct}%)، يُنصح بالانتظار`,
+                            ? `✅ ارتداد قوي ومؤكد — ${bestCoin.symbol}\n🛡️ نسبة الارتداد: ${rb.strengthPct}%\n📌 نوع الارتداد: ${rb.directionLabelAr}\n📖 الشرح: ${rb.verdictAr || rb.adviceAr}\n💡 النصيحة: ${rb.adviceAr}`
+                            : `🛡️ لا يوجد ارتداد قوي مؤكد — الأقرب ${bestCoin.symbol}\n🛡️ نسبة الارتداد: ${rb.strengthPct}%\n📌 نوع الارتداد: ${rb.directionLabelAr}\n📖 الشرح: ${rb.verdictAr || rb.adviceAr}\n💡 يُنصح بالانتظار`,
                           aiExplanationEn: isConfirmed
-                            ? `✅ ${bestCoin.symbol}: ${rb.directionLabelEn} (${rb.strengthPct}%) — ${rb.adviceEn}`
-                            : `🛡️ No confirmed rebound — closest ${bestCoin.symbol} (${rb.directionLabelEn} ${rb.strengthPct}%), stay patient`,
+                            ? `✅ Confirmed Rebound — ${bestCoin.symbol}\n🛡️ Strength: ${rb.strengthPct}%\n📌 Type: ${rb.directionLabelEn}\n📖 Explanation: ${rb.verdictEn || rb.adviceEn}\n💡 Advice: ${rb.adviceEn}`
+                            : `🛡️ No confirmed rebound — closest ${bestCoin.symbol}\n🛡️ Strength: ${rb.strengthPct}%\n📌 Type: ${rb.directionLabelEn}\n📖 Explanation: ${rb.verdictEn || rb.adviceEn}\n💡 Stay patient`,
                         });
                       } else {
                         setQuickScalpScannerLog(prev => [{

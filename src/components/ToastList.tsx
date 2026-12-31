@@ -78,7 +78,7 @@ function ToastItem({ toast, lang, onDismiss }: ToastItemProps) {
     ? "bg-indigo-500 animate-pulse"
     : "bg-emerald-500/80";
 
-  const isScannerAlert = toast.botId === 'sweep-scanner-bot' || toast.botId === 'rebound-radar' || toast.botId === 'decision-engine';
+  const isScannerAlert = toast.botId === 'sweep-scanner-bot' || toast.botId === 'rebound-radar' || toast.botId === 'decision-engine' || toast.botId === 'full-binance-rebound-hunter';
   const horizonInfo = toast.horizon ? HORIZON_PROFILES[toast.horizon] : null;
   const horizonStyles = toast.horizon ? getHorizonBadgeClasses(toast.horizon) : null;
 
