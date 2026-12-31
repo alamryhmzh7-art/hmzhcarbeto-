@@ -357,9 +357,17 @@ async function startServer() {
 
   // Optional VPS_ACCESS_TOKEN protection when deployed in production on a VPS
   const normalizeServerVpsToken = (raw: string | undefined): string => {
-    let v = String(raw || '').trim();
-    if (v.startsWith('VPS_ACCESS_TOKEN=')) {
-      v = v.slice('VPS_ACCESS_TOKEN='.length).trim();
+    let v = String(raw || '')
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+      .trim();
+    if (/^export\s+/i.test(v)) {
+      v = v.replace(/^export\s+/i, '').trim();
+    }
+    if (/^VPS_ACCESS_TOKEN\s*=/i.test(v)) {
+      v = v.replace(/^VPS_ACCESS_TOKEN\s*=/i, '').trim();
+    }
+    if (/^Bearer\s+/i.test(v)) {
+      v = v.replace(/^Bearer\s+/i, '').trim();
     }
     if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
       v = v.slice(1, -1).trim();
@@ -6651,7 +6659,7 @@ Communication Guidelines:
   app.post('/api/gateway/vps-probe', async (req, res) => {
     try {
       const rawUrl = String(req.body?.url || '').trim();
-      const accessToken = String(req.body?.token || '').trim();
+      const accessToken = normalizeServerVpsToken(req.body?.token || extractRequestVpsToken(req));
       const check = await validatePublicVpsUrl(rawUrl);
       if (check.ok === false) {
         return res.status(400).json({ ok: false, errorCode: check.errorCode, error: check.error });
@@ -6720,9 +6728,9 @@ Communication Guidelines:
       const rawBaseUrl = String(req.body?.baseUrl || '').trim();
       const rawPath = String(req.body?.path || '').trim();
       const method = String(req.body?.method || 'GET').toUpperCase();
-      const accessToken = String(
+      const accessToken = normalizeServerVpsToken(
         req.body?.token || extractRequestVpsToken(req) || ''
-      ).trim();
+      );
 
       if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) {
         return res.status(400).json({ success: false, error: 'Unsupported relay method.' });

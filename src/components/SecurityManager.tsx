@@ -154,9 +154,13 @@ export default function SecurityManager({
     memoryMb?: number;
     autopilotActive?: boolean;
     botEnabled?: boolean;
+    telegramConfigured?: boolean;
+    whaleAlertsEnabled?: boolean;
+    outdatedServerBuild?: boolean;
     serverMode?: string;
   } | null>(null);
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
+  const [vpsNeedsToken, setVpsNeedsToken] = useState<boolean>(false);
   const [serverSyncFeedback, setServerSyncFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [copiedIpDone, setCopiedIpDone] = useState<boolean>(false);
   const manualVpsSyncingRef = useRef<boolean>(false);
@@ -266,6 +270,7 @@ export default function SecurityManager({
     setPlatformServerUrl('');
     setVpsTokenInput('');
     setVpsTelemetry(null);
+    setVpsNeedsToken(false);
     void persistVpsConfigEverywhere({
       vpsServerUrl: '',
       vpsAccessToken: '',
@@ -326,6 +331,7 @@ export default function SecurityManager({
         }
       }
       lastAutoVerifiedKeyRef.current = `${res.normalizedUrl}|${saved.vpsAccessToken}`;
+      setVpsNeedsToken(false);
       setPlatformServerUrl(res.normalizedUrl);
       setVpsMode(getVpsConnectionMode());
       setVpsTelemetry({
@@ -333,6 +339,9 @@ export default function SecurityManager({
         memoryMb: res.memoryMb,
         autopilotActive: res.autopilotActive,
         botEnabled: res.botEnabled,
+        telegramConfigured: res.telegramConfigured,
+        whaleAlertsEnabled: res.whaleAlertsEnabled,
+        outdatedServerBuild: res.outdatedServerBuild,
         serverMode: res.serverMode,
       });
       setServerSyncFeedback({
@@ -346,11 +355,14 @@ export default function SecurityManager({
     } else {
       lastAutoVerifiedKeyRef.current = '';
       setVpsTelemetry(null);
+      setVpsNeedsToken(Boolean(res.tokenRequired));
       setServerSyncFeedback({
         ok: false,
         msg:
           lang === 'ar'
-            ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'} (تم الاحتفاظ بالبيانات المدخلة دون حذف)`
+            ? res.tokenRequired
+              ? `🔐 السيرفر (${res.normalizedUrl || candidate}) يعمل ويرد، لكنه محمي برمز وصول (VPS_ACCESS_TOKEN). انسخ نفس القيمة الموجودة في ملف .env على السيرفر والصقها في خانة التوكن المحددة أعلاه ثم اضغط «حفظ وربط السيرفر».`
+              : `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'} (تم الاحتفاظ بالبيانات المدخلة دون حذف)`
             : `⚠️ ${res.error || 'Failed to verify VPS server URL.'} (Your entered data remains saved.)`,
       });
     }
@@ -399,11 +411,15 @@ export default function SecurityManager({
       if (cancelled || seq !== autoVerifySeqRef.current || manualVpsSyncingRef.current) return;
       setVpsMode(getVpsConnectionMode());
       if (res.ok) {
+        setVpsNeedsToken(false);
         setVpsTelemetry({
           uptimeSec: res.uptimeSec,
           memoryMb: res.memoryMb,
           autopilotActive: res.autopilotActive,
           botEnabled: res.botEnabled,
+          telegramConfigured: res.telegramConfigured,
+          whaleAlertsEnabled: res.whaleAlertsEnabled,
+          outdatedServerBuild: res.outdatedServerBuild,
           serverMode: res.serverMode,
         });
         if (storedUrl || res.tokenRequired) {
@@ -418,11 +434,14 @@ export default function SecurityManager({
       } else if (storedUrl || res.tokenRequired) {
         lastAutoVerifiedKeyRef.current = '';
         setVpsTelemetry(null);
+        setVpsNeedsToken(Boolean(res.tokenRequired));
         setServerSyncFeedback({
           ok: false,
           msg:
             lang === 'ar'
-              ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'}`
+              ? res.tokenRequired
+                ? `🔐 السيرفر (${res.normalizedUrl || targetUrl}) يعمل ويرد، لكنه يطلب رمز الوصول (VPS_ACCESS_TOKEN) الصحيح من ملف .env على السيرفر.`
+                : `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'}`
               : `⚠️ ${res.error || 'Failed to verify VPS server URL.'}`,
         });
       }
@@ -460,6 +479,7 @@ export default function SecurityManager({
         return; // ignore stale response from before user updated token
       }
       lastAutoVerifiedKeyRef.current = '';
+      setVpsNeedsToken(true);
       setServerSyncFeedback({
         ok: false,
         msg:
@@ -474,6 +494,7 @@ export default function SecurityManager({
       if (detail && typeof detail.tokenUsed === 'string' && detail.tokenUsed !== currentToken) {
         return;
       }
+      setVpsNeedsToken(false);
       setServerSyncFeedback((prev) => {
         if (prev && !prev.ok && prev.msg.includes('VPS_ACCESS_TOKEN')) {
           return {
@@ -899,6 +920,35 @@ export default function SecurityManager({
           lang === 'ar'
             ? '✅ تم حفظ إعدادات تليجرام ومزامنتها مباشرة مع السيرفر 24/7! ستصلك الإشعارات حتى والجوال مغلق.'
             : '✅ Telegram settings saved and synced to the 24/7 VPS server! Alerts will arrive even when your phone is off.'
+        );
+      } else if (syncRes.status === 404 || syncData?.routeMissing) {
+        // Older VPS build: fall back to /api/autopilot/sync if Binance keys are linked
+        const hasKeys = Boolean(connection.apiKey && connection.apiSecret && connection.isConnected);
+        if (hasKeys) {
+          await nativeApiFetch('/api/autopilot/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              enabled: true,
+              apiKey: connection.apiKey,
+              apiSecret: connection.apiSecret,
+              useTestnet: connection.useTestnet === true,
+              exchange: connection.exchange || 'Binance',
+              telegramBotToken: cleanToken,
+              telegramChatId: cleanChatId,
+            }),
+          }).catch(() => {});
+        }
+        setTelegramFeedback(
+          lang === 'ar'
+            ? '⚠️ تم حفظ بيانات تليجرام، لكن سيرفر الـ VPS يعمل بنسخة قديمة ولا يدعم المزامنة المستقلة بعد. يرجى تحديث وبناء السيرفر وإعادة تشغيل PM2 لتفعيل الإشعارات 24/7.'
+            : '⚠️ Telegram credentials saved, but your VPS is running an older server build without standalone Telegram sync. Update, rebuild, and restart PM2 on your VPS for 24/7 alerts.'
+        );
+      } else if (syncRes.status === 401 || syncData?.tokenRequired) {
+        setTelegramFeedback(
+          lang === 'ar'
+            ? '⚠️ تم الحفظ محلياً وسحابياً، لكن السيرفر رفض المزامنة بسبب خطأ في رمز الوصول (VPS_ACCESS_TOKEN). راجع تبويب السيرفر.'
+            : '⚠️ Saved locally/cloud, but the VPS rejected sync due to an invalid VPS_ACCESS_TOKEN.'
         );
       } else {
         setTelegramFeedback(
@@ -1670,14 +1720,22 @@ export default function SecurityManager({
                         <span
                           className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
                             vpsMode === 'vps'
-                              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                              ? vpsTelemetry
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                : serverSyncFeedback && !serverSyncFeedback.ok
+                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                               : vpsMode === 'platform'
                                 ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
                                 : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                           }`}
                         >
                           {vpsMode === 'vps'
-                            ? (lang === 'ar' ? '⚡ متصل بـ VPS (المعالجة على السيرفر)' : '⚡ VPS Connected')
+                            ? vpsTelemetry
+                              ? (lang === 'ar' ? '⚡ متصل بـ VPS (مؤكّد)' : '⚡ VPS Connected')
+                              : serverSyncFeedback && !serverSyncFeedback.ok
+                                ? (lang === 'ar' ? '⚠️ خطأ في اتصال الـ VPS' : '⚠️ VPS Auth/Link Error')
+                                : (lang === 'ar' ? '⏳ جاري التحقق من VPS...' : '⏳ Verifying VPS...')
                             : vpsMode === 'platform'
                               ? (lang === 'ar' ? '☁️ متصل بخادم المنصة' : '☁️ Platform Linked')
                               : (lang === 'ar' ? '📱 وضع الهاتف المحلي' : '📱 Local Phone Mode')}
@@ -1779,8 +1837,16 @@ export default function SecurityManager({
                           });
                         }
                       }}
-                      placeholder={lang === 'ar' ? 'VPS_ACCESS_TOKEN (اختياري)' : 'VPS_ACCESS_TOKEN (optional)'}
-                      className="w-full bg-slate-950 text-slate-200 font-mono text-xs pl-3 pr-9 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
+                      placeholder={
+                        vpsNeedsToken
+                          ? (lang === 'ar' ? 'أدخل VPS_ACCESS_TOKEN المطلوب من .env' : 'Enter required VPS_ACCESS_TOKEN')
+                          : (lang === 'ar' ? 'VPS_ACCESS_TOKEN (مطلوب إذا كان مفعّلاً على السيرفر)' : 'VPS_ACCESS_TOKEN (if set on server)')
+                      }
+                      className={`w-full bg-slate-950 text-slate-200 font-mono text-xs pl-3 pr-9 py-2.5 border rounded-lg focus:outline-none transition ${
+                        vpsNeedsToken
+                          ? 'border-amber-500 ring-1 ring-amber-500/40 focus:border-amber-400'
+                          : 'border-slate-800 focus:border-emerald-500'
+                      }`}
                     />
                     <button
                       type="button"
@@ -1830,33 +1896,61 @@ export default function SecurityManager({
                 </div>
 
                 {vpsTelemetry && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono">
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
-                      <span className="text-slate-500 block">{lang === 'ar' ? 'وضع السيرفر' : 'MODE'}</span>
-                      <span className="text-emerald-400 font-bold">{vpsTelemetry.serverMode || 'production'}</span>
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[10px] font-mono">
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <span className="text-slate-500 block">{lang === 'ar' ? 'وضع السيرفر' : 'MODE'}</span>
+                        <span className="text-emerald-400 font-bold">{vpsTelemetry.serverMode || 'production'}</span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <span className="text-slate-500 block">{lang === 'ar' ? 'مدة التشغيل' : 'UPTIME'}</span>
+                        <span className="text-slate-200 font-bold">
+                          {typeof vpsTelemetry.uptimeSec === 'number'
+                            ? vpsTelemetry.uptimeSec >= 3600
+                              ? `${Math.floor(vpsTelemetry.uptimeSec / 3600)}h ${Math.floor((vpsTelemetry.uptimeSec % 3600) / 60)}m`
+                              : `${Math.floor(vpsTelemetry.uptimeSec / 60)}m ${vpsTelemetry.uptimeSec % 60}s`
+                            : 'LIVE'}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <span className="text-slate-500 block">{lang === 'ar' ? 'الذاكرة' : 'RAM'}</span>
+                        <span className="text-sky-400 font-bold">{vpsTelemetry.memoryMb ? `${vpsTelemetry.memoryMb} MB` : 'OK'}</span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <span className="text-slate-500 block">{lang === 'ar' ? 'بوت 24/7' : '24/7 BOT'}</span>
+                        <span className={vpsTelemetry.autopilotActive ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                          {vpsTelemetry.autopilotActive
+                            ? (lang === 'ar' ? '🟢 نشط' : '🟢 ACTIVE')
+                            : (lang === 'ar' ? '🟡 جاهز' : '🟡 STANDBY')}
+                        </span>
+                      </div>
+                      <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
+                        <span className="text-slate-500 block">{lang === 'ar' ? 'تليجرام 24/7' : 'TG 24/7'}</span>
+                        <span
+                          className={
+                            vpsTelemetry.outdatedServerBuild
+                              ? 'text-rose-400 font-bold'
+                              : vpsTelemetry.telegramConfigured
+                                ? 'text-emerald-400 font-bold'
+                                : 'text-amber-300 font-bold'
+                          }
+                        >
+                          {vpsTelemetry.outdatedServerBuild
+                            ? (lang === 'ar' ? '⚠️ نسخة قديمة' : '⚠️ OLD BUILD')
+                            : vpsTelemetry.telegramConfigured
+                              ? (lang === 'ar' ? '🟢 مفعّل' : '🟢 READY')
+                              : (lang === 'ar' ? '🟡 غير مضبوط' : '🟡 UNSET')}
+                        </span>
+                      </div>
                     </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
-                      <span className="text-slate-500 block">{lang === 'ar' ? 'مدة التشغيل' : 'UPTIME'}</span>
-                      <span className="text-slate-200 font-bold">
-                        {typeof vpsTelemetry.uptimeSec === 'number'
-                          ? vpsTelemetry.uptimeSec >= 3600
-                            ? `${Math.floor(vpsTelemetry.uptimeSec / 3600)}h ${Math.floor((vpsTelemetry.uptimeSec % 3600) / 60)}m`
-                            : `${Math.floor(vpsTelemetry.uptimeSec / 60)}m ${vpsTelemetry.uptimeSec % 60}s`
-                          : 'LIVE'}
-                      </span>
-                    </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
-                      <span className="text-slate-500 block">{lang === 'ar' ? 'الذاكرة' : 'RAM'}</span>
-                      <span className="text-sky-400 font-bold">{vpsTelemetry.memoryMb ? `${vpsTelemetry.memoryMb} MB` : 'OK'}</span>
-                    </div>
-                    <div className="bg-slate-950/70 border border-slate-800 rounded-lg px-2.5 py-2">
-                      <span className="text-slate-500 block">{lang === 'ar' ? 'بوت 24/7' : '24/7 BOT'}</span>
-                      <span className={vpsTelemetry.autopilotActive ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
-                        {vpsTelemetry.autopilotActive
-                          ? (lang === 'ar' ? '🟢 نشط' : '🟢 ACTIVE')
-                          : (lang === 'ar' ? '🟡 جاهز' : '🟡 STANDBY')}
-                      </span>
-                    </div>
+
+                    {vpsTelemetry.outdatedServerBuild && (
+                      <div className="text-[11px] p-3 rounded-lg border bg-rose-950/25 border-rose-500/35 text-rose-200 leading-relaxed">
+                        {lang === 'ar'
+                          ? '⚠️ تنبيه: سيرفر الـ VPS متصل لكنه لا يزال يعمل بنسخة قديمة لا تحتوي على تحديث إشعارات تليجرام 24/7 المستقلة. حدّث ملفات السيرفر ونفّذ إعادة البناء وإعادة تشغيل PM2 (npm run build && pm2 reload ecosystem.config.cjs --update-env).'
+                          : '⚠️ Notice: Your VPS is reachable, but it is still running an older build without standalone 24/7 Telegram alerts. Pull the latest code, run npm run build, and reload PM2.'}
+                      </div>
+                    )}
                   </div>
                 )}
 

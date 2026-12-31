@@ -47,7 +47,12 @@ const isBareIpv4WithOptionalPort = (val: string): boolean =>
   /^\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?(?:\/.*)?$/.test(val);
 
 export const normalizeServerBaseUrl = (raw: string): string => {
-  const cleaned = String(raw || '').trim().replace(/\/+$/, '');
+  let cleaned = String(raw || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (!cleaned) return '';
+  cleaned = cleaned.replace(/\/api(?:\/health)?$/i, '').replace(/\/+$/, '');
   if (!cleaned) return '';
   if (
     cleaned.includes('localhost') ||
@@ -103,9 +108,17 @@ export const setVpsOffloadEnabled = (enabled: boolean): void => {
 };
 
 export const cleanVpsToken = (token: string | undefined | null): string => {
-  let v = String(token || '').trim();
-  if (v.startsWith('VPS_ACCESS_TOKEN=')) {
-    v = v.slice('VPS_ACCESS_TOKEN='.length).trim();
+  let v = String(token || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
+  if (/^export\s+/i.test(v)) {
+    v = v.replace(/^export\s+/i, '').trim();
+  }
+  if (/^VPS_ACCESS_TOKEN\s*=/i.test(v)) {
+    v = v.replace(/^VPS_ACCESS_TOKEN\s*=/i, '').trim();
+  }
+  if (/^Bearer\s+/i.test(v)) {
+    v = v.replace(/^Bearer\s+/i, '').trim();
   }
   if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
     v = v.slice(1, -1).trim();
@@ -946,6 +959,21 @@ const forwardRequestToRemoteServer = async (
         setTimeout(() => reject(new Error('Remote VPS timeout')), timeoutMs)
       );
       remoteResp = await Promise.race([remotePromise, timeoutPromise]);
+    }
+
+    if (remoteResp?.status === 404 || remoteResp?.status === 405) {
+      return {
+        handled: true,
+        response: jsonResponse(
+          {
+            success: false,
+            routeMissing: true,
+            status: remoteResp.status,
+            error: 'السيرفر يعمل بنسخة قديمة ولا يحتوي على هذا المسار بعد. يرجى تحديث وبناء السيرفر ثم إعادة تشغيل PM2.',
+          },
+          remoteResp.status
+        ),
+      };
     }
 
     if (typeof remoteResp?.data === 'string' && remoteResp.data.toLowerCase().includes('<html')) {
@@ -3534,6 +3562,11 @@ export async function testPlatformServerConnection(
   error?: string;
   autopilotActive?: boolean;
   botEnabled?: boolean;
+  telegramConfigured?: boolean;
+  whaleAlertsEnabled?: boolean;
+  lastTelegramSentAt?: number | null;
+  lastTickAt?: number | null;
+  outdatedServerBuild?: boolean;
   uptimeSec?: number;
   memoryMb?: number;
   serverMode?: string;
@@ -3624,11 +3657,17 @@ export async function testPlatformServerConnection(
       !Array.isArray(resp.data) &&
       resp.data.status === 'ok'
     ) {
+      const hasTelegramField = typeof resp.data.telegramConfigured === 'boolean';
       return {
         ok: true,
         normalizedUrl,
         autopilotActive: Boolean(resp.data.autopilotActive),
         botEnabled: Boolean(resp.data.botEnabled),
+        telegramConfigured: hasTelegramField ? Boolean(resp.data.telegramConfigured) : undefined,
+        whaleAlertsEnabled: typeof resp.data.whaleAlertsEnabled === 'boolean' ? Boolean(resp.data.whaleAlertsEnabled) : undefined,
+        lastTelegramSentAt: typeof resp.data.lastTelegramSentAt === 'number' ? resp.data.lastTelegramSentAt : null,
+        lastTickAt: typeof resp.data.lastTickAt === 'number' ? resp.data.lastTickAt : null,
+        outdatedServerBuild: !hasTelegramField,
         uptimeSec: typeof resp.data.uptimeSec === 'number' ? resp.data.uptimeSec : undefined,
         memoryMb: typeof resp.data.memoryMb === 'number' ? resp.data.memoryMb : undefined,
         serverMode: typeof resp.data.serverMode === 'string' ? resp.data.serverMode : undefined,
