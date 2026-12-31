@@ -1,3 +1,4 @@
+import { nativeApiFetch } from './nativeExchangeGateway';
 /**
  * Technical Incident Circuit Breaker (نظام الحماية من الأخطاء الفنية)
  * Continuously monitors network connectivity, API round-trip latency, and consecutive failures.
@@ -95,7 +96,7 @@ export async function probeGatewayLatency(): Promise<{ ok: boolean; latencyMs: n
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch('/api/gateway/ping', {
+    const res = await nativeApiFetch('/api/gateway/ping', {
       method: 'GET',
       headers: { 'Cache-Control': 'no-cache' },
       signal: controller.signal,

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import { nativeApiFetch } from './utils/nativeExchangeGateway';
 
 export interface LiveCoin {
   symbol: string;
@@ -33,7 +34,7 @@ export function useLiveBinance(pairs: { symbol: string; [key: string]: any }[] =
 
     const fetchPrices = async () => {
       try {
-        const response = await fetch(`/api/gateway/prices?symbols=${encodeURIComponent(symbolsJson)}`);
+        const response = await nativeApiFetch(`/api/gateway/prices?symbols=${encodeURIComponent(symbolsJson)}`);
         if (!response.ok) {
           throw new Error(`HTTP error! status: ${response.status}`);
         }

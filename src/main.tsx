@@ -1,12 +1,11 @@
+import { installNativeFetchBridge } from './utils/nativeExchangeGateway';
+installNativeFetchBridge();
 
 import React, { Component, ReactNode, StrictMode } from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
-import { installNativeFetchBridge } from './utils/nativeExchangeGateway';
 import { AlertTriangle, RefreshCw, Trash2 } from 'lucide-react';
-
-installNativeFetchBridge();
 
 interface State {
   hasError: boolean;

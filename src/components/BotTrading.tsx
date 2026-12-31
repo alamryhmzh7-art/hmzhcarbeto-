@@ -18,6 +18,7 @@ import {
 import { emitSettingsDirty } from '../utils/cloudSyncBus';
 import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 import { ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Cell, CartesianGrid } from 'recharts';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 const WEEKLY_BAR_MARGIN = { top: 10, right: 10, left: -25, bottom: 0 };
 const RSI_BAR_MARGIN = { top: 10, right: 10, left: -25, bottom: 5 };
@@ -789,7 +790,7 @@ export default function BotTrading({
   const [botEnabled, setBotEnabled] = useState(true);
   const toggleScalper = async () => {
     try {
-      const resp = await fetch('/api/bot/toggle', { method: 'POST' });
+      const resp = await nativeApiFetch('/api/bot/toggle', { method: 'POST' });
       const text = await resp.text();
       if (text.startsWith('<!') || text.includes('Rate exceeded')) return;
       const data = JSON.parse(text);
@@ -800,7 +801,7 @@ export default function BotTrading({
   };
   
   useEffect(() => {
-    fetch('/api/health')
+    nativeApiFetch('/api/health')
       .then(r => r.text())
       .then(text => {
         if (text.startsWith('<!') || text.includes('Rate exceeded')) return;

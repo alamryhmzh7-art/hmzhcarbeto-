@@ -19,6 +19,7 @@ import {
 } from 'lightweight-charts';
 import { Candlestick, MarketPair } from '../types';
 import { generateHistoricalData } from '../utils/marketData';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 import {
   Layers,
   ChartBar,
@@ -269,7 +270,7 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
     const fetchLiveKlines = async (silent = false) => {
       if (!silent && cached.length === 0) setIsLoadingCandles(true);
       try {
-        const res = await fetch(
+        const res = await nativeApiFetch(
           `/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=${interval}&limit=${limit}&market=${market}`,
           { signal: controller.signal }
         );

@@ -13,6 +13,7 @@ import dotenv from 'dotenv';
 import crypto from 'crypto';
 import dns from 'dns';
 import https from 'https';
+import net from 'net';
 import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap } from './src/engine/index.ts';
 import { resolveCoinIntentFromPrompt } from './src/utils/coinResolver.ts';
 
@@ -354,20 +355,31 @@ async function startServer() {
   app.use(cors(corsOptions));
   app.options('*', cors(corsOptions));
 
-  // Optional VPS_ACCESS_TOKEN protection when deployed publicly on a VPS
-  const configuredVpsToken = String(process.env.VPS_ACCESS_TOKEN || '').trim();
+  // Optional VPS_ACCESS_TOKEN protection when deployed in production on a VPS
+  const normalizeServerVpsToken = (raw: string | undefined): string => {
+    let v = String(raw || '').trim();
+    if (v.startsWith('VPS_ACCESS_TOKEN=')) {
+      v = v.slice('VPS_ACCESS_TOKEN='.length).trim();
+    }
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1).trim();
+    }
+    return v;
+  };
+  const configuredVpsToken = normalizeServerVpsToken(process.env.VPS_ACCESS_TOKEN);
+  const enforceVpsToken = Boolean(configuredVpsToken) && process.env.NODE_ENV === 'production';
   const extractRequestVpsToken = (req: express.Request): string => {
     const headerToken = req.header('x-vps-token');
-    if (headerToken) return headerToken.trim();
+    if (headerToken) return normalizeServerVpsToken(headerToken);
     const authHeader = req.header('authorization') || '';
     if (authHeader.toLowerCase().startsWith('bearer ')) {
-      return authHeader.slice(7).trim();
+      return normalizeServerVpsToken(authHeader.slice(7));
     }
     return '';
   };
 
   app.use('/api', (req, res, next) => {
-    if (!configuredVpsToken || req.method === 'OPTIONS' || req.path === '/health') {
+    if (!enforceVpsToken || req.method === 'OPTIONS' || req.path === '/health') {
       return next();
     }
     const provided = extractRequestVpsToken(req);
@@ -3365,7 +3377,7 @@ STRICT RULES:
   app.get('/api/health', (req, res) => {
     const mem = process.memoryUsage();
     const providedToken = extractRequestVpsToken(req);
-    const tokenValid = !configuredVpsToken || providedToken === configuredVpsToken;
+    const tokenValid = !enforceVpsToken || providedToken === configuredVpsToken;
     res.json({
       status: 'ok',
       timestamp: new Date().toISOString(),
@@ -3376,7 +3388,7 @@ STRICT RULES:
       autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
       activePositionsCount: autopilotState.activePositionsCount,
       lastTickAt: autopilotState.lastTickAt || null,
-      tokenRequired: Boolean(configuredVpsToken),
+      tokenRequired: enforceVpsToken,
       tokenValid,
     });
   });
@@ -6303,6 +6315,197 @@ Communication Guidelines:
       timestamp: Date.now(),
       status: 'HEALTHY',
     });
+  });
+
+  // API Route: SSRF-safe server-side VPS health probe (avoids browser HTTPS->HTTP Mixed Content blocks)
+  const isPrivateOrReservedIp = (ipRaw: string): boolean => {
+    const ip = ipRaw.replace(/^::ffff:/i, '').trim();
+    if (!net.isIP(ip)) return true;
+    if (net.isIPv4(ip)) {
+      const parts = ip.split('.').map(Number);
+      if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+      const [a, b] = parts;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a >= 224) return true;
+      return false;
+    }
+    const lower = ip.toLowerCase();
+    return (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe80')
+    );
+  };
+
+  const validatePublicVpsUrl = async (
+    rawUrl: string
+  ): Promise<{ ok: true; origin: string; hostname: string; portNum: number } | { ok: false; errorCode: string; error: string }> => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return { ok: false, errorCode: 'INVALID_URL', error: 'صيغة رابط السيرفر غير صالحة.' };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, errorCode: 'INVALID_SCHEME', error: 'يُسمح فقط ببروتوكول HTTP أو HTTPS.' };
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    if (!hostname || hostname === 'localhost' || hostname.endsWith('.local') || hostname.endsWith('.internal')) {
+      return { ok: false, errorCode: 'DISALLOWED_HOST', error: 'لا يمكن فحص عناوين محلية أو داخلية.' };
+    }
+    const portNum = parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+    if (!Number.isInteger(portNum) || (portNum !== 80 && portNum !== 443 && (portNum < 1024 || portNum > 65535))) {
+      return { ok: false, errorCode: 'INVALID_PORT', error: 'رقم المنفذ غير مسموح.' };
+    }
+
+    if (net.isIP(hostname)) {
+      if (isPrivateOrReservedIp(hostname)) {
+        return { ok: false, errorCode: 'PRIVATE_IP', error: 'لا يمكن فحص عنوان IP خاص أو محجوز.' };
+      }
+    } else {
+      const resolved = await dns.promises.lookup(hostname, { all: true }).catch(() => []);
+      if (!resolved.length || resolved.some((entry) => isPrivateOrReservedIp(entry.address))) {
+        return { ok: false, errorCode: 'DNS_PRIVATE_OR_FAILED', error: 'تعذر حل اسم النطاق أو أنه يشير إلى شبكة خاصة.' };
+      }
+    }
+    return { ok: true, origin: parsed.origin, hostname, portNum };
+  };
+
+  app.post('/api/gateway/vps-probe', async (req, res) => {
+    try {
+      const rawUrl = String(req.body?.url || '').trim();
+      const accessToken = String(req.body?.token || '').trim();
+      const check = await validatePublicVpsUrl(rawUrl);
+      if (check.ok === false) {
+        return res.status(400).json({ ok: false, errorCode: check.errorCode, error: check.error });
+      }
+
+      const targetHealthUrl = `${check.origin}/api/health`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 6500);
+      try {
+        const upstream = await fetch(targetHealthUrl, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(accessToken
+              ? {
+                  'X-VPS-Token': accessToken,
+                  Authorization: `Bearer ${accessToken}`,
+                }
+              : {}),
+          },
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const text = await upstream.text().catch(() => '');
+        let data: any = null;
+        try {
+          data = text ? JSON.parse(text) : null;
+        } catch {
+          data = null;
+        }
+        return res.json({
+          ok: upstream.ok && data?.status === 'ok',
+          status: upstream.status,
+          data,
+          isHtml: typeof text === 'string' && text.toLowerCase().includes('<html'),
+        });
+      } catch (fetchErr: any) {
+        clearTimeout(timer);
+        const causeCode = String(fetchErr?.cause?.code || fetchErr?.code || '');
+        const msg = String(fetchErr?.message || '');
+        let errorCode = 'NETWORK_ERROR';
+        if (causeCode === 'ECONNREFUSED' || msg.includes('ECONNREFUSED')) errorCode = 'ECONNREFUSED';
+        else if (fetchErr?.name === 'AbortError' || causeCode === 'ETIMEDOUT' || msg.includes('timeout')) errorCode = 'ETIMEDOUT';
+        else if (causeCode === 'ENOTFOUND' || msg.includes('ENOTFOUND')) errorCode = 'ENOTFOUND';
+        return res.json({
+          ok: false,
+          status: 0,
+          errorCode,
+          error:
+            errorCode === 'ECONNREFUSED'
+              ? `تم الوصول إلى الخادم (${check.hostname}) لكن لا توجد خدمة تستمع على المنفذ ${check.portNum} (Connection Refused). تأكد من تشغيل البوت بـ PM2 على السيرفر.`
+              : errorCode === 'ETIMEDOUT'
+                ? `انتهت مهلة الاتصال بالمنفذ ${check.portNum} على (${check.hostname}). تأكد أن المنفذ ${check.portNum} مفتوح في الجدار الناري (UFW).`
+                : `تعذر الاتصال بـ ${check.hostname}:${check.portNum} (${causeCode || msg || 'Network Error'}).`,
+        });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, errorCode: 'PROBE_FAILED', error: err?.message || 'Probe failed' });
+    }
+  });
+
+  // API Route: SSRF-safe VPS API relay so HTTPS web UI can offload /api/* calls to an http:// VPS
+  app.post('/api/gateway/vps-relay', async (req, res) => {
+    try {
+      const rawBaseUrl = String(req.body?.baseUrl || '').trim();
+      const rawPath = String(req.body?.path || '').trim();
+      const method = String(req.body?.method || 'GET').toUpperCase();
+      const accessToken = String(
+        req.body?.token || extractRequestVpsToken(req) || ''
+      ).trim();
+
+      if (!['GET', 'POST', 'PUT', 'DELETE'].includes(method)) {
+        return res.status(400).json({ success: false, error: 'Unsupported relay method.' });
+      }
+      if (!rawPath.startsWith('/api/') || rawPath.includes('..') || rawPath.includes('@') || rawPath.startsWith('/api/gateway/vps-relay')) {
+        return res.status(400).json({ success: false, error: 'Invalid relay API path.' });
+      }
+
+      const check = await validatePublicVpsUrl(rawBaseUrl);
+      if (check.ok === false) {
+        return res.status(400).json({ success: false, errorCode: check.errorCode, error: check.error });
+      }
+
+      const targetUrl = `${check.origin}${rawPath}`;
+      const timeoutMs = rawPath.startsWith('/api/gemini/chart-analysis') ? 45000 : rawPath.startsWith('/api/scanner/') ? 25000 : 15000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const upstream = await fetch(targetUrl, {
+          method,
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(accessToken
+              ? {
+                  'X-VPS-Token': accessToken,
+                  Authorization: `Bearer ${accessToken}`,
+                }
+              : {}),
+          },
+          ...(method !== 'GET' && req.body?.body !== undefined ? { body: JSON.stringify(req.body.body) } : {}),
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const text = await upstream.text().catch(() => '');
+        let data: any = null;
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          data = { success: false, raw: text.slice(0, 300) };
+        }
+        return res.status(upstream.status || 200).json(data);
+      } catch (err: any) {
+        clearTimeout(timer);
+        return res.status(502).json({
+          success: false,
+          vpsUnreachable: true,
+          error: `تعذر تمرير الطلب إلى الـ VPS (${check.hostname}:${check.portNum}): ${err?.message || 'Network error'}`,
+        });
+      }
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Relay error' });
+    }
   });
 
   // API Route: Secure multi-exchange connection validation (Binance / Bybit / OKX / KuCoin / Gate.io / Bitget)

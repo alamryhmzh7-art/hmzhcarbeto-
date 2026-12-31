@@ -394,7 +394,7 @@ export default function FuturesTrading({
           return;
         }
 
-        const response = await fetch("/api/gateway/futures/execute", {
+        const response = await nativeApiFetch("/api/gateway/futures/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -514,7 +514,7 @@ export default function FuturesTrading({
         onBotTradeClosedRef.current(target.botId, netProfit);
       }
       if (isBotOrigin) {
-        fetch('/api/bot/record-trade', {
+        nativeApiFetch('/api/bot/record-trade', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -574,7 +574,7 @@ export default function FuturesTrading({
       return;
     setIsSubmitting(true);
     try {
-      const response = await fetch("/api/gateway/futures/cancel", {
+      const response = await nativeApiFetch("/api/gateway/futures/cancel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -781,7 +781,7 @@ export default function FuturesTrading({
     try {
       let klines: any[] = [];
       try {
-        const klineResp = await fetch(`/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=1h&limit=20`);
+        const klineResp = await nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=1h&limit=20`);
         if (klineResp.ok) {
           const parsedKlines = await klineResp.json().catch(() => []);
           if (Array.isArray(parsedKlines)) klines = parsedKlines;
@@ -790,7 +790,7 @@ export default function FuturesTrading({
         // proceed with empty klines so backend/fallback still resolves SL
       }
 
-      const response = await fetch('/api/ai/calculate-smart-sl', {
+      const response = await nativeApiFetch('/api/ai/calculate-smart-sl', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1560,7 +1560,7 @@ export default function FuturesTrading({
               ? parseFloat((positionSide === "LONG" ? entryRefPrice * (1 - autoSlOffset) : entryRefPrice * (1 + autoSlOffset)).toFixed(entryRefPrice < 1 ? 4 : 2))
               : undefined;
 
-        const response = await fetch("/api/gateway/futures/execute", {
+        const response = await nativeApiFetch("/api/gateway/futures/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1783,10 +1783,10 @@ export default function FuturesTrading({
       setTimeout(async () => {
         try {
           const entryPrice = newPosition.entryPrice;
-          const klineResp = await fetch(`/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=1h&limit=10`);
+          const klineResp = await nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=1h&limit=10`);
           const marketData = await klineResp.json();
 
-          const resp = await fetch("/api/gemini/analyze-trailing-stop", {
+          const resp = await nativeApiFetch("/api/gemini/analyze-trailing-stop", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -1890,7 +1890,7 @@ export default function FuturesTrading({
       let bars = (priceHistory15m[activePair.symbol] || []).map((pt) => ({ price: pt.price }));
       if (bars.length < 10) {
         try {
-          const kr = await fetch(
+          const kr = await nativeApiFetch(
             `/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=${hProfile.timeframes.primary}&limit=40&market=futures`
           );
           if (kr.ok) {
@@ -2049,7 +2049,7 @@ export default function FuturesTrading({
 
       if (isLiveMode) {
         try {
-          const response = await fetch("/api/gateway/futures/execute", {
+          const response = await nativeApiFetch("/api/gateway/futures/execute", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -2234,7 +2234,7 @@ export default function FuturesTrading({
           const cleanSymbol = target.symbol.toUpperCase().replace("/", "");
           const oppositeSide = target.side === "LONG" ? "SELL" : "BUY";
 
-          const r = await fetch("/api/gateway/futures/execute", {
+          const r = await nativeApiFetch("/api/gateway/futures/execute", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -2339,7 +2339,7 @@ export default function FuturesTrading({
         });
       }
       if (isBotOrigin) {
-        fetch('/api/bot/record-trade', {
+        nativeApiFetch('/api/bot/record-trade', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2418,7 +2418,7 @@ export default function FuturesTrading({
       if (!canRunAlgo) {
         if (wasAlgoActiveRef.current) {
           wasAlgoActiveRef.current = false;
-          fetch("/api/autopilot/sync", {
+          nativeApiFetch("/api/autopilot/sync", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ enabled: false }),
@@ -2430,7 +2430,7 @@ export default function FuturesTrading({
       wasAlgoActiveRef.current = true;
 
       try {
-        const res = await fetch("/api/autopilot/sync", {
+        const res = await nativeApiFetch("/api/autopilot/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -2493,7 +2493,7 @@ export default function FuturesTrading({
   useEffect(() => {
     const pollStatus = async () => {
       try {
-        const res = await fetch("/api/autopilot/status");
+        const res = await nativeApiFetch("/api/autopilot/status");
         if (!res.ok) return;
         const data = await res.json();
         if (!isLiveTradingRef.current || !apiConnectionRef.current?.isConnected) {
@@ -2643,7 +2643,7 @@ export default function FuturesTrading({
                 try {
                   const closeSide = pos.side === "LONG" ? "SELL" : "BUY";
                   const activeSymbol = pos.symbol.toUpperCase().replace(/\//g, "");
-                  const response = await fetch("/api/gateway/futures/execute", {
+                  const response = await nativeApiFetch("/api/gateway/futures/execute", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify({
@@ -2790,7 +2790,7 @@ export default function FuturesTrading({
                       aiReasonEn: `Demo Autopilot Close (${isTrailingStopTriggered ? "Trailing SL" : isBreakevenExit ? "Breakeven" : isTP ? "Take Profit" : "Stop Loss"}) — Net: ${signedFullNet} USDT`,
                     });
                   }
-                  fetch('/api/bot/record-trade', {
+                  nativeApiFetch('/api/bot/record-trade', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -2867,7 +2867,7 @@ export default function FuturesTrading({
             targetListFor5m.forEach((pObj) => {
               const cached5m = hist5mCacheRef.current[pObj.symbol];
               if (!cached5m || now5m - cached5m.fetchedAt > 15000) {
-                fetch(`/api/gateway/klines?symbol=${encodeURIComponent(pObj.symbol)}&interval=5m&limit=25&market=futures`)
+                nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(pObj.symbol)}&interval=5m&limit=25&market=futures`)
                   .then((r) => (r.ok ? r.json() : null))
                   .then((rows) => {
                     if (Array.isArray(rows) && rows.length > 0) {
@@ -3267,7 +3267,7 @@ export default function FuturesTrading({
               }
 
               // LIVE Binance Futures Execution
-              const response = await fetch("/api/gateway/futures/execute", {
+              const response = await nativeApiFetch("/api/gateway/futures/execute", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({

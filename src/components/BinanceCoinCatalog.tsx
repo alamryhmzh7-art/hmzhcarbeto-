@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Plus, Check, TrendingUp, Flame, Layers, Search } from 'lucide-react';
 import { MarketPair } from '../types';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 export interface BinanceCatalogCoin {
   symbol: string;
@@ -55,7 +56,7 @@ export default function BinanceCoinCatalog({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/gateway/binance-coins${refresh ? '?refresh=1' : ''}`);
+      const res = await nativeApiFetch(`/api/gateway/binance-coins${refresh ? '?refresh=1' : ''}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const list = Array.isArray(data?.coins) ? data.coins : [];

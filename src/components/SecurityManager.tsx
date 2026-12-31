@@ -116,6 +116,7 @@ export default function SecurityManager({
     () => getStoredExplicitServerUrl() || getConfiguredApiBaseUrl()
   );
   const [vpsTokenInput, setVpsTokenInput] = useState<string>(() => getVpsAccessToken());
+  const [showVpsToken, setShowVpsToken] = useState<boolean>(false);
   const [vpsOffload, setVpsOffload] = useState<boolean>(() => getVpsOffloadEnabled());
   const [vpsMode, setVpsMode] = useState<'vps' | 'platform' | 'local'>(() => getVpsConnectionMode());
   const [vpsTelemetry, setVpsTelemetry] = useState<{
@@ -160,14 +161,18 @@ export default function SecurityManager({
       return;
     }
 
+    // Persist and sanitize token immediately so it is never lost across tabs/reloads
+    const cleanedToken = setVpsAccessToken(vpsTokenInput);
+    setVpsTokenInput(cleanedToken);
+
     setServerSyncing(true);
     setServerSyncFeedback(null);
-    const res = await testPlatformServerConnection(candidate, vpsTokenInput);
+    const res = await testPlatformServerConnection(candidate, cleanedToken);
     setServerSyncing(false);
 
     if (res.ok) {
       setConfiguredApiBaseUrl(res.normalizedUrl);
-      setVpsAccessToken(vpsTokenInput);
+      setVpsAccessToken(cleanedToken);
       setVpsOffloadEnabled(vpsOffload);
       setPlatformServerUrl(res.normalizedUrl);
       setVpsMode(getVpsConnectionMode());
@@ -197,6 +202,107 @@ export default function SecurityManager({
       });
     }
   };
+
+  // Auto-verify already saved VPS link + token (or current non-local server) when opening Security settings
+  useEffect(() => {
+    let cancelled = false;
+    const storedUrl = getStoredExplicitServerUrl();
+    const storedToken = getVpsAccessToken();
+    if (storedToken) {
+      setVpsTokenInput(storedToken);
+    }
+
+    const originUrl =
+      typeof window !== 'undefined' &&
+      window.location?.origin &&
+      /^https?:\/\//i.test(window.location.origin) &&
+      !window.location.origin.includes('localhost') &&
+      !window.location.origin.includes('127.0.0.1')
+        ? window.location.origin.replace(/\/+$/, '')
+        : '';
+
+    const targetUrl = storedUrl || originUrl;
+    if (!targetUrl) return;
+
+    if (storedUrl) {
+      setPlatformServerUrl(storedUrl);
+    }
+
+    void (async () => {
+      const res = await testPlatformServerConnection(targetUrl, storedToken);
+      if (cancelled) return;
+      setVpsMode(getVpsConnectionMode());
+      if (res.ok) {
+        setVpsTelemetry({
+          uptimeSec: res.uptimeSec,
+          memoryMb: res.memoryMb,
+          autopilotActive: res.autopilotActive,
+          botEnabled: res.botEnabled,
+          serverMode: res.serverMode,
+        });
+        if (storedUrl || res.tokenRequired) {
+          setServerSyncFeedback({
+            ok: true,
+            msg:
+              lang === 'ar'
+                ? `✅ متصل حالياً بالسيرفر (${res.normalizedUrl}) مع تمرير التوكن بنجاح.`
+                : `✅ Connected to server (${res.normalizedUrl}) with verified access token.`,
+          });
+        }
+      } else if (storedUrl || res.tokenRequired) {
+        setVpsTelemetry(null);
+        setServerSyncFeedback({
+          ok: false,
+          msg:
+            lang === 'ar'
+              ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'}`
+              : `⚠️ ${res.error || 'Failed to verify VPS server URL.'}`,
+        });
+      }
+    })();
+
+    const onAuthError = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      const currentToken = getVpsAccessToken();
+      if (detail && typeof detail.tokenUsed === 'string' && detail.tokenUsed !== currentToken) {
+        return; // ignore stale response from before user updated token
+      }
+      setServerSyncFeedback({
+        ok: false,
+        msg:
+          lang === 'ar'
+            ? '⚠️ السيرفر يرفض الطلبات لأن رمز الوصول (VPS_ACCESS_TOKEN) مفقود أو غير صحيح.'
+            : '⚠️ Server rejected requests because VPS_ACCESS_TOKEN is missing or invalid.',
+      });
+    };
+    const onAuthOk = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      const currentToken = getVpsAccessToken();
+      if (detail && typeof detail.tokenUsed === 'string' && detail.tokenUsed !== currentToken) {
+        return;
+      }
+      setServerSyncFeedback((prev) => {
+        if (prev && !prev.ok && prev.msg.includes('VPS_ACCESS_TOKEN')) {
+          return {
+            ok: true,
+            msg:
+              lang === 'ar'
+                ? '✅ تم التحقق من تمرير رمز الوصول (VPS_ACCESS_TOKEN) بنجاح.'
+                : '✅ VPS access token verified successfully.',
+          };
+        }
+        return prev;
+      });
+    };
+    window.addEventListener('almoharif:vps-auth-error', onAuthError);
+    window.addEventListener('almoharif:vps-auth-ok', onAuthOk);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('almoharif:vps-auth-error', onAuthError);
+      window.removeEventListener('almoharif:vps-auth-ok', onAuthOk);
+    };
+  }, [lang]);
 
   // Sync profile values when userData or support target changes
   useEffect(() => {
@@ -502,23 +608,37 @@ export default function SecurityManager({
             : `✅ Verified, saved, and linked ${exchange} (${useTestnet ? 'Testnet' : 'Live'}) API successfully!${balancesNote}`
         );
       } else {
+        const isVpsOrTransient =
+          Boolean(resData?.tokenRequired) ||
+          Boolean(resData?.vpsUnreachable) ||
+          Boolean(resData?.rateLimited) ||
+          response.status === 429 ||
+          response.status === 502 ||
+          response.status === 503 ||
+          response.status === 504;
+
         onUpdateConnection({
           exchange,
           apiKey: trimmedKey,
           apiSecret: trimmedSecret,
+          passphrase: passphrase.trim() || undefined,
           ipWhitelisting,
           withdrawalDisabled,
           readOnly,
           tradingEnabled,
-          isConnected: false,
+          isConnected: isVpsOrTransient ? Boolean(connection.isConnected) : false,
           useTestnet,
           lastTested: Date.now(),
         });
 
         setFeedback(
-          lang === 'ar'
-            ? `⚠️ تم حفظ المفاتيح محلياً، ولكن تعذر التحقق من منصة ${exchangeDisplayName}: ${resData.error || `HTTP ${response.status}`}`
-            : `⚠️ Credentials saved locally, but ${exchange} verification failed: ${resData.error || `HTTP ${response.status}`}`
+          resData?.tokenRequired
+            ? (lang === 'ar'
+                ? '⚠️ تم حفظ المفاتيح، لكن السيرفر يطلب رمز الوصول (VPS_ACCESS_TOKEN) الصحيح أولاً. أدخل التوكن في خانة ربط الـ VPS بالأسفل ثم أعد الفحص.'
+                : '⚠️ Keys saved, but server requires a valid VPS_ACCESS_TOKEN first. Enter the token in the VPS Link section below and re-test.')
+            : (lang === 'ar'
+                ? `⚠️ تم حفظ المفاتيح محلياً، ولكن تعذر التحقق من منصة ${exchangeDisplayName}: ${resData.error || `HTTP ${response.status}`}`
+                : `⚠️ Credentials saved locally, but ${exchange} verification failed: ${resData.error || `HTTP ${response.status}`}`)
         );
       }
     } catch (err: any) {
@@ -527,11 +647,12 @@ export default function SecurityManager({
         exchange,
         apiKey: trimmedKey,
         apiSecret: trimmedSecret,
+        passphrase: passphrase.trim() || undefined,
         ipWhitelisting,
         withdrawalDisabled,
         readOnly,
         tradingEnabled,
-        isConnected: false,
+        isConnected: Boolean(connection.isConnected),
         useTestnet,
         lastTested: Date.now(),
       });
@@ -993,7 +1114,9 @@ export default function SecurityManager({
                         ? (isLiveTrading
                             ? (lang === 'ar' ? 'تُنفذ الصفقات وتُزامن الأرصدة مباشرة من حسابك في المنصة.' : 'Orders & balances sync directly with your live exchange account.')
                             : (lang === 'ar' ? 'مفاتيح الـ API مربوطة وجاهزة — يمكنك تفعيل التداول الحقيقي بضغطة زر.' : 'API keys are linked & ready — switch to Live Trading with one click.'))
-                        : (lang === 'ar' ? 'اربط مفاتيح الـ API أدناه ثم فعّل التداول الحقيقي.' : 'Link your API keys below to enable Live Trading.')}
+                        : connection.apiKey && connection.apiSecret
+                          ? (lang === 'ar' ? 'مفاتيح الـ API محفوظة وتنتظر تأكيد الربط — اضغط "تفعيل التداول الحقيقي" لإعادة فحصها وتنشيطها فوراً.' : 'API keys are saved and awaiting verification — click "Activate Live Trading" to verify & connect.')
+                          : (lang === 'ar' ? 'اربط مفاتيح الـ API أدناه ثم فعّل التداول الحقيقي.' : 'Link your API keys below to enable Live Trading.')}
                     </p>
                   </div>
                   <button
@@ -1161,7 +1284,7 @@ export default function SecurityManager({
                     <button
                       type="submit"
                       disabled={testing}
-                      className="w-full py-3 bg-indigo-650 hover:bg-indigo-600 rounded-xl text-white text-xs font-bold transition flex items-center justify-center gap-2 disabled:opacity-40 cursor-pointer shadow-lg"
+                      className="w-full py-3 bg-indigo-600 hover:bg-indigo-500 rounded-xl text-white text-xs font-bold transition flex items-center justify-center gap-2 disabled:opacity-40 cursor-pointer shadow-lg"
                     >
                       {testing ? <RefreshCw className="w-4 h-4 animate-spin" /> : null}
                       <span>{d.saveApiKeys}</span>
@@ -1302,8 +1425,9 @@ export default function SecurityManager({
                     </div>
                   </div>
                   {typeof window !== 'undefined' &&
-                    window.location?.origin?.startsWith('https://') &&
+                    /^https?:\/\//i.test(window.location?.origin || '') &&
                     !window.location.origin.includes('localhost') &&
+                    !window.location.origin.includes('127.0.0.1') &&
                     !window.location.origin.includes('ais-dev-') && (
                       <button
                         type="button"
@@ -1319,19 +1443,55 @@ export default function SecurityManager({
                   <input
                     type="url"
                     dir="ltr"
+                    autoComplete="off"
+                    spellCheck={false}
                     value={platformServerUrl}
                     onChange={(e) => setPlatformServerUrl(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void handleSaveAndTestServerUrl();
+                      }
+                    }}
                     placeholder="http://YOUR_VPS_IP:3000 or https://bot.yourdomain.com"
                     className="sm:col-span-2 bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
                   />
-                  <input
-                    type="password"
-                    dir="ltr"
-                    value={vpsTokenInput}
-                    onChange={(e) => setVpsTokenInput(e.target.value)}
-                    placeholder={lang === 'ar' ? 'VPS_ACCESS_TOKEN (اختياري)' : 'VPS_ACCESS_TOKEN (optional)'}
-                    className="bg-slate-950 text-slate-200 font-mono text-xs px-3 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
-                  />
+                  <div className="relative">
+                    <input
+                      type={showVpsToken ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={vpsTokenInput}
+                      onChange={(e) => {
+                        const rawVal = e.target.value;
+                        setVpsTokenInput(rawVal);
+                        setVpsAccessToken(rawVal);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveAndTestServerUrl();
+                        }
+                      }}
+                      onBlur={() => {
+                        const cleaned = setVpsAccessToken(vpsTokenInput);
+                        if (cleaned !== vpsTokenInput) {
+                          setVpsTokenInput(cleaned);
+                        }
+                      }}
+                      placeholder={lang === 'ar' ? 'VPS_ACCESS_TOKEN (اختياري)' : 'VPS_ACCESS_TOKEN (optional)'}
+                      className="w-full bg-slate-950 text-slate-200 font-mono text-xs pl-3 pr-9 py-2.5 border border-slate-800 rounded-lg focus:outline-none focus:border-emerald-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowVpsToken((prev) => !prev)}
+                      aria-label={showVpsToken ? 'Hide VPS token' : 'Show VPS token'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      {showVpsToken ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-950/60 border border-slate-800/80 rounded-lg px-3 py-2">
@@ -1539,7 +1699,7 @@ export default function SecurityManager({
                   <div className="flex flex-col sm:flex-row gap-3 pt-2">
                     <button
                       type="submit"
-                      className="flex-1 py-2.5 bg-indigo-650 hover:bg-indigo-600 rounded-xl text-white text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+                      className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 rounded-xl text-white text-xs font-bold transition flex items-center justify-center gap-2 cursor-pointer shadow-lg"
                     >
                       <Save className="w-4 h-4" />
                       <span>{lang === 'ar' ? 'حفظ إعدادات تليجرام' : 'Save Config'}</span>

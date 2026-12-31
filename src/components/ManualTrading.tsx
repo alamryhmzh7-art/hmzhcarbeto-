@@ -15,6 +15,7 @@ import {
 } from '../utils/advisorTargets';
 import { emitSettingsDirty } from '../utils/cloudSyncBus';
 import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 interface ManualTradingProps {
   lang: 'ar' | 'en';
@@ -241,7 +242,7 @@ export default function ManualTrading({
     try {
       let klines: any[] = [];
       try {
-        const klineResp = await fetch(
+        const klineResp = await nativeApiFetch(
           `/api/gateway/klines?symbol=${encodeURIComponent(activePair.symbol)}&interval=1h&limit=20`,
           { signal }
         );
@@ -253,7 +254,7 @@ export default function ManualTrading({
         if (kErr?.name === 'AbortError' || signal?.aborted) return;
       }
 
-      const response = await fetch('/api/ai/calculate-smart-sl', {
+      const response = await nativeApiFetch('/api/ai/calculate-smart-sl', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal,
@@ -414,7 +415,7 @@ export default function ManualTrading({
       setIsLiveBookLoading(true);
       try {
         const querySymbol = activePair.symbol;
-        const response = await fetch(`/api/gateway/depth?symbol=${encodeURIComponent(querySymbol)}&limit=8`);
+        const response = await nativeApiFetch(`/api/gateway/depth?symbol=${encodeURIComponent(querySymbol)}&limit=8`);
         if (!response.ok) {
           throw new Error('Local fallback cascade.');
         }

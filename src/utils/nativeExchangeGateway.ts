@@ -94,17 +94,28 @@ export const setVpsOffloadEnabled = (enabled: boolean): void => {
   }
 };
 
+export const cleanVpsToken = (token: string | undefined | null): string => {
+  let v = String(token || '').trim();
+  if (v.startsWith('VPS_ACCESS_TOKEN=')) {
+    v = v.slice('VPS_ACCESS_TOKEN='.length).trim();
+  }
+  if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+    v = v.slice(1, -1).trim();
+  }
+  return v;
+};
+
 export const getVpsAccessToken = (): string => {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return '';
-    return String(window.localStorage.getItem(VPS_TOKEN_STORAGE_KEY) || '').trim();
+    return cleanVpsToken(window.localStorage.getItem(VPS_TOKEN_STORAGE_KEY));
   } catch {
     return '';
   }
 };
 
 export const setVpsAccessToken = (token: string): string => {
-  const cleaned = String(token || '').trim();
+  const cleaned = cleanVpsToken(token);
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       if (cleaned) {
@@ -702,12 +713,22 @@ const forwardRequestToRemoteServer = async (
         Object.assign(incomingHeaders, initHeaders);
       }
     }
-    const vpsToken = explicitToken !== undefined ? explicitToken.trim() : getVpsAccessToken();
+    const normalizedIncoming: Record<string, string> = {};
+    for (const [k, v] of Object.entries(incomingHeaders)) {
+      const lower = k.toLowerCase();
+      if (lower === 'x-vps-token' || lower === 'content-type' || lower === 'accept') continue;
+      normalizedIncoming[k] = v;
+    }
+    const vpsToken = explicitToken !== undefined ? cleanVpsToken(explicitToken) : getVpsAccessToken();
+    const hasAuthHeader = Object.keys(normalizedIncoming).some(
+      (k) => k.toLowerCase() === 'authorization'
+    );
     const mergedHeaders: Record<string, string> = {
-      ...incomingHeaders,
+      ...normalizedIncoming,
       'Content-Type': 'application/json',
       Accept: 'application/json',
       ...(vpsToken ? { 'X-VPS-Token': vpsToken } : {}),
+      ...(vpsToken && !hasAuthHeader ? { Authorization: `Bearer ${vpsToken}` } : {}),
     };
 
     const timeoutMs =
@@ -722,16 +743,63 @@ const forwardRequestToRemoteServer = async (
             ? 20000
             : 12000;
 
-    const remotePromise = nativeHttp(`${remoteBase}${pathname}${search}`, {
-      method,
-      headers: mergedHeaders,
-      data: method !== 'GET' && method !== 'HEAD' ? body : undefined,
-      timeoutMs,
-    });
-    const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error('Remote VPS timeout')), timeoutMs)
-    );
-    const remoteResp: any = await Promise.race([remotePromise, timeoutPromise]);
+    const isHttpsWebToHttpVps =
+      !isNative() &&
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'https:' &&
+      remoteBase.startsWith('http://') &&
+      Boolean(rawWindowFetch);
+
+    let remoteResp: any;
+    if (isHttpsWebToHttpVps && rawWindowFetch) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const abortTimer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const relayRes = await rawWindowFetch('/api/gateway/vps-relay', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(vpsToken ? { 'X-VPS-Token': vpsToken } : {}),
+          },
+          body: JSON.stringify({
+            baseUrl: remoteBase,
+            path: `${pathname}${search}`,
+            method,
+            body: method !== 'GET' && method !== 'HEAD' ? body : undefined,
+            token: vpsToken,
+          }),
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (abortTimer) clearTimeout(abortTimer);
+        const relayText = await relayRes.text().catch(() => '');
+        let relayData: any = null;
+        try {
+          relayData = relayText ? JSON.parse(relayText) : null;
+        } catch {
+          relayData = relayText;
+        }
+        remoteResp = {
+          ok: relayRes.ok,
+          status: relayRes.status,
+          data: relayData,
+        };
+      } catch (relayErr: any) {
+        if (abortTimer) clearTimeout(abortTimer);
+        throw relayErr;
+      }
+    } else {
+      const remotePromise = nativeHttp(`${remoteBase}${pathname}${search}`, {
+        method,
+        headers: mergedHeaders,
+        data: method !== 'GET' && method !== 'HEAD' ? body : undefined,
+        timeoutMs,
+      });
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('Remote VPS timeout')), timeoutMs)
+      );
+      remoteResp = await Promise.race([remotePromise, timeoutPromise]);
+    }
 
     if (typeof remoteResp?.data === 'string' && remoteResp.data.toLowerCase().includes('<html')) {
       return { handled: false, htmlRedirect: true };
@@ -747,6 +815,19 @@ const forwardRequestToRemoteServer = async (
         remoteResp.status === 429 ||
         (isUsingCustomVpsServer() && remoteResp.status < 502);
       if (acceptErrorPayload) {
+        if (typeof window !== 'undefined') {
+          if (remoteResp.status === 401 && remoteResp.data?.tokenRequired) {
+            window.dispatchEvent(
+              new CustomEvent('almoharif:vps-auth-error', {
+                detail: { path: pathname, tokenUsed: vpsToken },
+              })
+            );
+          } else if (remoteResp.ok && pathname !== '/api/health') {
+            window.dispatchEvent(
+              new CustomEvent('almoharif:vps-auth-ok', { detail: { tokenUsed: vpsToken } })
+            );
+          }
+        }
         return {
           handled: true,
           response: jsonResponse(remoteResp.data, remoteResp.status),
@@ -3132,47 +3213,106 @@ let fetchBridgeInstalled = false;
 const rawWindowFetch: typeof window.fetch | null =
   typeof window !== 'undefined' && typeof window.fetch === 'function'
     ? window.fetch.bind(window)
-    : null;
+    : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+      ? globalThis.fetch.bind(globalThis)
+      : null;
+
+const emitVpsAuthStatusFromResponse = (
+  res: Response,
+  pathname: string,
+  tokenUsed: string
+): void => {
+  if (typeof window === 'undefined') return;
+  if (res.status === 401) {
+    window.dispatchEvent(
+      new CustomEvent('almoharif:vps-auth-error', { detail: { path: pathname, tokenUsed } })
+    );
+  } else if (res.ok && pathname !== '/api/health') {
+    window.dispatchEvent(
+      new CustomEvent('almoharif:vps-auth-ok', { detail: { tokenUsed } })
+    );
+  }
+};
 
 export async function nativeApiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-  const isRelativeApi = urlStr.startsWith('/api/');
+  const remoteBase = getConfiguredApiBaseUrl();
+  const currentOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? normalizeServerBaseUrl(window.location.origin)
+      : '';
 
-  if (!isRelativeApi) {
+  let relativeApiUrl: string | null = null;
+  if (urlStr.startsWith('/api/')) {
+    relativeApiUrl = urlStr;
+  } else if (currentOrigin && urlStr.startsWith(`${currentOrigin}/api/`)) {
+    relativeApiUrl = urlStr.slice(currentOrigin.length);
+  } else if (remoteBase && urlStr.startsWith(`${remoteBase}/api/`)) {
+    relativeApiUrl = urlStr.slice(remoteBase.length);
+  }
+
+  if (!relativeApiUrl) {
     if (!rawWindowFetch) {
       throw new Error('Fetch API is unavailable in this environment.');
     }
     return rawWindowFetch(input, init);
   }
 
+  // Merge headers from Request object (if any) and init
+  const mergedReqHeaders = new Headers(
+    input instanceof Request ? input.headers : undefined
+  );
+  if (init?.headers) {
+    new Headers(init.headers).forEach((val, key) => {
+      mergedReqHeaders.set(key, val);
+    });
+  }
+  const normalizedInit: RequestInit = {
+    ...(input instanceof Request ? { method: input.method } : {}),
+    ...init,
+    headers: mergedReqHeaders,
+  };
+  if (input instanceof Request && !normalizedInit.body && input.method !== 'GET' && input.method !== 'HEAD') {
+    try {
+      const clonedText = await input.clone().text();
+      if (clonedText) normalizedInit.body = clonedText;
+    } catch {
+      // ignore unreadable Request body
+    }
+  }
+
   // In Capacitor native Android/iOS APK, localhost does not host Express /api/* routes —
   // route through our gateway (which forwards to the configured VPS first when linked).
   if (isNative() || !rawWindowFetch) {
-    return handleNativeApiRequest(urlStr, init);
+    return handleNativeApiRequest(relativeApiUrl, normalizedInit);
   }
 
   // On Web/PWA: if user linked an external custom VPS URL different from current origin, offload directly to VPS
-  const remoteBase = getConfiguredApiBaseUrl();
-  const currentOrigin =
-    typeof window !== 'undefined' && window.location?.origin
-      ? normalizeServerBaseUrl(window.location.origin)
-      : '';
   if (isUsingCustomVpsServer() && remoteBase && remoteBase !== currentOrigin) {
-    return handleNativeApiRequest(urlStr, init);
+    return handleNativeApiRequest(relativeApiUrl, normalizedInit);
   }
 
   try {
     const vpsToken = getVpsAccessToken();
-    let nextInit = init;
+    const hdrs = new Headers(normalizedInit.headers);
+    const isHostedPreviewOrigin =
+      currentOrigin.includes('.run.app') ||
+      currentOrigin.includes('ais-dev-') ||
+      currentOrigin.includes('ais-pre-');
     if (vpsToken) {
-      const hdrs = new Headers(init?.headers || {});
-      if (!hdrs.has('X-VPS-Token')) hdrs.set('X-VPS-Token', vpsToken);
-      nextInit = { ...init, headers: hdrs };
+      hdrs.delete('x-vps-token');
+      hdrs.set('X-VPS-Token', vpsToken);
+      // Do NOT send Authorization: Bearer to Google Cloud Run / AI Studio proxies (proxy intercepts Bearer tokens)
+      if (!isHostedPreviewOrigin && !hdrs.has('authorization')) {
+        hdrs.set('Authorization', `Bearer ${vpsToken}`);
+      }
     }
-    const res = await rawWindowFetch(input, nextInit);
+    const nextInit: RequestInit = { ...normalizedInit, headers: hdrs };
+    const fetchTarget: RequestInfo | URL = input instanceof Request ? relativeApiUrl : input;
+    const res = await rawWindowFetch(fetchTarget, nextInit);
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const isChartJsonError =
-      urlStr.startsWith('/api/gemini/chart-analysis') &&
+      relativeApiUrl.startsWith('/api/gemini/chart-analysis') &&
       ct.includes('application/json') &&
       (res.status === 400 || res.status === 413 || res.status === 500 || res.status === 503);
     // If hosted statically or proxy returned HTML/404/502/503/504, fall back to native gateway
@@ -3184,11 +3324,12 @@ export async function nativeApiFetch(input: RequestInfo | URL, init?: RequestIni
         res.status === 504 ||
         !ct.includes('application/json'))
     ) {
-      return handleNativeApiRequest(urlStr, init);
+      return handleNativeApiRequest(relativeApiUrl, nextInit);
     }
+    emitVpsAuthStatusFromResponse(res, relativeApiUrl.split('?')[0], vpsToken);
     return res;
   } catch {
-    return handleNativeApiRequest(urlStr, init);
+    return handleNativeApiRequest(relativeApiUrl, normalizedInit);
   }
 }
 
@@ -3214,16 +3355,76 @@ export async function testPlatformServerConnection(
       error: 'يرجى إدخال رابط أو IP صالح للـ VPS (مثل http://1.2.3.4:3000 أو https://bot.domain.com بدون localhost).',
     };
   }
-  const cleanToken = String(accessToken ?? getVpsAccessToken()).trim();
+  const cleanToken = cleanVpsToken(accessToken !== undefined ? accessToken : getVpsAccessToken());
+  const isHttpsWebToHttpVps =
+    !isNative() &&
+    typeof window !== 'undefined' &&
+    window.location?.protocol === 'https:' &&
+    normalizedUrl.startsWith('http://') &&
+    Boolean(rawWindowFetch);
+
   try {
-    const resp = await nativeHttp(`${normalizedUrl}/api/health`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        ...(cleanToken ? { 'X-VPS-Token': cleanToken } : {}),
-      },
-      timeoutMs: 12000,
-    });
+    let resp: NativeHttpResult;
+    if (isHttpsWebToHttpVps && rawWindowFetch) {
+      const probeRes = await rawWindowFetch('/api/gateway/vps-probe', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(cleanToken ? { 'X-VPS-Token': cleanToken } : {}),
+        },
+        body: JSON.stringify({ url: normalizedUrl, token: cleanToken }),
+      });
+      const probeData = await probeRes.json().catch(() => ({}));
+      if (probeData?.errorCode) {
+        return {
+          ok: false,
+          normalizedUrl,
+          error: probeData.error || `فشل فحص الخادم (${probeData.errorCode}).`,
+        };
+      }
+      if (!probeRes.ok && probeData?.status === undefined && !probeData?.data) {
+        return {
+          ok: false,
+          normalizedUrl,
+          tokenRequired: probeRes.status === 401 || Boolean(probeData?.tokenRequired),
+          error: probeData?.error || `تعذر إتمام الفحص عبر البوابة (HTTP ${probeRes.status}).`,
+        };
+      }
+      resp = {
+        ok: Boolean(probeData?.ok),
+        status: Number(probeData?.status ?? probeRes.status) || 0,
+        data: probeData?.isHtml ? '<html>' : probeData?.data,
+      };
+    } else {
+      const isHostedPreviewTarget =
+        normalizedUrl.includes('.run.app') ||
+        normalizedUrl.includes('ais-dev-') ||
+        normalizedUrl.includes('ais-pre-');
+      resp = await nativeHttp(`${normalizedUrl}/api/health`, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...(cleanToken
+            ? {
+                'X-VPS-Token': cleanToken,
+                ...(!isHostedPreviewTarget ? { Authorization: `Bearer ${cleanToken}` } : {}),
+              }
+            : {}),
+        },
+        timeoutMs: 12000,
+      });
+    }
+
+    if (resp.status === 401 || resp.data?.tokenRequired && resp.data?.tokenValid === false) {
+      return {
+        ok: false,
+        normalizedUrl,
+        tokenRequired: true,
+        error: 'هذا السيرفر محمي برمز وصول (VPS_ACCESS_TOKEN). يرجى إدخال الرمز الصحيح.',
+      };
+    }
+
     if (
       resp.ok &&
       resp.data &&
@@ -3231,14 +3432,6 @@ export async function testPlatformServerConnection(
       !Array.isArray(resp.data) &&
       resp.data.status === 'ok'
     ) {
-      if (resp.data.tokenRequired && resp.data.tokenValid === false) {
-        return {
-          ok: false,
-          normalizedUrl,
-          tokenRequired: true,
-          error: 'هذا السيرفر محمي برمز وصول (VPS_ACCESS_TOKEN). يرجى إدخال الرمز الصحيح.',
-        };
-      }
       return {
         ok: true,
         normalizedUrl,
@@ -3274,17 +3467,33 @@ export function installNativeFetchBridge(): void {
   try {
     const ownDesc = Object.getOwnPropertyDescriptor(window, 'fetch');
     if (ownDesc && ownDesc.configurable === false) {
-      return;
+      if (ownDesc.writable !== false) {
+        window.fetch = nativeApiFetch;
+      }
+    } else {
+      Object.defineProperty(window, 'fetch', {
+        value: nativeApiFetch,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
     }
-
-    Object.defineProperty(window, 'fetch', {
-      value: nativeApiFetch,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    if (typeof globalThis !== 'undefined' && globalThis !== window) {
+      try {
+        (globalThis as any).fetch = nativeApiFetch;
+      } catch {
+        // ignore if globalThis.fetch is read-only
+      }
+    }
   } catch {
-    // Ignore if environment forbids redefining window.fetch
+    try {
+      window.fetch = nativeApiFetch;
+    } catch {
+      // Ignore if environment forbids redefining window.fetch
+    }
   }
 }
+
+// Auto-install bridge immediately on module evaluation
+installNativeFetchBridge();
 

@@ -1645,7 +1645,7 @@ export default function App() {
       // Validate with Binance server price lookup
       let currentPrice = 1.0;
       try {
-        const gatewayRes = await fetch(`/api/gateway/prices?symbols=["${base}USDT"]`);
+        const gatewayRes = await nativeApiFetch(`/api/gateway/prices?symbols=["${base}USDT"]`);
         if (gatewayRes.ok) {
           const gData = await gatewayRes.json();
           if (Array.isArray(gData) && gData[0]?.currentPrice) {
@@ -2151,7 +2151,7 @@ export default function App() {
     const finalMessage = `${title}\n\n${body}\n\n${asciiChart}\n\n🤖 <i>إشعار آلي آمن ومباشر من خدمة الأمان لـ حمزه المحترف</i>`;
 
     try {
-      await fetch("/api/telegram/send", {
+      await nativeApiFetch("/api/telegram/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -2237,7 +2237,7 @@ export default function App() {
     const { telegramBotToken, telegramChatId } = apiConnectionRef.current || {};
     if (!telegramBotToken || !telegramChatId) return false;
     try {
-      const res = await fetch("/api/telegram/send", {
+      const res = await nativeApiFetch("/api/telegram/send", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -3176,7 +3176,7 @@ export default function App() {
       }
 
       // Terminate any active Owner backend autopilot session & reset rate-limit/tp-sl state
-      fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+      nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
       gatewayRateLimitedUntilRef.current = 0;
       lastCheckedTpSlPricesRef.current = {};
       processedTpSlIdsRef.current = {};
@@ -3304,7 +3304,7 @@ export default function App() {
   );
 
   const handleExitSupportMode = useCallback(() => {
-    fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+    nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
     gatewayRateLimitedUntilRef.current = 0;
     lastCheckedTpSlPricesRef.current = {};
     processedTpSlIdsRef.current = {};
@@ -3581,7 +3581,7 @@ export default function App() {
         setPairs(INITIAL_PAIRS);
         setSelectedPairIndex(0);
       } else if (repairCmd.action === "RESET_API") {
-        fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+        nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
         setApiConnection((prev) => ({
           ...prev,
           apiKey: "",
@@ -4110,7 +4110,7 @@ export default function App() {
             
             let aiAnalysis = "";
             try {
-                const resp = await fetch('/api/gemini/alert-analysis', {
+                const resp = await nativeApiFetch('/api/gemini/alert-analysis', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ 
@@ -4272,7 +4272,7 @@ export default function App() {
             playAlertChime();
 
             // Fetch highly structured AI explanatory analysis from server-side secure Gemini proxy
-            fetch("/api/gemini/volatility-analysis", {
+            nativeApiFetch("/api/gemini/volatility-analysis", {
               method: "POST",
               headers: {
                 "Content-Type": "application/json",
@@ -4390,7 +4390,7 @@ export default function App() {
         if (!force && lastFetchedBaselineRef.current === stringified) return;
         lastFetchedBaselineRef.current = stringified;
 
-        const proxyResponse = await fetch(
+        const proxyResponse = await nativeApiFetch(
           `/api/gateway/prices?symbols=${encodeURIComponent(stringified)}`,
         );
         if (proxyResponse.ok) {
@@ -4547,7 +4547,7 @@ export default function App() {
             let hist15m = cache && Date.now() - cache.lastFetch < 120000 ? cache.data : null;
 
             if (!hist15m || hist15m.length < 15) {
-              const kResp = await fetch(
+              const kResp = await nativeApiFetch(
                 `/api/gateway/klines?symbol=${encodeURIComponent(pair.symbol)}&interval=15m&limit=60&market=futures`
               );
               if (kResp.ok) {
@@ -4619,7 +4619,7 @@ export default function App() {
             targetRef.current[pair.symbol] = cached.data;
             return;
           }
-          const kResp = await fetch(
+          const kResp = await nativeApiFetch(
             `/api/gateway/klines?symbol=${encodeURIComponent(pair.symbol)}&interval=${tf}&limit=45&market=futures`
           );
           if (!kResp.ok) return;
@@ -4789,18 +4789,28 @@ export default function App() {
           }
         } else {
           const errText = (resData.error || "").toLowerCase();
-          const isAuthError =
-            errText.includes("api-key") ||
-            errText.includes("apikey") ||
-            errText.includes("signature") ||
-            errText.includes("invalid") ||
-            errText.includes("exist") ||
-            errText.includes("permission") ||
-            errText.includes("unauthorized");
-          if (isAuthError) {
+          const isVpsOrInfraIssue =
+            resData.tokenRequired === true ||
+            resData.vpsUnreachable === true ||
+            resData.rateLimited === true ||
+            errText.includes("vps_access_token") ||
+            errText.includes("vps access token");
+          const isGenuineExchangeAuthError =
+            !isVpsOrInfraIssue &&
+            (errText.includes("api-key") ||
+              errText.includes("apikey") ||
+              errText.includes("-2014") ||
+              errText.includes("-2015") ||
+              errText.includes("-1022") ||
+              errText.includes("signature for this request") ||
+              errText.includes("account does not exist") ||
+              errText.includes("permission denied"));
+          if (isGenuineExchangeAuthError) {
             if (!isLiveTradingRef.current) return;
-            setApiConnection((prev) => ({ ...prev, isConnected: false }));
-            fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+            const nextDisconnected = { ...apiConnectionRef.current, isConnected: false };
+            apiConnectionRef.current = nextDisconnected;
+            setApiConnection(nextDisconnected);
+            nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
             setFuturesWalletUsdt(0);
             futuresWalletUsdtRef.current = 0;
             setPortfolio({ usdt: 0, futuresUsdt: 0, btc: 0, eth: 0, sol: 0, bnb: 0 });
@@ -4808,6 +4818,12 @@ export default function App() {
               lang === "ar"
                 ? "❌ تم الكشف عن إلغاء أو حذف مفاتيح API من منصة بينانس! تم تصفير المحفظة وفصل الاتصال تلقائياً لحمايتك."
                 : "❌ Binance API keys have been revoked or deleted! Real wallet connection has been severed and balances set to 0.",
+            );
+          } else if (resData.tokenRequired && !silent) {
+            setBalanceSyncError(
+              lang === "ar"
+                ? "⚠️ السيرفر يطلب رمز الوصول (VPS_ACCESS_TOKEN) الصحيح لمزامنة الأرصدة. تم الإبقاء على ربط بينانس، راجع توكن الـ VPS في تبويب الأمان."
+                : "⚠️ Server requires a valid VPS_ACCESS_TOKEN to sync balances. Binance link preserved—verify token in Security tab.",
             );
           } else if (!silent) {
             setBalanceSyncError(
@@ -4820,20 +4836,34 @@ export default function App() {
         }
       } else {
         const errText = (resData.error || "").toLowerCase();
-        const isAuthError =
-          response.status === 401 ||
-          response.status === 452 ||
-          errText.includes("api-key") ||
-          errText.includes("apikey") ||
-          errText.includes("signature") ||
-          errText.includes("invalid") ||
-          errText.includes("exist") ||
-          errText.includes("permission") ||
-          errText.includes("unauthorized");
-        if (isAuthError) {
+        const isVpsOrInfraIssue =
+          resData.tokenRequired === true ||
+          resData.vpsUnreachable === true ||
+          resData.rateLimited === true ||
+          response.status === 429 ||
+          response.status === 502 ||
+          response.status === 503 ||
+          response.status === 504 ||
+          (response.status === 401 && !errText.includes("api-key") && !errText.includes("binance")) ||
+          errText.includes("vps_access_token") ||
+          errText.includes("vps access token");
+        const isGenuineExchangeAuthError =
+          !isVpsOrInfraIssue &&
+          (response.status === 452 ||
+            errText.includes("api-key") ||
+            errText.includes("apikey") ||
+            errText.includes("-2014") ||
+            errText.includes("-2015") ||
+            errText.includes("-1022") ||
+            errText.includes("signature for this request") ||
+            errText.includes("account does not exist") ||
+            errText.includes("permission denied"));
+        if (isGenuineExchangeAuthError) {
           if (!isLiveTradingRef.current) return;
-          setApiConnection((prev) => ({ ...prev, isConnected: false }));
-          fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+          const nextDisconnected = { ...apiConnectionRef.current, isConnected: false };
+          apiConnectionRef.current = nextDisconnected;
+          setApiConnection(nextDisconnected);
+          nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
           setFuturesWalletUsdt(0);
           futuresWalletUsdtRef.current = 0;
           setPortfolio({ usdt: 0, futuresUsdt: 0, btc: 0, eth: 0, sol: 0, bnb: 0 });
@@ -4842,6 +4872,14 @@ export default function App() {
               ? "❌ تم الكشف عن إلغاء أو حذف مفاتيح API من منصة بينانس! تم تصفير المحفظة وفصل الاتصال تلقائياً لحمايتك."
               : "❌ Binance API keys have been revoked or deleted! Real wallet connection has been severed and balances set to 0.",
           );
+        } else if (resData.tokenRequired || (response.status === 401 && isVpsOrInfraIssue)) {
+          if (!silent) {
+            setBalanceSyncError(
+              langRef.current === "ar"
+                ? "⚠️ السيرفر يرفض الطلب لأن توكن الوصول (VPS_ACCESS_TOKEN) مفقود أو غير صحيح. أدخله في تبويب الأمان."
+                : "⚠️ Server rejected request due to missing/invalid VPS_ACCESS_TOKEN. Check Security tab.",
+            );
+          }
         } else if (!silent) {
           setBalanceSyncError(
             resData.error ||
@@ -5046,10 +5084,14 @@ export default function App() {
     });
   }, [activateDemoWallet, handleTriggerToast]);
 
+  const handleUpdateApiConnectionRef = useRef<(conn: Partial<ApiConnection>) => void>(() => {});
+  const autoVerifyLiveInFlightRef = useRef<boolean>(false);
+
   const handleToggleLiveTrading = useCallback(
     (nextLive: boolean) => {
       const conn = apiConnectionRef.current;
-      const isValidConn = Boolean(conn?.isConnected && conn?.apiKey && conn?.apiSecret);
+      const hasSavedKeys = Boolean(conn?.apiKey?.trim() && conn?.apiSecret?.trim());
+      const isValidConn = Boolean(conn?.isConnected && hasSavedKeys);
 
       if (!nextLive) {
         const wasLive = isLiveTradingRef.current;
@@ -5062,12 +5104,12 @@ export default function App() {
         setFuturesApiError(null);
         setBalanceSyncError(null);
         // Explicitly terminate backend server autopilot so it never executes real Binance orders in Demo mode
-        fetch("/api/autopilot/sync", {
+        nativeApiFetch("/api/autopilot/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ enabled: false }),
         }).catch(() => {});
-        fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+        nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
         pendingImmediateSyncRef.current = true;
         setSettingsDirtyBump((n) => n + 1);
         activateDemoWallet({ forceReset: false, backupLive: wasLive });
@@ -5086,6 +5128,101 @@ export default function App() {
       }
 
       if (!isValidConn) {
+        if (hasSavedKeys) {
+          if (autoVerifyLiveInFlightRef.current) return;
+          autoVerifyLiveInFlightRef.current = true;
+          handleTriggerToast({
+            id: `mode-live-verifying-${Date.now()}`,
+            botId: "mode-switch",
+            botType: "GRID",
+            symbol: "API",
+            profit: 0,
+            timestamp: Date.now(),
+            isMilestone: true,
+            aiExplanationAr: "⏳ جاري فحص مفاتيح بينانس المحفوظة وتفعيل التداول الحقيقي...",
+            aiExplanationEn: "⏳ Verifying saved Binance API keys to activate Live trading...",
+          });
+          void (async () => {
+            try {
+              const response = await nativeApiFetch("/api/gateway/test", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  apiKey: conn.apiKey.trim(),
+                  apiSecret: conn.apiSecret.trim(),
+                  passphrase: conn.passphrase?.trim() || undefined,
+                  useTestnet: conn.useTestnet === true,
+                  exchange: conn.exchange || "Binance",
+                  forceRefresh: true,
+                }),
+              });
+              const rawText = await response.text().catch(() => "");
+              let resData: any = {};
+              try {
+                resData = rawText ? JSON.parse(rawText) : {};
+              } catch {
+                resData = { success: false, error: rawText.slice(0, 120) };
+              }
+              if (response.ok && resData.success) {
+                handleUpdateApiConnectionRef.current({
+                  isConnected: true,
+                  lastTested: Date.now(),
+                });
+                handleTriggerToast({
+                  id: `mode-live-verified-${Date.now()}`,
+                  botId: "mode-switch",
+                  botType: "GRID",
+                  symbol: "LIVE",
+                  profit: 0,
+                  timestamp: Date.now(),
+                  isMilestone: true,
+                  aiExplanationAr: "⚡ تم تأكيد ربط بينانس وتفعيل وضع التداول الحقيقي بنجاح!",
+                  aiExplanationEn: "⚡ Binance API connection verified and Live trading activated!",
+                });
+              } else {
+                setIsLiveTrading(false);
+                setActiveTab("security");
+                const errMsgAr = resData.tokenRequired
+                  ? "⚠️ السيرفر يطلب رمز الوصول (VPS_ACCESS_TOKEN) الصحيح. أدخل التوكن في تبويب الأمان أسفل قسم السيرفر ثم أعد المحاولة."
+                  : resData.vpsUnreachable
+                    ? `⚠️ تعذر الوصول لسيرفر الـ VPS (${resData.error || "Network error"}). تأكد من رابط الـ VPS في تبويب الأمان.`
+                    : `⚠️ تعذر التحقق من مفاتيح بينانس: ${resData.error || `HTTP ${response.status}`}. راجع المفاتيح في تبويب الأمان.`;
+                const errMsgEn = resData.tokenRequired
+                  ? "⚠️ Server requires a valid VPS_ACCESS_TOKEN. Enter the token under Security tab and retry."
+                  : `⚠️ Binance key check failed: ${resData.error || `HTTP ${response.status}`}. Check Security tab.`;
+                handleTriggerToast({
+                  id: `mode-live-verify-failed-${Date.now()}`,
+                  botId: "mode-switch",
+                  botType: "GRID",
+                  symbol: "API",
+                  profit: 0,
+                  timestamp: Date.now(),
+                  isVolatilityWarning: true,
+                  aiExplanationAr: errMsgAr,
+                  aiExplanationEn: errMsgEn,
+                });
+              }
+            } catch (err: any) {
+              setIsLiveTrading(false);
+              setActiveTab("security");
+              handleTriggerToast({
+                id: `mode-live-verify-err-${Date.now()}`,
+                botId: "mode-switch",
+                botType: "GRID",
+                symbol: "API",
+                profit: 0,
+                timestamp: Date.now(),
+                isVolatilityWarning: true,
+                aiExplanationAr: `⚠️ تعذر الاتصال بالخادم لفحص المفاتيح (${err?.message || "Network error"}).`,
+                aiExplanationEn: `⚠️ Unable to reach server to verify API keys (${err?.message || "Network error"}).`,
+              });
+            } finally {
+              autoVerifyLiveInFlightRef.current = false;
+            }
+          })();
+          return;
+        }
+
         setIsLiveTrading(false);
         setActiveTab("security");
         handleTriggerToast({
@@ -5185,7 +5322,7 @@ export default function App() {
       balanceTimer = setInterval(autoSync, 45000);
     } else {
       // In demo mode, guarantee server-side live autopilot remains completely inactive
-      fetch("/api/autopilot/sync", {
+      nativeApiFetch("/api/autopilot/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: false }),
@@ -5285,7 +5422,7 @@ export default function App() {
         if (cache && (Date.now() - cache.lastFetch < 1000 * 60 * 3)) {
           hist15m = cache.data;
         } else {
-          const kResp = await fetch(`/api/gateway/klines?symbol=${encodeURIComponent(resolvedSymbol)}&interval=15m&limit=60&market=futures`);
+          const kResp = await nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(resolvedSymbol)}&interval=15m&limit=60&market=futures`);
           if (kResp.ok) {
             const rawK = await kResp.json();
             if (Array.isArray(rawK)) {
@@ -5496,7 +5633,7 @@ export default function App() {
       try {
         const useFuturesEndpoint = true;
         const endpoint = "/api/gateway/futures/execute";
-        const binResponse = await fetch(endpoint, {
+        const binResponse = await nativeApiFetch(endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -6002,7 +6139,7 @@ export default function App() {
               : newOrder.isQuickBuy
                 ? "QUICK_BUY"
                 : "MANUAL";
-          const response = await fetch(endpoint, {
+          const response = await nativeApiFetch(endpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(
@@ -6870,7 +7007,7 @@ export default function App() {
           apiConnection.apiSecret
         ) {
           // 2. Call the backend proxy endpoint to cancel all open orders in Binance
-          const response = await fetch("/api/gateway/cancel-all", {
+          const response = await nativeApiFetch("/api/gateway/cancel-all", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -7094,7 +7231,7 @@ export default function App() {
     // Place the order!
     try {
       if (isLiveTrading && apiConnection.isConnected && apiConnection.apiKey) {
-        const response = await fetch("/api/gateway/futures/execute", {
+        const response = await nativeApiFetch("/api/gateway/futures/execute", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -7412,7 +7549,7 @@ export default function App() {
 
     if (opts.force) setFullScanLoading(true);
     try {
-      const resp = await fetch("/api/scanner/best-rebound", {
+      const resp = await nativeApiFetch("/api/scanner/best-rebound", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -8158,7 +8295,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     let cancelled = false;
     const syncRadarToServer = async () => {
       try {
-        const res = await fetch("/api/autopilot/sync", {
+        const res = await nativeApiFetch("/api/autopilot/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -8300,11 +8437,20 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
   const handleUpdateApiConnection = useCallback((conn: Partial<ApiConnection>) => {
     if (conn.isConnected === false) {
-      fetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+      nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
     }
     const wasLive = isLiveTradingRef.current;
-    setApiConnection((prev) => ({ ...prev, ...conn }));
-    if (conn.isConnected === true && conn.apiKey && conn.apiSecret) {
+    const nextConn: ApiConnection = { ...apiConnectionRef.current, ...conn };
+    apiConnectionRef.current = nextConn;
+    setApiConnection(nextConn);
+    if (!supportTargetUserIdRef.current) {
+      try {
+        localStorage.setItem("almoharif_api_connection", JSON.stringify(nextConn));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+    if (nextConn.isConnected === true && nextConn.apiKey && nextConn.apiSecret) {
       if (!supportTargetUserIdRef.current) {
         if (!wasLive) {
           try {
@@ -8359,6 +8505,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
       setSettingsDirtyBump((n) => n + 1);
     }
   }, []);
+  handleUpdateApiConnectionRef.current = handleUpdateApiConnection;
 
   const activeTradesCountForAi = useMemo(() => {
     const syms = new Set<string>();
