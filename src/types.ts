@@ -239,6 +239,10 @@ export interface ApiConnection {
   useTestnet?: boolean;
   telegramBotToken?: string;
   telegramChatId?: string;
+  vpsServerUrl?: string;
+  vpsAccessToken?: string;
+  vpsOffloadEnabled?: boolean;
+  vpsUpdatedAt?: number;
 }
 
 export interface MarketBookEntry {

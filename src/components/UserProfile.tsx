@@ -327,17 +327,16 @@ export default function UserProfile({
         const encryptedKey = encrypt(binanceKey.trim(), uid);
         const encryptedSecret = encrypt(binanceSecret.trim(), uid);
 
-        // 3. Save inside Firestore securely
+        // 3. Save inside Firestore securely (dot-notation preserves VPS link fields)
         const userDocRef = doc(db, "users", uid);
+        const nowTs = Date.now();
         await updateDoc(userDocRef, {
-          secureApiConnection: {
-            exchange: selectedExchange,
-            apiKey: encryptedKey,
-            apiSecret: encryptedSecret,
-            useTestnet: testnetMode,
-            lastTested: Date.now(),
-          },
-          updatedAt: Date.now(),
+          "secureApiConnection.exchange": selectedExchange,
+          "secureApiConnection.apiKey": encryptedKey,
+          "secureApiConnection.apiSecret": encryptedSecret,
+          "secureApiConnection.useTestnet": testnetMode,
+          "secureApiConnection.lastTested": nowTs,
+          updatedAt: nowTs,
         });
 
         setApiFeedback({

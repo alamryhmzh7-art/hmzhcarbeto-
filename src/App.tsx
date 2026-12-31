@@ -152,7 +152,12 @@ const TabSuspenseFallback = () => (
   </div>
 );
 
-import { nativeApiFetch } from "./utils/nativeExchangeGateway";
+import {
+  nativeApiFetch,
+  getPersistedVpsConfig,
+  applyPersistedVpsConfig,
+  getVpsConfigUpdatedAt,
+} from "./utils/nativeExchangeGateway";
 import {
   ProtectionSettings,
   PROTECTION_SETTINGS_STORAGE_KEY,
@@ -2735,6 +2740,16 @@ export default function App() {
   }, []);
 
   const buildEncryptedApiPayload = useCallback((conn: ApiConnection, targetUid: string) => {
+    const persistedVps = getPersistedVpsConfig();
+    const vpsServerUrl =
+      (conn.vpsServerUrl !== undefined ? conn.vpsServerUrl : persistedVps.vpsServerUrl) || "";
+    const rawVpsToken =
+      (conn.vpsAccessToken !== undefined ? conn.vpsAccessToken : persistedVps.vpsAccessToken) || "";
+    const vpsOffloadEnabled =
+      typeof conn.vpsOffloadEnabled === "boolean"
+        ? conn.vpsOffloadEnabled
+        : persistedVps.vpsOffloadEnabled;
+    const vpsUpdatedAt = Math.max(Number(conn.vpsUpdatedAt || 0), persistedVps.vpsUpdatedAt || 0);
     return {
       exchange: conn.exchange || "Binance",
       apiKey: conn.apiKey ? encryptForUser(conn.apiKey.trim(), targetUid) : "",
@@ -2746,6 +2761,10 @@ export default function App() {
       tradingEnabled: conn.tradingEnabled === true,
       isConnected: conn.isConnected === true,
       lastTested: conn.lastTested || 0,
+      vpsServerUrl: String(vpsServerUrl).slice(0, 300),
+      vpsAccessToken: rawVpsToken ? encryptForUser(rawVpsToken.trim(), targetUid) : "",
+      vpsOffloadEnabled: vpsOffloadEnabled !== false,
+      vpsUpdatedAt,
     };
   }, []);
 
@@ -2755,6 +2774,22 @@ export default function App() {
       const decryptedKey = hasSecure && secureConn.apiKey ? decryptForUser(String(secureConn.apiKey), targetUid) : "";
       const decryptedSecret = hasSecure && secureConn.apiSecret ? decryptForUser(String(secureConn.apiSecret), targetUid) : "";
       const hasBothKeys = Boolean(decryptedKey && decryptedSecret);
+      const decryptedVpsToken =
+        secureConn && typeof secureConn === "object" && secureConn.vpsAccessToken
+          ? decryptForUser(String(secureConn.vpsAccessToken), targetUid)
+          : "";
+      const vpsServerUrl =
+        secureConn && typeof secureConn === "object" && typeof secureConn.vpsServerUrl === "string"
+          ? secureConn.vpsServerUrl
+          : undefined;
+      const vpsOffloadEnabled =
+        secureConn && typeof secureConn === "object" && typeof secureConn.vpsOffloadEnabled === "boolean"
+          ? secureConn.vpsOffloadEnabled
+          : undefined;
+      const vpsUpdatedAt =
+        secureConn && typeof secureConn === "object" && Number(secureConn.vpsUpdatedAt) > 0
+          ? Number(secureConn.vpsUpdatedAt)
+          : 0;
       return {
         exchange: (hasSecure ? secureConn.exchange : cfg?.exchange) || "Binance",
         apiKey: decryptedKey,
@@ -2768,6 +2803,10 @@ export default function App() {
         telegramBotToken: typeof cfg?.telegramBotToken === "string" ? cfg.telegramBotToken : "",
         telegramChatId: typeof cfg?.telegramChatId === "string" ? cfg.telegramChatId : "",
         useTestnet: hasSecure ? secureConn.useTestnet === true : cfg?.useTestnet === true,
+        ...(vpsServerUrl !== undefined ? { vpsServerUrl } : {}),
+        ...(secureConn && "vpsAccessToken" in secureConn ? { vpsAccessToken: decryptedVpsToken } : {}),
+        ...(vpsOffloadEnabled !== undefined ? { vpsOffloadEnabled } : {}),
+        ...(vpsUpdatedAt > 0 ? { vpsUpdatedAt } : {}),
       };
     },
     [],
@@ -3619,6 +3658,65 @@ export default function App() {
       hasHydratedFromCloudRef.current = true;
     }
 
+    // Always keep VPS URL, token & offload preference restored from Firestore when locally empty or cloud is newer
+    if (userData?.secureApiConnection && user?.uid && !supportTargetUserId) {
+      try {
+        const sc = userData.secureApiConnection;
+        const hasRemoteVpsField =
+          typeof sc.vpsServerUrl === "string" ||
+          typeof sc.vpsAccessToken === "string" ||
+          typeof sc.vpsOffloadEnabled === "boolean";
+        if (hasRemoteVpsField) {
+          const remoteTs = Number(sc.vpsUpdatedAt || 0);
+          const localVps = getPersistedVpsConfig();
+          const localTs = getVpsConfigUpdatedAt();
+          const remoteUrl = typeof sc.vpsServerUrl === "string" ? sc.vpsServerUrl : undefined;
+          const remoteToken =
+            typeof sc.vpsAccessToken === "string" && sc.vpsAccessToken
+              ? decryptForUser(sc.vpsAccessToken, user.uid)
+              : typeof sc.vpsAccessToken === "string"
+                ? ""
+                : undefined;
+          const localMissingUrlOrToken =
+            (!localVps.vpsServerUrl && Boolean(remoteUrl)) ||
+            (!localVps.vpsAccessToken && Boolean(remoteToken));
+          const shouldApplyRemoteVps =
+            remoteTs > localTs || (localTs === 0 && localMissingUrlOrToken);
+          if (shouldApplyRemoteVps) {
+            const applied = applyPersistedVpsConfig({
+              ...(remoteUrl !== undefined ? { vpsServerUrl: remoteUrl } : {}),
+              ...(remoteToken !== undefined ? { vpsAccessToken: remoteToken } : {}),
+              ...(typeof sc.vpsOffloadEnabled === "boolean"
+                ? { vpsOffloadEnabled: sc.vpsOffloadEnabled }
+                : {}),
+              vpsUpdatedAt: remoteTs || Date.now(),
+            });
+            setApiConnection((prev) => {
+              if (
+                prev.vpsServerUrl === applied.vpsServerUrl &&
+                prev.vpsAccessToken === applied.vpsAccessToken &&
+                prev.vpsOffloadEnabled === applied.vpsOffloadEnabled &&
+                prev.vpsUpdatedAt === applied.vpsUpdatedAt
+              ) {
+                return prev;
+              }
+              const next = {
+                ...prev,
+                vpsServerUrl: applied.vpsServerUrl,
+                vpsAccessToken: applied.vpsAccessToken,
+                vpsOffloadEnabled: applied.vpsOffloadEnabled,
+                vpsUpdatedAt: applied.vpsUpdatedAt,
+              };
+              apiConnectionRef.current = next;
+              return next;
+            });
+          }
+        }
+      } catch (e) {
+        console.warn("Cloud VPS config auto-sync notice:", e);
+      }
+    }
+
     // Always ensure live account API keys and settings stay synced with Firestore cloud profile across devices
     if (userData?.secureApiConnection && !apiConnectionRef.current.apiKey && user?.uid) {
       try {
@@ -3812,7 +3910,7 @@ export default function App() {
 
   const apiConnSyncSig = useMemo(
     () =>
-      `${apiConnection.exchange}|${apiConnection.isConnected === true}|${apiConnection.useTestnet === true}|${apiConnection.apiKey || ""}|${apiConnection.apiSecret || ""}|${apiConnection.telegramBotToken || ""}|${apiConnection.telegramChatId || ""}|${apiConnection.ipWhitelisting === true}|${apiConnection.withdrawalDisabled !== false}|${apiConnection.readOnly === true}|${apiConnection.tradingEnabled === true}`,
+      `${apiConnection.exchange}|${apiConnection.isConnected === true}|${apiConnection.useTestnet === true}|${apiConnection.apiKey || ""}|${apiConnection.apiSecret || ""}|${apiConnection.telegramBotToken || ""}|${apiConnection.telegramChatId || ""}|${apiConnection.ipWhitelisting === true}|${apiConnection.withdrawalDisabled !== false}|${apiConnection.readOnly === true}|${apiConnection.tradingEnabled === true}|${apiConnection.vpsServerUrl || ""}|${apiConnection.vpsAccessToken || ""}|${apiConnection.vpsOffloadEnabled !== false}|${apiConnection.vpsUpdatedAt || 0}`,
     [
       apiConnection.exchange,
       apiConnection.isConnected,
@@ -3825,6 +3923,10 @@ export default function App() {
       apiConnection.withdrawalDisabled,
       apiConnection.readOnly,
       apiConnection.tradingEnabled,
+      apiConnection.vpsServerUrl,
+      apiConnection.vpsAccessToken,
+      apiConnection.vpsOffloadEnabled,
+      apiConnection.vpsUpdatedAt,
     ],
   );
 

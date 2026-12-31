@@ -6,10 +6,10 @@
 import React, { useState, useEffect } from 'react';
 import { ApiConnection } from '../types';
 import { ARABIC_DICT } from '../utils/marketData';
-import { encryptForUser } from '../utils/crypto';
+import { encryptForUser, decryptForUser } from '../utils/crypto';
 import {
   nativeApiFetch,
-  getConfiguredApiBaseUrl,
+  normalizeServerBaseUrl,
   getStoredExplicitServerUrl,
   setConfiguredApiBaseUrl,
   testPlatformServerConnection,
@@ -18,6 +18,9 @@ import {
   getVpsAccessToken,
   setVpsAccessToken,
   getVpsConnectionMode,
+  getVpsConfigUpdatedAt,
+  applyPersistedVpsConfig,
+  VPS_CONFIG_UPDATED_EVENT,
 } from '../utils/nativeExchangeGateway';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
@@ -111,13 +114,39 @@ export default function SecurityManager({
   const [serverOutboundIp, setServerOutboundIp] = useState<string | null>(null);
   const [loadingIp, setLoadingIp] = useState<boolean>(false);
 
-  // Central VPS / Platform Server URL sync (routes mobile APK & Web processing through VPS)
-  const [platformServerUrl, setPlatformServerUrl] = useState<string>(
-    () => getStoredExplicitServerUrl() || getConfiguredApiBaseUrl()
-  );
-  const [vpsTokenInput, setVpsTokenInput] = useState<string>(() => getVpsAccessToken());
+  // Central VPS / Platform Server URL sync (persisted in both localStorage & Firestore across restarts/devices)
+  const [platformServerUrl, setPlatformServerUrl] = useState<string>(() => {
+    const localUrl = getStoredExplicitServerUrl();
+    if (localUrl) return localUrl;
+    if (typeof connection.vpsServerUrl === 'string' && connection.vpsServerUrl.trim()) {
+      return connection.vpsServerUrl.trim();
+    }
+    if (typeof userData?.secureApiConnection?.vpsServerUrl === 'string' && userData.secureApiConnection.vpsServerUrl.trim()) {
+      return userData.secureApiConnection.vpsServerUrl.trim();
+    }
+    return '';
+  });
+  const [vpsTokenInput, setVpsTokenInput] = useState<string>(() => {
+    const localTok = getVpsAccessToken();
+    if (localTok) return localTok;
+    if (connection.vpsAccessToken) return connection.vpsAccessToken;
+    const targetUid = supportTargetUserId || auth.currentUser?.uid;
+    if (targetUid && userData?.secureApiConnection?.vpsAccessToken) {
+      return decryptForUser(String(userData.secureApiConnection.vpsAccessToken), targetUid);
+    }
+    return '';
+  });
   const [showVpsToken, setShowVpsToken] = useState<boolean>(false);
-  const [vpsOffload, setVpsOffload] = useState<boolean>(() => getVpsOffloadEnabled());
+  const [vpsOffload, setVpsOffload] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.localStorage?.getItem('almoharif_vps_offload_enabled') !== null) {
+      return getVpsOffloadEnabled();
+    }
+    if (typeof connection.vpsOffloadEnabled === 'boolean') return connection.vpsOffloadEnabled;
+    if (typeof userData?.secureApiConnection?.vpsOffloadEnabled === 'boolean') {
+      return userData.secureApiConnection.vpsOffloadEnabled;
+    }
+    return getVpsOffloadEnabled();
+  });
   const [vpsMode, setVpsMode] = useState<'vps' | 'platform' | 'local'>(() => getVpsConnectionMode());
   const [vpsTelemetry, setVpsTelemetry] = useState<{
     uptimeSec?: number;
@@ -130,20 +159,114 @@ export default function SecurityManager({
   const [serverSyncFeedback, setServerSyncFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [copiedIpDone, setCopiedIpDone] = useState<boolean>(false);
 
+  const persistVpsConfigEverywhere = async (next: {
+    vpsServerUrl?: string;
+    vpsAccessToken?: string;
+    vpsOffloadEnabled?: boolean;
+  }) => {
+    const nowTs = Date.now();
+    const applied = applyPersistedVpsConfig({
+      ...(next.vpsServerUrl !== undefined ? { vpsServerUrl: next.vpsServerUrl } : {}),
+      ...(next.vpsAccessToken !== undefined ? { vpsAccessToken: next.vpsAccessToken } : {}),
+      ...(next.vpsOffloadEnabled !== undefined ? { vpsOffloadEnabled: next.vpsOffloadEnabled } : {}),
+      vpsUpdatedAt: nowTs,
+    });
+    setVpsMode(getVpsConnectionMode());
+    onUpdateConnection({
+      vpsServerUrl: applied.vpsServerUrl,
+      vpsAccessToken: applied.vpsAccessToken,
+      vpsOffloadEnabled: applied.vpsOffloadEnabled,
+      vpsUpdatedAt: applied.vpsUpdatedAt,
+    });
+    const targetUid = supportTargetUserId || auth.currentUser?.uid;
+    if (targetUid) {
+      try {
+        await updateDoc(doc(db, 'users', targetUid), {
+          'secureApiConnection.vpsServerUrl': applied.vpsServerUrl.slice(0, 300),
+          'secureApiConnection.vpsAccessToken': applied.vpsAccessToken
+            ? encryptForUser(applied.vpsAccessToken, targetUid)
+            : '',
+          'secureApiConnection.vpsOffloadEnabled': applied.vpsOffloadEnabled,
+          'secureApiConnection.vpsUpdatedAt': applied.vpsUpdatedAt,
+          updatedAt: nowTs,
+        });
+      } catch (err) {
+        if (isFirestorePermissionError(err)) {
+          handleFirestoreError(err, OperationType.UPDATE, `users/${targetUid}`);
+        }
+        console.warn('[SecurityManager] VPS cloud save notice:', err);
+      }
+    }
+    return applied;
+  };
+
+  // Keep UI inputs synchronized if cloud hydration updates VPS settings after opening this tab
+  useEffect(() => {
+    const onVpsUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      if (!detail || typeof detail !== 'object') return;
+      if (typeof detail.vpsServerUrl === 'string') setPlatformServerUrl(detail.vpsServerUrl);
+      if (typeof detail.vpsAccessToken === 'string') setVpsTokenInput(detail.vpsAccessToken);
+      if (typeof detail.vpsOffloadEnabled === 'boolean') setVpsOffload(detail.vpsOffloadEnabled);
+      setVpsMode(getVpsConnectionMode());
+    };
+    window.addEventListener(VPS_CONFIG_UPDATED_EVENT, onVpsUpdated);
+    return () => window.removeEventListener(VPS_CONFIG_UPDATED_EVENT, onVpsUpdated);
+  }, []);
+
+  // Also hydrate directly from userData if localStorage was wiped on reopen
+  useEffect(() => {
+    const sc = userData?.secureApiConnection;
+    const targetUid = supportTargetUserId || auth.currentUser?.uid;
+    if (!sc || !targetUid) return;
+    const remoteTs = Number(sc.vpsUpdatedAt || 0);
+    const localTs = getVpsConfigUpdatedAt();
+    const localUrl = getStoredExplicitServerUrl();
+    const localToken = getVpsAccessToken();
+    const remoteUrl = typeof sc.vpsServerUrl === 'string' ? sc.vpsServerUrl : '';
+    const remoteToken = sc.vpsAccessToken ? decryptForUser(String(sc.vpsAccessToken), targetUid) : '';
+    const localMissing = (!localUrl && Boolean(remoteUrl)) || (!localToken && Boolean(remoteToken));
+    if (remoteTs > localTs || (localTs === 0 && localMissing)) {
+      const applied = applyPersistedVpsConfig({
+        ...(typeof sc.vpsServerUrl === 'string' ? { vpsServerUrl: remoteUrl } : {}),
+        ...(typeof sc.vpsAccessToken === 'string' ? { vpsAccessToken: remoteToken } : {}),
+        ...(typeof sc.vpsOffloadEnabled === 'boolean' ? { vpsOffloadEnabled: sc.vpsOffloadEnabled } : {}),
+        vpsUpdatedAt: remoteTs || Date.now(),
+      });
+      setPlatformServerUrl(applied.vpsServerUrl);
+      setVpsTokenInput(applied.vpsAccessToken);
+      setVpsOffload(applied.vpsOffloadEnabled);
+      setVpsMode(getVpsConnectionMode());
+    }
+  }, [
+    userData?.secureApiConnection?.vpsServerUrl,
+    userData?.secureApiConnection?.vpsAccessToken,
+    userData?.secureApiConnection?.vpsOffloadEnabled,
+    userData?.secureApiConnection?.vpsUpdatedAt,
+    supportTargetUserId,
+  ]);
+
   const handleToggleVpsOffload = (next: boolean) => {
     setVpsOffload(next);
     setVpsOffloadEnabled(next);
     setVpsMode(getVpsConnectionMode());
+    void persistVpsConfigEverywhere({
+      vpsServerUrl: platformServerUrl.trim(),
+      vpsAccessToken: vpsTokenInput,
+      vpsOffloadEnabled: next,
+    });
     void fetchOutboundIp();
   };
 
   const handleClearVpsUrl = () => {
-    setConfiguredApiBaseUrl('');
-    setVpsAccessToken('');
     setPlatformServerUrl('');
     setVpsTokenInput('');
     setVpsTelemetry(null);
-    setVpsMode(getVpsConnectionMode());
+    void persistVpsConfigEverywhere({
+      vpsServerUrl: '',
+      vpsAccessToken: '',
+      vpsOffloadEnabled: vpsOffload,
+    });
     setServerSyncFeedback({
       ok: true,
       msg:
@@ -161,19 +284,32 @@ export default function SecurityManager({
       return;
     }
 
-    // Persist and sanitize token immediately so it is never lost across tabs/reloads
-    const cleanedToken = setVpsAccessToken(vpsTokenInput);
-    setVpsTokenInput(cleanedToken);
+    const normalizedCandidate = normalizeServerBaseUrl(candidate);
+    // Persist URL, sanitized token, and offload preference IMMEDIATELY (both localStorage & Firestore)
+    // so the user's entered values stay saved even if the app closes or the probe temporarily fails.
+    const saved = await persistVpsConfigEverywhere({
+      vpsServerUrl: normalizedCandidate || candidate,
+      vpsAccessToken: vpsTokenInput,
+      vpsOffloadEnabled: vpsOffload,
+    });
+    if (saved.vpsServerUrl) {
+      setPlatformServerUrl(saved.vpsServerUrl);
+    }
+    setVpsTokenInput(saved.vpsAccessToken);
 
     setServerSyncing(true);
     setServerSyncFeedback(null);
-    const res = await testPlatformServerConnection(candidate, cleanedToken);
+    const res = await testPlatformServerConnection(candidate, saved.vpsAccessToken);
     setServerSyncing(false);
 
     if (res.ok) {
-      setConfiguredApiBaseUrl(res.normalizedUrl);
-      setVpsAccessToken(cleanedToken);
-      setVpsOffloadEnabled(vpsOffload);
+      if (res.normalizedUrl && res.normalizedUrl !== saved.vpsServerUrl) {
+        await persistVpsConfigEverywhere({
+          vpsServerUrl: res.normalizedUrl,
+          vpsAccessToken: saved.vpsAccessToken,
+          vpsOffloadEnabled: vpsOffload,
+        });
+      }
       setPlatformServerUrl(res.normalizedUrl);
       setVpsMode(getVpsConnectionMode());
       setVpsTelemetry({
@@ -187,8 +323,8 @@ export default function SecurityManager({
         ok: true,
         msg:
           lang === 'ar'
-            ? `✅ تم ربط تطبيق الجوال بسيرفر الـ VPS (${res.normalizedUrl}) بنجاح! يتم الآن تنفيذ جميع التحليلات، مسح السوق، وتداول البوت على السيرفر 24/7 بدلاً من موارد الهاتف.`
-            : `✅ Mobile app linked to VPS (${res.normalizedUrl})! All AI, market scanning & 24/7 bot execution now run on the VPS instead of phone resources.`,
+            ? `✅ تم ربط تطبيق الجوال بسيرفر الـ VPS (${res.normalizedUrl}) وحفظ بياناته بشكل دائم! يتم الآن تنفيذ جميع التحليلات، مسح السوق، وتداول البوت على السيرفر 24/7 بدلاً من موارد الهاتف.`
+            : `✅ Linked to VPS (${res.normalizedUrl}) and saved persistently! All AI, market scanning & 24/7 bot execution now run on the VPS.`,
       });
       void fetchOutboundIp();
     } else {
@@ -197,8 +333,8 @@ export default function SecurityManager({
         ok: false,
         msg:
           lang === 'ar'
-            ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'}`
-            : `⚠️ ${res.error || 'Failed to verify VPS server URL.'}`,
+            ? `⚠️ ${res.error || 'تعذر التحقق من رابط السيرفر.'} (تم الاحتفاظ بالبيانات المدخلة دون حذف)`
+            : `⚠️ ${res.error || 'Failed to verify VPS server URL.'} (Your entered data remains saved.)`,
       });
     }
   };
@@ -578,24 +714,23 @@ export default function SecurityManager({
         };
         onUpdateConnection(updatedPayload);
 
-        // Persist encrypted credentials immediately to Firestore for cross-session reliability
+        // Persist encrypted credentials immediately to Firestore (dot-notation preserves VPS link fields)
         const targetUid = supportTargetUserId || auth.currentUser?.uid;
         if (targetUid) {
           try {
+            const nowTs = Date.now();
             await updateDoc(doc(db, 'users', targetUid), {
-              secureApiConnection: {
-                exchange,
-                apiKey: encryptForUser(trimmedKey, targetUid),
-                apiSecret: encryptForUser(trimmedSecret, targetUid),
-                ipWhitelisting,
-                withdrawalDisabled,
-                readOnly,
-                tradingEnabled,
-                isConnected: true,
-                useTestnet,
-                lastTested: Date.now(),
-              },
-              updatedAt: Date.now(),
+              'secureApiConnection.exchange': exchange,
+              'secureApiConnection.apiKey': encryptForUser(trimmedKey, targetUid),
+              'secureApiConnection.apiSecret': encryptForUser(trimmedSecret, targetUid),
+              'secureApiConnection.ipWhitelisting': ipWhitelisting,
+              'secureApiConnection.withdrawalDisabled': withdrawalDisabled,
+              'secureApiConnection.readOnly': readOnly,
+              'secureApiConnection.tradingEnabled': tradingEnabled,
+              'secureApiConnection.isConnected': true,
+              'secureApiConnection.useTestnet': useTestnet,
+              'secureApiConnection.lastTested': nowTs,
+              updatedAt: nowTs,
             });
           } catch (cloudErr) {
             console.warn('[SecurityManager] Immediate cloud API save skipped:', cloudErr);
@@ -1446,7 +1581,30 @@ export default function SecurityManager({
                     autoComplete="off"
                     spellCheck={false}
                     value={platformServerUrl}
-                    onChange={(e) => setPlatformServerUrl(e.target.value)}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setPlatformServerUrl(raw);
+                      const trimmed = raw.trim();
+                      if (
+                        /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/.*)?$/i.test(trimmed) ||
+                        /^\d{1,3}(?:\.\d{1,3}){3}:\d{1,5}$/.test(trimmed)
+                      ) {
+                        setConfiguredApiBaseUrl(trimmed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = platformServerUrl.trim();
+                      if (!trimmed) return;
+                      const normalized = normalizeServerBaseUrl(trimmed);
+                      if (normalized) {
+                        setPlatformServerUrl(normalized);
+                        void persistVpsConfigEverywhere({
+                          vpsServerUrl: normalized,
+                          vpsAccessToken: vpsTokenInput,
+                          vpsOffloadEnabled: vpsOffload,
+                        });
+                      }
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
@@ -1478,6 +1636,13 @@ export default function SecurityManager({
                         const cleaned = setVpsAccessToken(vpsTokenInput);
                         if (cleaned !== vpsTokenInput) {
                           setVpsTokenInput(cleaned);
+                        }
+                        if (cleaned || getVpsConfigUpdatedAt() > 0) {
+                          void persistVpsConfigEverywhere({
+                            vpsServerUrl: platformServerUrl.trim() || undefined,
+                            vpsAccessToken: cleaned,
+                            vpsOffloadEnabled: vpsOffload,
+                          });
                         }
                       }}
                       placeholder={lang === 'ar' ? 'VPS_ACCESS_TOKEN (اختياري)' : 'VPS_ACCESS_TOKEN (optional)'}

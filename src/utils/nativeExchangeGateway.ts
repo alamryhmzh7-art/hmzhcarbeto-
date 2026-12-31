@@ -163,6 +163,86 @@ export const getVpsConnectionMode = (): 'vps' | 'platform' | 'local' => {
   return isNative() ? 'local' : 'platform';
 };
 
+export const VPS_CONFIG_UPDATED_AT_KEY = 'almoharif_vps_config_updated_at';
+export const VPS_CONFIG_UPDATED_EVENT = 'almoharif:vps-config-updated';
+
+export const getVpsConfigUpdatedAt = (): number => {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 0;
+    const n = Number(window.localStorage.getItem(VPS_CONFIG_UPDATED_AT_KEY) || '0');
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+};
+
+export const setVpsConfigUpdatedAt = (ts: number): number => {
+  const safeTs = Number.isFinite(ts) && ts > 0 ? Math.floor(ts) : 0;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (safeTs > 0) {
+        window.localStorage.setItem(VPS_CONFIG_UPDATED_AT_KEY, String(safeTs));
+      } else {
+        window.localStorage.removeItem(VPS_CONFIG_UPDATED_AT_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return safeTs;
+};
+
+export const getPersistedVpsConfig = (): {
+  vpsServerUrl: string;
+  vpsAccessToken: string;
+  vpsOffloadEnabled: boolean;
+  vpsUpdatedAt: number;
+} => ({
+  vpsServerUrl: getStoredExplicitServerUrl(),
+  vpsAccessToken: getVpsAccessToken(),
+  vpsOffloadEnabled: getVpsOffloadEnabled(),
+  vpsUpdatedAt: getVpsConfigUpdatedAt(),
+});
+
+export const applyPersistedVpsConfig = (cfg: {
+  vpsServerUrl?: string;
+  vpsAccessToken?: string;
+  vpsOffloadEnabled?: boolean;
+  vpsUpdatedAt?: number;
+}): {
+  vpsServerUrl: string;
+  vpsAccessToken: string;
+  vpsOffloadEnabled: boolean;
+  vpsUpdatedAt: number;
+} => {
+  const nextUrl =
+    cfg.vpsServerUrl !== undefined
+      ? setConfiguredApiBaseUrl(cfg.vpsServerUrl)
+      : getStoredExplicitServerUrl();
+  const nextToken =
+    cfg.vpsAccessToken !== undefined
+      ? setVpsAccessToken(cfg.vpsAccessToken)
+      : getVpsAccessToken();
+  let nextOffload = getVpsOffloadEnabled();
+  if (typeof cfg.vpsOffloadEnabled === 'boolean') {
+    setVpsOffloadEnabled(cfg.vpsOffloadEnabled);
+    nextOffload = cfg.vpsOffloadEnabled;
+  }
+  const nextTs = setVpsConfigUpdatedAt(
+    typeof cfg.vpsUpdatedAt === 'number' && cfg.vpsUpdatedAt > 0 ? cfg.vpsUpdatedAt : Date.now()
+  );
+  const payload = {
+    vpsServerUrl: nextUrl,
+    vpsAccessToken: nextToken,
+    vpsOffloadEnabled: nextOffload,
+    vpsUpdatedAt: nextTs,
+  };
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(VPS_CONFIG_UPDATED_EVENT, { detail: payload }));
+  }
+  return payload;
+};
+
 export const setConfiguredApiBaseUrl = (url: string): string => {
   const normalized = normalizeServerBaseUrl(url);
   try {
