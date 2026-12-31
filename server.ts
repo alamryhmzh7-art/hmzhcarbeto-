@@ -1071,7 +1071,10 @@ async function startServer() {
       }
     }
 
-    const resp = await fetch(url, init);
+    const fetchInit: RequestInit = init?.signal
+      ? init
+      : { ...(init || {}), signal: AbortSignal.timeout(15000) };
+    const resp = await fetch(url, fetchInit);
     if (!opts?.isTestnet) {
       inspectBinanceHeaders(scope, resp.headers);
       if (resp.status === 418 || resp.status === 429) {
@@ -1092,6 +1095,9 @@ async function startServer() {
   let serverMarketWs: WebSocket | null = null;
   let serverWsReconnectTimer: NodeJS.Timeout | null = null;
   let serverWsStopped = false;
+  let lastServerWsMessageAt = 0;
+  let serverWsOpenedAt = 0;
+  let serverWsReconnectCount = 0;
   const recentServerWhaleTrades: Array<{
     id: string;
     symbol: string;
@@ -1127,8 +1133,10 @@ async function startServer() {
       ].join('/');
       const ws = new WebSocket(`wss://stream.binance.com:9443/stream?streams=${watchStreams}`);
       serverMarketWs = ws;
+      serverWsOpenedAt = Date.now();
 
       ws.onmessage = (ev) => {
+        lastServerWsMessageAt = Date.now();
         try {
           const parsed = JSON.parse(String(ev.data));
           const streamName = typeof parsed?.stream === 'string' ? parsed.stream : '';
@@ -1250,8 +1258,11 @@ async function startServer() {
       };
 
       ws.onclose = () => {
-        serverMarketWs = null;
+        if (serverMarketWs === ws) {
+          serverMarketWs = null;
+        }
         if (!serverWsStopped) {
+          serverWsReconnectCount += 1;
           if (serverWsReconnectTimer) clearTimeout(serverWsReconnectTimer);
           serverWsReconnectTimer = setTimeout(startServerBinanceWebSocket, 5000);
         }
@@ -1678,6 +1689,8 @@ async function startServer() {
 
   let lastOpportunityAlertAt: number | null = null;
   let lastOpportunitySymbol: string | null = null;
+  let lastOpportunityRadarTickAt: number | null = null;
+  let autopilotTickStuckRecoveredCount = 0;
 
   const formatReboundOpportunityText = (
     top: ReboundScanCandidate,
@@ -2966,9 +2979,19 @@ STRICT RULES:
   };
 
   let isAutopilotTickRunning = false;
+  let autopilotTickStartedAt = 0;
 
   const runServerAutopilotTick = async () => {
-    if (isAutopilotTickRunning) return;
+    if (isAutopilotTickRunning) {
+      if (autopilotTickStartedAt > 0 && Date.now() - autopilotTickStartedAt > 90000) {
+        console.warn(`[Autopilot Watchdog] Tick stayed locked for ${Math.round((Date.now() - autopilotTickStartedAt) / 1000)}s — auto-recovering lock.`);
+        isAutopilotTickRunning = false;
+        autopilotTickStartedAt = 0;
+        autopilotTickStuckRecoveredCount += 1;
+      } else {
+        return;
+      }
+    }
     if (!autopilotSession || !autopilotSession.enabled || !autopilotSession.apiKey || !autopilotSession.apiSecret) return;
     if ((autopilotSession.exchange || 'Binance') !== 'Binance') return;
 
@@ -2987,7 +3010,8 @@ STRICT RULES:
     }
 
     isAutopilotTickRunning = true;
-    autopilotState.lastTickAt = Date.now();
+    autopilotTickStartedAt = Date.now();
+    autopilotState.lastTickAt = autopilotTickStartedAt;
 
     try {
       const baseUrl = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
@@ -3060,7 +3084,8 @@ STRICT RULES:
           const cSig = crypto.createHmac('sha256', cleanSecret).update(cQuery).digest('hex');
           const cRes = await fetch(`${baseUrl}/fapi/v1/order?${cQuery}&signature=${cSig}`, {
             method: 'POST',
-            headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' }
+            headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' },
+            signal: AbortSignal.timeout(15000),
           });
           if (cRes.ok) {
             // Cancel any attached exchange-side standard or conditional/algo STOP_MARKET orders on this symbol
@@ -3071,11 +3096,13 @@ STRICT RULES:
               await Promise.all([
                 fetch(`${baseUrl}/fapi/v1/allOpenOrders?${delQ}&signature=${delSig}`, {
                   method: 'DELETE',
-                  headers: { 'X-MBX-APIKEY': cleanKey }
+                  headers: { 'X-MBX-APIKEY': cleanKey },
+                  signal: AbortSignal.timeout(10000),
                 }).catch(() => {}),
                 fetch(`${baseUrl}/fapi/v1/algoOpenOrders?${delQ}&signature=${delSig}`, {
                   method: 'DELETE',
-                  headers: { 'X-MBX-APIKEY': cleanKey }
+                  headers: { 'X-MBX-APIKEY': cleanKey },
+                  signal: AbortSignal.timeout(10000),
                 }).catch(() => {})
               ]);
             } catch { /* non-fatal */ }
@@ -3628,7 +3655,8 @@ STRICT RULES:
       const mSig = crypto.createHmac('sha256', cleanSecret).update(mQ).digest('hex');
       await fetch(`${baseUrl}/fapi/v1/marginType?${mQ}&signature=${mSig}`, {
         method: 'POST',
-        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' }
+        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(12000),
       }).catch(() => {});
 
       const lTs = await getBinanceTimestamp();
@@ -3636,7 +3664,8 @@ STRICT RULES:
       const lSig = crypto.createHmac('sha256', cleanSecret).update(lQ).digest('hex');
       await fetch(`${baseUrl}/fapi/v1/leverage?${lQ}&signature=${lSig}`, {
         method: 'POST',
-        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' }
+        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(12000),
       }).catch(() => {});
 
       // Dispatch Order
@@ -3647,7 +3676,8 @@ STRICT RULES:
 
       const orderRes = await fetch(`${baseUrl}/fapi/v1/order?${oQ}&signature=${oSig}`, {
         method: 'POST',
-        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' }
+        headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' },
+        signal: AbortSignal.timeout(15000),
       });
       const orderData: any = await orderRes.json().catch(() => ({}));
 
@@ -3674,7 +3704,8 @@ STRICT RULES:
           const slSig = crypto.createHmac('sha256', cleanSecret).update(slQ).digest('hex');
           const slRes = await fetch(`${baseUrl}/fapi/v1/algoOrder?${slQ}&signature=${slSig}`, {
             method: 'POST',
-            headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' }
+            headers: { 'X-MBX-APIKEY': cleanKey, 'Content-Type': 'application/x-www-form-urlencoded' },
+            signal: AbortSignal.timeout(15000),
           });
           if (!slRes.ok) {
             const slErrText = await slRes.text().catch(() => '');
@@ -3726,18 +3757,30 @@ STRICT RULES:
       autopilotState.lastError = err?.message || 'Autopilot tick error';
     } finally {
       isAutopilotTickRunning = false;
+      autopilotTickStartedAt = 0;
     }
   };
 
   // Independent 24/7 Opportunity Radar: scans Binance & alerts Telegram whenever a confirmed rebound exists,
   // even when the user's phone/app is closed or Autopilot trading is paused/full.
   let isOpportunityRadarRunning = false;
+  let opportunityRadarStartedAt = 0;
   const runServerOpportunityRadarTick = async () => {
-    if (isOpportunityRadarRunning) return;
+    if (isOpportunityRadarRunning) {
+      if (opportunityRadarStartedAt > 0 && Date.now() - opportunityRadarStartedAt > 120000) {
+        console.warn(`[Opportunity Radar Watchdog] Scan stayed locked for ${Math.round((Date.now() - opportunityRadarStartedAt) / 1000)}s — auto-recovering lock.`);
+        isOpportunityRadarRunning = false;
+        opportunityRadarStartedAt = 0;
+      } else {
+        return;
+      }
+    }
     const effectiveTg = getEffectiveTelegramConfig();
     if (!effectiveTg || effectiveTg.opportunityAlertsEnabled === false) return;
 
     isOpportunityRadarRunning = true;
+    opportunityRadarStartedAt = Date.now();
+    lastOpportunityRadarTickAt = opportunityRadarStartedAt;
     try {
       const tf = effectiveTg.reboundTimeframe || autopilotSession?.reboundTimeframe || '5m';
       const minStr = Math.max(68, Math.min(95, Number(effectiveTg.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78)));
@@ -3797,10 +3840,33 @@ STRICT RULES:
       // Keep radar quiet on transient network blips
     } finally {
       isOpportunityRadarRunning = false;
+      opportunityRadarStartedAt = 0;
     }
   };
 
   startServerBinanceWebSocket();
+
+  // Watchdog: force-reconnect the 24/7 Binance WebSocket if it silently stalls (>90s without frames)
+  const wsWatchdogInterval = setInterval(() => {
+    if (serverWsStopped) return;
+    const now = Date.now();
+    const lastRef = Math.max(lastServerWsMessageAt, serverWsOpenedAt);
+    if (!serverMarketWs) {
+      if (!serverWsReconnectTimer) {
+        startServerBinanceWebSocket();
+      }
+      return;
+    }
+    if (lastRef > 0 && now - lastRef > 90000) {
+      console.warn(`[24/7 WS Watchdog] No Binance stream frames for ${Math.round((now - lastRef) / 1000)}s — recycling WebSocket.`);
+      const stale = serverMarketWs;
+      serverMarketWs = null;
+      serverWsReconnectCount += 1;
+      try { stale.close(); } catch { /* ignore */ }
+      if (serverWsReconnectTimer) clearTimeout(serverWsReconnectTimer);
+      serverWsReconnectTimer = setTimeout(startServerBinanceWebSocket, 2000);
+    }
+  }, 30000);
 
   const autopilotInterval = setInterval(() => {
     runServerAutopilotTick();
@@ -3916,6 +3982,22 @@ STRICT RULES:
             Number.isFinite(Number(body.whaleCooldownSec)) && Number(body.whaleCooldownSec) >= 30
               ? Number(body.whaleCooldownSec)
               : (serverTelegramConfig?.whaleCooldownSec ?? 300),
+          opportunityAlertsEnabled:
+            typeof body.opportunityAlertsEnabled === 'boolean'
+              ? body.opportunityAlertsEnabled
+              : (serverTelegramConfig?.opportunityAlertsEnabled ?? true),
+          reboundTimeframe:
+            typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
+              ? body.reboundTimeframe.trim()
+              : (serverTelegramConfig?.reboundTimeframe ?? autopilotSession.reboundTimeframe ?? '5m'),
+          reboundMinStrength:
+            Number.isFinite(Number(body.reboundMinStrength))
+              ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
+              : (serverTelegramConfig?.reboundMinStrength ?? autopilotSession.reboundMinStrength ?? 78),
+          tradingHorizon:
+            typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()
+              ? body.tradingHorizon.trim()
+              : (serverTelegramConfig?.tradingHorizon ?? autopilotSession.tradingHorizon ?? 'SHORT_TERM'),
           lang: body.lang === 'en' ? 'en' : (serverTelegramConfig?.lang ?? 'ar'),
           updatedAt: Date.now(),
         };
@@ -4054,6 +4136,11 @@ STRICT RULES:
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
+      lastOpportunityRadarTickAt,
+      autopilotTickStuckRecoveredCount,
+      wsConnected: Boolean(serverMarketWs && serverMarketWs.readyState === WebSocket.OPEN),
+      wsLastMessageAt: lastServerWsMessageAt || null,
+      wsReconnectCount: serverWsReconnectCount,
       lastTelegramSentAt,
       lastTelegramError,
       lastTelegramDedupedAt,
@@ -4101,6 +4188,11 @@ STRICT RULES:
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
+      lastOpportunityRadarTickAt,
+      autopilotTickStuckRecoveredCount,
+      wsConnected: Boolean(serverMarketWs && serverMarketWs.readyState === WebSocket.OPEN),
+      wsLastMessageAt: lastServerWsMessageAt || null,
+      wsReconnectCount: serverWsReconnectCount,
       lastTelegramSentAt,
       telegramDedupSkippedCount,
       activePositionsCount: autopilotState.activePositionsCount,
@@ -4256,7 +4348,10 @@ STRICT RULES:
       const signature = crypto.createHmac('sha256', apiSecret).update(queryString).digest('hex');
       const url = `${baseUrl}/fapi/v1/positionSide/dual?${queryString}&signature=${signature}`;
 
-      const resp = await fetch(url, { headers: { 'X-MBX-APIKEY': apiKey } });
+      const resp = await fetch(url, {
+        headers: { 'X-MBX-APIKEY': apiKey },
+        signal: AbortSignal.timeout(10000),
+      });
       if (resp.ok) {
         const data: any = await resp.json();
         const isDual = data.dualSidePosition === true;
@@ -8516,6 +8611,8 @@ Communication Guidelines:
     console.log(`[VPS/PM2] Received ${signal}. Flushing bot state and shutting down gracefully...`);
     serverWsStopped = true;
     clearInterval(autopilotInterval);
+    clearInterval(opportunityRadarInterval);
+    clearInterval(wsWatchdogInterval);
     if (serverWsReconnectTimer) clearTimeout(serverWsReconnectTimer);
     try {
       serverMarketWs?.close();
