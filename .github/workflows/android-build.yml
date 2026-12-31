@@ -72,10 +72,28 @@ jobs:
             echo "sdkmanager not found, relying on pre-installed SDK at ${SDK_ROOT}"
           fi
 
-      - name: Ensure Android Permissions in AndroidManifest
+      - name: Ensure Android Permissions & Cleartext Network Config
         run: |
           node -e '
             const fs = require("fs");
+            const path = require("path");
+            const xmlDir = "android/app/src/main/res/xml";
+            fs.mkdirSync(xmlDir, { recursive: true });
+            const netConfigPath = path.join(xmlDir, "network_security_config.xml");
+            const netConfigXml = [
+              "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+              "<network-security-config>",
+              "    <base-config cleartextTrafficPermitted=\"true\">",
+              "        <trust-anchors>",
+              "            <certificates src=\"system\" />",
+              "        </trust-anchors>",
+              "    </base-config>",
+              "</network-security-config>",
+              ""
+            ].join("\n");
+            fs.writeFileSync(netConfigPath, netConfigXml, "utf8");
+            console.log("Created", netConfigPath);
+
             const p = "android/app/src/main/AndroidManifest.xml";
             if (!fs.existsSync(p)) {
               console.warn("AndroidManifest.xml not found at", p);
@@ -88,8 +106,13 @@ jobs:
             if (!xml.includes("android.permission.ACCESS_NETWORK_STATE")) {
               xml = xml.replace(/<manifest([^>]*)>/, "<manifest$1>\n    <uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\" />");
             }
-            if (!xml.includes("android:usesCleartextTraffic")) {
+            if (xml.includes("android:usesCleartextTraffic=\"false\"")) {
+              xml = xml.replace(/android:usesCleartextTraffic="false"/g, "android:usesCleartextTraffic=\"true\"");
+            } else if (!xml.includes("android:usesCleartextTraffic")) {
               xml = xml.replace(/<application(\s)/, "<application android:usesCleartextTraffic=\"true\"$1");
+            }
+            if (!xml.includes("android:networkSecurityConfig")) {
+              xml = xml.replace(/<application(\s)/, "<application android:networkSecurityConfig=\"@xml/network_security_config\"$1");
             }
             fs.writeFileSync(p, xml, "utf8");
             console.log("Patched AndroidManifest.xml successfully");

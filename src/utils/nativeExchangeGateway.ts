@@ -21,7 +21,15 @@ import { resolveCoinIntentFromPrompt } from './coinResolver';
 
 const isNative = (): boolean => {
   try {
-    return Capacitor.isNativePlatform();
+    if (Capacitor.isNativePlatform()) return true;
+  } catch {
+    // ignore
+  }
+  try {
+    return (
+      typeof window !== 'undefined' &&
+      Boolean((window as any)?.Capacitor?.isNativePlatform?.())
+    );
   } catch {
     return false;
   }
@@ -424,47 +432,105 @@ const nativeHttp = async (
   options: { method?: string; headers?: Record<string, string>; data?: any; timeoutMs?: number } = {}
 ): Promise<NativeHttpResult> => {
   const method = (options.method || 'GET').toUpperCase();
-  const headers = options.headers || {};
+  const hasBody = method !== 'GET' && method !== 'HEAD' && options.data !== undefined;
+  const cleanHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(options.headers || {})) {
+    if (v === undefined || v === null || v === '') continue;
+    if (!hasBody && k.toLowerCase() === 'content-type') continue;
+    cleanHeaders[k] = String(v);
+  }
 
-  if (isNative()) {
-    const reqTimeout = Math.max(15000, Number(options.timeoutMs) || 15000);
-    const resp = await CapacitorHttp.request({
-      url,
-      method,
-      headers,
-      data: options.data,
-      connectTimeout: Math.min(20000, reqTimeout),
-      readTimeout: reqTimeout,
-    });
-    let parsed = resp.data;
-    if (typeof parsed === 'string') {
+  const reqTimeout = Math.max(12000, Number(options.timeoutMs) || 15000);
+
+  const parseResponsePayload = (raw: any): any => {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return {};
       try {
-        parsed = JSON.parse(parsed);
+        return JSON.parse(trimmed);
       } catch {
-        // leave as string
+        return raw;
       }
     }
-    return {
-      ok: resp.status >= 200 && resp.status < 300,
-      status: resp.status,
-      data: parsed,
-    };
+    return raw;
+  };
+
+  if (isNative()) {
+    let nativeErr: any = null;
+    try {
+      const capReq: any = {
+        url,
+        method,
+        headers: cleanHeaders,
+        connectTimeout: Math.min(20000, reqTimeout),
+        readTimeout: reqTimeout,
+      };
+      if (hasBody) {
+        capReq.data = options.data;
+      }
+      const resp = await CapacitorHttp.request(capReq);
+      const status = Number(resp?.status) || 0;
+      const parsed = parseResponsePayload(resp?.data);
+      if (status > 0) {
+        return {
+          ok: status >= 200 && status < 300,
+          status,
+          data: parsed,
+        };
+      }
+      nativeErr = new Error('Native HTTP returned empty status (0)');
+    } catch (err: any) {
+      nativeErr = err;
+    }
+
+    // Only fall back to WebView fetch on safe idempotent GET/HEAD requests (never double-send orders)
+    if (!hasBody && (method === 'GET' || method === 'HEAD') && rawWindowFetch) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
+      try {
+        const resp = await rawWindowFetch(url, {
+          method,
+          headers: cleanHeaders,
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        if (timer) clearTimeout(timer);
+        const text = await resp.text().catch(() => '');
+        return {
+          ok: resp.ok,
+          status: resp.status,
+          data: parseResponsePayload(text),
+        };
+      } catch (fallbackErr: any) {
+        if (timer) clearTimeout(timer);
+        const detail =
+          nativeErr?.message || nativeErr?.errorMessage || fallbackErr?.message || 'Network error';
+        throw new Error(detail);
+      }
+    }
+
+    throw nativeErr || new Error('Native HTTP request failed');
   }
 
-  const fetchInit: RequestInit = { method, headers };
-  if (options.data !== undefined && method !== 'GET' && method !== 'HEAD') {
-    fetchInit.body = typeof options.data === 'string' ? options.data : JSON.stringify(options.data);
-  }
-  const fetchFn = rawWindowFetch || fetch;
-  const resp = await fetchFn(url, fetchInit);
-  const text = await resp.text().catch(() => '');
-  let parsed: any = text;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), reqTimeout) : null;
   try {
-    parsed = text ? JSON.parse(text) : {};
-  } catch {
-    // non-json
+    const fetchInit: RequestInit = {
+      method,
+      headers: cleanHeaders,
+      ...(controller ? { signal: controller.signal } : {}),
+    };
+    if (hasBody) {
+      fetchInit.body = typeof options.data === 'string' ? options.data : JSON.stringify(options.data);
+    }
+    const fetchFn = rawWindowFetch || fetch;
+    const resp = await fetchFn(url, fetchInit);
+    if (timer) clearTimeout(timer);
+    const text = await resp.text().catch(() => '');
+    return { ok: resp.ok, status: resp.status, data: parseResponsePayload(text) };
+  } catch (err: any) {
+    if (timer) clearTimeout(timer);
+    throw err;
   }
-  return { ok: resp.ok, status: resp.status, data: parsed };
 };
 
 const jsonResponse = (body: any, status = 200): Response =>
@@ -803,9 +869,10 @@ const forwardRequestToRemoteServer = async (
     const hasAuthHeader = Object.keys(normalizedIncoming).some(
       (k) => k.toLowerCase() === 'authorization'
     );
+    const sendJsonBody = method !== 'GET' && method !== 'HEAD' && body !== undefined;
     const mergedHeaders: Record<string, string> = {
       ...normalizedIncoming,
-      'Content-Type': 'application/json',
+      ...(sendJsonBody ? { 'Content-Type': 'application/json' } : {}),
       Accept: 'application/json',
       ...(vpsToken ? { 'X-VPS-Token': vpsToken } : {}),
       ...(vpsToken && !hasAuthHeader ? { Authorization: `Bearer ${vpsToken}` } : {}),
@@ -827,7 +894,7 @@ const forwardRequestToRemoteServer = async (
       !isNative() &&
       typeof window !== 'undefined' &&
       window.location?.protocol === 'https:' &&
-      remoteBase.startsWith('http://') &&
+      /^http:\/\//i.test(remoteBase) &&
       Boolean(rawWindowFetch);
 
     let remoteResp: any;
@@ -3440,7 +3507,7 @@ export async function testPlatformServerConnection(
     !isNative() &&
     typeof window !== 'undefined' &&
     window.location?.protocol === 'https:' &&
-    normalizedUrl.startsWith('http://') &&
+    /^http:\/\//i.test(normalizedUrl) &&
     Boolean(rawWindowFetch);
 
   try {

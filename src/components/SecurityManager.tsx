@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { ApiConnection } from '../types';
 import { ARABIC_DICT } from '../utils/marketData';
 import { encryptForUser, decryptForUser } from '../utils/crypto';
@@ -158,6 +158,9 @@ export default function SecurityManager({
   const [serverSyncing, setServerSyncing] = useState<boolean>(false);
   const [serverSyncFeedback, setServerSyncFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
   const [copiedIpDone, setCopiedIpDone] = useState<boolean>(false);
+  const manualVpsSyncingRef = useRef<boolean>(false);
+  const lastAutoVerifiedKeyRef = useRef<string>('');
+  const autoVerifySeqRef = useRef<number>(0);
 
   const persistVpsConfigEverywhere = async (next: {
     vpsServerUrl?: string;
@@ -287,6 +290,7 @@ export default function SecurityManager({
     const normalizedCandidate = normalizeServerBaseUrl(candidate);
     // Persist URL, sanitized token, and offload preference IMMEDIATELY (both localStorage & Firestore)
     // so the user's entered values stay saved even if the app closes or the probe temporarily fails.
+    manualVpsSyncingRef.current = true;
     const saved = await persistVpsConfigEverywhere({
       vpsServerUrl: normalizedCandidate || candidate,
       vpsAccessToken: vpsTokenInput,
@@ -299,17 +303,28 @@ export default function SecurityManager({
 
     setServerSyncing(true);
     setServerSyncFeedback(null);
-    const res = await testPlatformServerConnection(candidate, saved.vpsAccessToken);
-    setServerSyncing(false);
+    let res: Awaited<ReturnType<typeof testPlatformServerConnection>>;
+    try {
+      res = await testPlatformServerConnection(candidate, saved.vpsAccessToken);
+    } finally {
+      setServerSyncing(false);
+      manualVpsSyncingRef.current = false;
+    }
 
     if (res.ok) {
       if (res.normalizedUrl && res.normalizedUrl !== saved.vpsServerUrl) {
-        await persistVpsConfigEverywhere({
-          vpsServerUrl: res.normalizedUrl,
-          vpsAccessToken: saved.vpsAccessToken,
-          vpsOffloadEnabled: vpsOffload,
-        });
+        manualVpsSyncingRef.current = true;
+        try {
+          await persistVpsConfigEverywhere({
+            vpsServerUrl: res.normalizedUrl,
+            vpsAccessToken: saved.vpsAccessToken,
+            vpsOffloadEnabled: vpsOffload,
+          });
+        } finally {
+          manualVpsSyncingRef.current = false;
+        }
       }
+      lastAutoVerifiedKeyRef.current = `${res.normalizedUrl}|${saved.vpsAccessToken}`;
       setPlatformServerUrl(res.normalizedUrl);
       setVpsMode(getVpsConnectionMode());
       setVpsTelemetry({
@@ -328,6 +343,7 @@ export default function SecurityManager({
       });
       void fetchOutboundIp();
     } else {
+      lastAutoVerifiedKeyRef.current = '';
       setVpsTelemetry(null);
       setServerSyncFeedback({
         ok: false,
@@ -339,16 +355,12 @@ export default function SecurityManager({
     }
   };
 
-  // Auto-verify already saved VPS link + token (or current non-local server) when opening Security settings
+  // Auto-verify already saved VPS link + token (including after Firestore hydration on fresh APK launch,
+  // network reconnect, or resuming from background) when opening Security settings.
   useEffect(() => {
     let cancelled = false;
-    const storedUrl = getStoredExplicitServerUrl();
-    const storedToken = getVpsAccessToken();
-    if (storedToken) {
-      setVpsTokenInput(storedToken);
-    }
 
-    const originUrl =
+    const resolveOriginUrl = () =>
       typeof window !== 'undefined' &&
       window.location?.origin &&
       /^https?:\/\//i.test(window.location.origin) &&
@@ -357,16 +369,33 @@ export default function SecurityManager({
         ? window.location.origin.replace(/\/+$/, '')
         : '';
 
-    const targetUrl = storedUrl || originUrl;
-    if (!targetUrl) return;
+    const runAutoVerify = async (force = false) => {
+      if (manualVpsSyncingRef.current) return;
+      const storedUrl = getStoredExplicitServerUrl();
+      const storedToken = getVpsAccessToken();
+      if (storedToken) {
+        setVpsTokenInput(storedToken);
+      }
 
-    if (storedUrl) {
-      setPlatformServerUrl(storedUrl);
-    }
+      const targetUrl = storedUrl || resolveOriginUrl();
+      if (!targetUrl) {
+        lastAutoVerifiedKeyRef.current = '';
+        return;
+      }
 
-    void (async () => {
+      if (storedUrl) {
+        setPlatformServerUrl(storedUrl);
+      }
+
+      const verifyKey = `${targetUrl}|${storedToken}`;
+      if (!force && lastAutoVerifiedKeyRef.current === verifyKey) {
+        return;
+      }
+      lastAutoVerifiedKeyRef.current = verifyKey;
+      const seq = ++autoVerifySeqRef.current;
+
       const res = await testPlatformServerConnection(targetUrl, storedToken);
-      if (cancelled) return;
+      if (cancelled || seq !== autoVerifySeqRef.current || manualVpsSyncingRef.current) return;
       setVpsMode(getVpsConnectionMode());
       if (res.ok) {
         setVpsTelemetry({
@@ -386,6 +415,7 @@ export default function SecurityManager({
           });
         }
       } else if (storedUrl || res.tokenRequired) {
+        lastAutoVerifiedKeyRef.current = '';
         setVpsTelemetry(null);
         setServerSyncFeedback({
           ok: false,
@@ -395,7 +425,32 @@ export default function SecurityManager({
               : `⚠️ ${res.error || 'Failed to verify VPS server URL.'}`,
         });
       }
-    })();
+    };
+
+    void runAutoVerify(true);
+
+    const onVpsHydrated = (ev: Event) => {
+      if (manualVpsSyncingRef.current) return;
+      const detail = (ev as CustomEvent)?.detail;
+      const nextUrl =
+        typeof detail?.vpsServerUrl === 'string'
+          ? detail.vpsServerUrl
+          : getStoredExplicitServerUrl();
+      if (!nextUrl) {
+        lastAutoVerifiedKeyRef.current = '';
+        setVpsTelemetry(null);
+        return;
+      }
+      void runAutoVerify(false);
+    };
+    const onOnline = () => {
+      void runAutoVerify(true);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && !lastAutoVerifiedKeyRef.current) {
+        void runAutoVerify(true);
+      }
+    };
 
     const onAuthError = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
@@ -403,6 +458,7 @@ export default function SecurityManager({
       if (detail && typeof detail.tokenUsed === 'string' && detail.tokenUsed !== currentToken) {
         return; // ignore stale response from before user updated token
       }
+      lastAutoVerifiedKeyRef.current = '';
       setServerSyncFeedback({
         ok: false,
         msg:
@@ -430,11 +486,17 @@ export default function SecurityManager({
         return prev;
       });
     };
+    window.addEventListener(VPS_CONFIG_UPDATED_EVENT, onVpsHydrated);
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('almoharif:vps-auth-error', onAuthError);
     window.addEventListener('almoharif:vps-auth-ok', onAuthOk);
 
     return () => {
       cancelled = true;
+      window.removeEventListener(VPS_CONFIG_UPDATED_EVENT, onVpsHydrated);
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('almoharif:vps-auth-error', onAuthError);
       window.removeEventListener('almoharif:vps-auth-ok', onAuthOk);
     };
