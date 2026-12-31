@@ -407,6 +407,7 @@ async function startServer() {
   const advisorReviewsFile = path.join(process.cwd(), 'advisor_reviews.json');
   const autopilotKeyFile = path.join(process.cwd(), '.autopilot_key');
   const autopilotSessionFile = path.join(process.cwd(), '.autopilot_session.enc');
+  const telegramConfigFile = path.join(process.cwd(), '.telegram_config.enc');
 
   let botEnabled = true;
   let botTrades: any[] = [];
@@ -541,6 +542,139 @@ async function startServer() {
   if (autopilotSession?.enabled) {
     console.log(`[24/7 Autopilot] Restored active background session for ${autopilotSession.exchange} (${autopilotSession.symbols.length} pairs).`);
   }
+
+  interface ServerTelegramConfig {
+    botToken: string;
+    chatId: string;
+    whaleAlertsEnabled?: boolean;
+    whaleMinUsd?: number;
+    whaleCooldownSec?: number;
+    lang?: 'ar' | 'en';
+    updatedAt: number;
+  }
+
+  const saveEncryptedTelegramConfig = (cfg: ServerTelegramConfig | null) => {
+    try {
+      if (!cfg || !cfg.botToken || !cfg.chatId) {
+        if (fs.existsSync(telegramConfigFile)) fs.unlinkSync(telegramConfigFile);
+        return;
+      }
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', autopilotEncKey, iv);
+      const encrypted = Buffer.concat([cipher.update(JSON.stringify(cfg), 'utf8'), cipher.final()]);
+      const authTag = cipher.getAuthTag();
+      fs.writeFileSync(
+        telegramConfigFile,
+        JSON.stringify({
+          iv: iv.toString('hex'),
+          tag: authTag.toString('hex'),
+          data: encrypted.toString('hex'),
+        }),
+        { mode: 0o600 }
+      );
+    } catch (e) {
+      console.warn('[Telegram] Failed to persist encrypted Telegram config:', e);
+    }
+  };
+
+  const loadEncryptedTelegramConfig = (): ServerTelegramConfig | null => {
+    try {
+      if (!fs.existsSync(telegramConfigFile)) return null;
+      const raw = JSON.parse(fs.readFileSync(telegramConfigFile, 'utf8'));
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        autopilotEncKey,
+        Buffer.from(raw.iv, 'hex')
+      );
+      decipher.setAuthTag(Buffer.from(raw.tag, 'hex'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(raw.data, 'hex')),
+        decipher.final(),
+      ]).toString('utf8');
+      const parsed = JSON.parse(decrypted);
+      if (parsed?.botToken && parsed?.chatId) {
+        return {
+          botToken: String(parsed.botToken).trim(),
+          chatId: String(parsed.chatId).trim(),
+          whaleAlertsEnabled: Boolean(parsed.whaleAlertsEnabled),
+          whaleMinUsd: Number.isFinite(Number(parsed.whaleMinUsd)) && Number(parsed.whaleMinUsd) > 0
+            ? Number(parsed.whaleMinUsd)
+            : 500000,
+          whaleCooldownSec: Number.isFinite(Number(parsed.whaleCooldownSec)) && Number(parsed.whaleCooldownSec) >= 30
+            ? Number(parsed.whaleCooldownSec)
+            : 300,
+          lang: parsed.lang === 'en' ? 'en' : 'ar',
+          updatedAt: Number(parsed.updatedAt) || Date.now(),
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  let serverTelegramConfig: ServerTelegramConfig | null = loadEncryptedTelegramConfig();
+  if (!serverTelegramConfig && autopilotSession?.telegramBotToken?.trim() && autopilotSession?.telegramChatId?.trim()) {
+    serverTelegramConfig = {
+      botToken: autopilotSession.telegramBotToken.trim(),
+      chatId: autopilotSession.telegramChatId.trim(),
+      whaleAlertsEnabled: false,
+      whaleMinUsd: 500000,
+      whaleCooldownSec: 300,
+      lang: 'ar',
+      updatedAt: Date.now(),
+    };
+    saveEncryptedTelegramConfig(serverTelegramConfig);
+  }
+  if (serverTelegramConfig) {
+    console.log('[24/7 Telegram] Restored persistent encrypted Telegram alert config.');
+  }
+
+  let lastTelegramSentAt: number | null = null;
+  let lastTelegramError: string | null = null;
+  const lastServerWhaleTelegramAt: Record<string, number> = {};
+
+  const dispatchServerTelegramMessage = async (
+    text: string,
+    opts?: { parseMode?: 'HTML' | null }
+  ): Promise<boolean> => {
+    const tgToken = (
+      serverTelegramConfig?.botToken ||
+      autopilotSession?.telegramBotToken ||
+      ''
+    ).trim();
+    const tgChatId = (
+      serverTelegramConfig?.chatId ||
+      autopilotSession?.telegramChatId ||
+      ''
+    ).trim();
+    if (!tgToken || !tgChatId || !text) return false;
+    try {
+      const payload: Record<string, unknown> = {
+        chat_id: tgChatId,
+        text,
+        disable_web_page_preview: true,
+      };
+      if (opts?.parseMode) payload.parse_mode = opts.parseMode;
+      const resp = await fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(10000),
+      });
+      const data: any = await resp.json().catch(() => ({}));
+      if (resp.ok && data?.ok) {
+        lastTelegramSentAt = Date.now();
+        lastTelegramError = null;
+        return true;
+      }
+      lastTelegramError = String(data?.description || `HTTP ${resp.status}`);
+      return false;
+    } catch (err: any) {
+      lastTelegramError = String(err?.message || 'Telegram dispatch failed');
+      return false;
+    }
+  };
 
   const loadPersistedCooldowns = () => {
     try {
@@ -776,6 +910,39 @@ async function startServer() {
                 });
                 if (recentServerWhaleTrades.length > 40) {
                   recentServerWhaleTrades.length = 40;
+                }
+              }
+              // 24/7 Server-side Whale Alert dispatch to Telegram even when user phone/app is off
+              if (
+                serverTelegramConfig?.whaleAlertsEnabled &&
+                serverTelegramConfig.botToken &&
+                serverTelegramConfig.chatId &&
+                usdValue >= Math.max(50000, Number(serverTelegramConfig.whaleMinUsd) || 500000)
+              ) {
+                const nowWs = Date.now();
+                const cooldownMs = Math.max(30, Number(serverTelegramConfig.whaleCooldownSec) || 300) * 1000;
+                const prevSent = lastServerWhaleTelegramAt[sym] || 0;
+                if (nowWs - prevSent >= cooldownMs) {
+                  lastServerWhaleTelegramAt[sym] = nowWs;
+                  const isAr = serverTelegramConfig.lang !== 'en';
+                  const usdFmt = Math.round(usdValue).toLocaleString('en-US');
+                  const isSell = Boolean(payload.m);
+                  const dirText = isAr
+                    ? (isSell ? 'ضغط بيع حيتاني 🔴' : 'تجميع / شراء حيتاني 🟢')
+                    : (isSell ? 'Whale Sell Pressure 🔴' : 'Whale Buy Accumulation 🟢');
+                  const safePrice = Number.isFinite(price) ? price.toLocaleString('en-US', { maximumFractionDigits: price < 1 ? 6 : 2 }) : String(price);
+                  const msgHtml = isAr
+                    ? `🐋 <b>تنبيه حوت مباشر (خادم 24/7) — ${sym}/USDT</b>\n\n` +
+                      `💰 القيمة: <b>$${usdFmt}</b>\n` +
+                      `💵 السعر: <code>${safePrice}</code>\n` +
+                      `🧭 الاتجاه: <b>${dirText}</b>\n` +
+                      `⏰ ${new Date(nowWs).toLocaleTimeString('ar-EG')}`
+                    : `🐋 <b>Live Whale Alert (24/7 VPS) — ${sym}/USDT</b>\n\n` +
+                      `💰 Value: <b>$${usdFmt}</b>\n` +
+                      `💵 Price: <code>${safePrice}</code>\n` +
+                      `🧭 Direction: <b>${dirText}</b>\n` +
+                      `⏰ ${new Date(nowWs).toLocaleTimeString()}`;
+                  void dispatchServerTelegramMessage(msgHtml, { parseMode: 'HTML' });
                 }
               }
             }
@@ -1219,27 +1386,22 @@ async function startServer() {
     autopilotState.events.unshift(evt);
     if (autopilotState.events.length > 40) autopilotState.events.length = 40;
 
-    // Dispatch instant Telegram alert on 24/7 background trade opens/closes/protections even when user closed app
-    const tgToken = autopilotSession?.telegramBotToken?.trim();
-    const tgChatId = autopilotSession?.telegramChatId?.trim();
-    const isTradeEvent =
+    // Dispatch instant Telegram alert on 24/7 background trade opens/exits/closes/protections/errors even when user closed app
+    const isTradeOrAlertEvent =
       evt.id.startsWith('srv-open-') ||
       evt.id.startsWith('srv-close-') ||
+      evt.id.startsWith('srv-exit-') ||
       evt.id.startsWith('srv-tp-') ||
       evt.id.startsWith('srv-sl-') ||
-      evt.id.startsWith('srv-trail-');
-    if (tgToken && tgChatId && isTradeEvent) {
-      const msgText = `${evt.aiExplanationAr || evt.aiExplanationEn || evt.symbol}`;
-      fetch(`https://api.telegram.org/bot${encodeURIComponent(tgToken)}/sendMessage`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: tgChatId,
-          text: msgText,
-          disable_web_page_preview: true,
-        }),
-        signal: AbortSignal.timeout(6000),
-      }).catch(() => {});
+      evt.id.startsWith('srv-trail-') ||
+      evt.id.startsWith('srv-err-') ||
+      evt.id.startsWith('srv-min-notional-');
+    if (isTradeOrAlertEvent) {
+      const msgText =
+        serverTelegramConfig?.lang === 'en'
+          ? `${evt.aiExplanationEn || evt.aiExplanationAr || evt.symbol}`
+          : `${evt.aiExplanationAr || evt.aiExplanationEn || evt.symbol}`;
+      void dispatchServerTelegramMessage(msgText, { parseMode: null });
     }
   };
 
@@ -3320,14 +3482,39 @@ STRICT RULES:
         reboundTimeframe: typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
           ? body.reboundTimeframe.trim()
           : (autopilotSession?.reboundTimeframe ?? '5m'),
-        telegramBotToken: typeof body.telegramBotToken === 'string'
-          ? body.telegramBotToken.trim()
-          : (autopilotSession?.telegramBotToken || ''),
-        telegramChatId: typeof body.telegramChatId === 'string'
-          ? body.telegramChatId.trim()
-          : (autopilotSession?.telegramChatId || ''),
+        telegramBotToken:
+          typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
+            ? body.telegramBotToken.trim()
+            : (autopilotSession?.telegramBotToken || serverTelegramConfig?.botToken || ''),
+        telegramChatId:
+          typeof body.telegramChatId === 'string' && body.telegramChatId.trim()
+            ? body.telegramChatId.trim()
+            : (autopilotSession?.telegramChatId || serverTelegramConfig?.chatId || ''),
         updatedAt: Date.now()
       };
+
+      // Also persist non-empty Telegram credentials independently so alerts stay active 24/7
+      if (autopilotSession.telegramBotToken && autopilotSession.telegramChatId) {
+        serverTelegramConfig = {
+          botToken: autopilotSession.telegramBotToken,
+          chatId: autopilotSession.telegramChatId,
+          whaleAlertsEnabled:
+            typeof body.whaleAlertsEnabled === 'boolean'
+              ? body.whaleAlertsEnabled
+              : (serverTelegramConfig?.whaleAlertsEnabled ?? false),
+          whaleMinUsd:
+            Number.isFinite(Number(body.whaleMinUsd)) && Number(body.whaleMinUsd) > 0
+              ? Number(body.whaleMinUsd)
+              : (serverTelegramConfig?.whaleMinUsd ?? 500000),
+          whaleCooldownSec:
+            Number.isFinite(Number(body.whaleCooldownSec)) && Number(body.whaleCooldownSec) >= 30
+              ? Number(body.whaleCooldownSec)
+              : (serverTelegramConfig?.whaleCooldownSec ?? 300),
+          lang: body.lang === 'en' ? 'en' : (serverTelegramConfig?.lang ?? 'ar'),
+          updatedAt: Date.now(),
+        };
+        saveEncryptedTelegramConfig(serverTelegramConfig);
+      }
 
       saveEncryptedAutopilotSession(autopilotSession);
       botEnabled = true;
@@ -3339,6 +3526,7 @@ STRICT RULES:
       res.json({
         success: true,
         active: true,
+        telegramConfigured: Boolean(serverTelegramConfig?.botToken && serverTelegramConfig?.chatId),
         managedSymbols: autopilotSession.managedSymbols
       });
     } catch (err: any) {
@@ -3346,10 +3534,87 @@ STRICT RULES:
     }
   });
 
+  // Standalone 24/7 Telegram configuration sync (persists even when Autopilot is idle or paused)
+  app.post('/api/autopilot/telegram', (req, res) => {
+    try {
+      const body = req.body || {};
+      if (body.clear === true) {
+        serverTelegramConfig = null;
+        saveEncryptedTelegramConfig(null);
+        if (autopilotSession) {
+          autopilotSession.telegramBotToken = '';
+          autopilotSession.telegramChatId = '';
+          saveEncryptedAutopilotSession(autopilotSession);
+        }
+        res.json({ success: true, telegramConfigured: false, whaleAlertsEnabled: false });
+        return;
+      }
+
+      const incomingToken = typeof body.telegramBotToken === 'string' ? body.telegramBotToken.trim() : '';
+      const incomingChatId = typeof body.telegramChatId === 'string' ? body.telegramChatId.trim() : '';
+      const nextToken = incomingToken || serverTelegramConfig?.botToken || autopilotSession?.telegramBotToken || '';
+      const nextChatId = incomingChatId || serverTelegramConfig?.chatId || autopilotSession?.telegramChatId || '';
+
+      if (!nextToken || !nextChatId) {
+        res.json({
+          success: true,
+          telegramConfigured: false,
+          whaleAlertsEnabled: false,
+          lastTelegramSentAt,
+          lastTelegramError,
+        });
+        return;
+      }
+
+      serverTelegramConfig = {
+        botToken: nextToken,
+        chatId: nextChatId,
+        whaleAlertsEnabled:
+          typeof body.whaleAlertsEnabled === 'boolean'
+            ? body.whaleAlertsEnabled
+            : (serverTelegramConfig?.whaleAlertsEnabled ?? false),
+        whaleMinUsd:
+          Number.isFinite(Number(body.whaleMinUsd)) && Number(body.whaleMinUsd) > 0
+            ? Number(body.whaleMinUsd)
+            : (serverTelegramConfig?.whaleMinUsd ?? 500000),
+        whaleCooldownSec:
+          Number.isFinite(Number(body.whaleCooldownSec)) && Number(body.whaleCooldownSec) >= 30
+            ? Number(body.whaleCooldownSec)
+            : (serverTelegramConfig?.whaleCooldownSec ?? 300),
+        lang: body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (serverTelegramConfig?.lang ?? 'ar')),
+        updatedAt: Date.now(),
+      };
+      saveEncryptedTelegramConfig(serverTelegramConfig);
+
+      if (autopilotSession) {
+        autopilotSession.telegramBotToken = nextToken;
+        autopilotSession.telegramChatId = nextChatId;
+        saveEncryptedAutopilotSession(autopilotSession);
+      }
+
+      res.json({
+        success: true,
+        telegramConfigured: true,
+        whaleAlertsEnabled: Boolean(serverTelegramConfig.whaleAlertsEnabled),
+        lastTelegramSentAt,
+        lastTelegramError,
+      });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to save Telegram config' });
+    }
+  });
+
   app.get('/api/autopilot/status', (_req, res) => {
     res.json({
       success: true,
       active: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
+      telegramConfigured: Boolean(
+        (serverTelegramConfig?.botToken && serverTelegramConfig?.chatId) ||
+        (autopilotSession?.telegramBotToken && autopilotSession?.telegramChatId)
+      ),
+      whaleAlertsEnabled: Boolean(serverTelegramConfig?.whaleAlertsEnabled),
+      lastTelegramSentAt,
+      lastTelegramError,
       lastTickAt: autopilotState.lastTickAt,
       activePositionsCount: autopilotState.activePositionsCount,
       walletBalance: autopilotState.walletBalance,
@@ -3386,6 +3651,12 @@ STRICT RULES:
       memoryMb: Math.round(mem.rss / (1024 * 1024)),
       botEnabled,
       autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
+      telegramConfigured: Boolean(
+        (serverTelegramConfig?.botToken && serverTelegramConfig?.chatId) ||
+        (autopilotSession?.telegramBotToken && autopilotSession?.telegramChatId)
+      ),
+      whaleAlertsEnabled: Boolean(serverTelegramConfig?.whaleAlertsEnabled),
+      lastTelegramSentAt,
       activePositionsCount: autopilotState.activePositionsCount,
       lastTickAt: autopilotState.lastTickAt || null,
       tokenRequired: enforceVpsToken,
@@ -7130,18 +7401,17 @@ Communication Guidelines:
         return;
       }
 
-      const telegramUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
-      
-      // Use short 3.5s timeout to avoid blocking backend thread if api.telegram.org is firewalled
+      const telegramUrl = `https://api.telegram.org/bot${encodeURIComponent(String(botToken).trim())}/sendMessage`;
+
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const timeoutId = setTimeout(() => controller.abort(), 10000);
 
       try {
         const response = await fetch(telegramUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            chat_id: chatId,
+            chat_id: String(chatId).trim(),
             text: message,
             parse_mode: 'HTML'
           }),
@@ -7152,12 +7422,16 @@ Communication Guidelines:
 
         const responseData: any = await response.json();
         if (response.ok && responseData.ok) {
+          lastTelegramSentAt = Date.now();
+          lastTelegramError = null;
           res.json({ success: true });
         } else {
-          res.status(400).json({ success: false, error: responseData.description || 'Telegram API rejected the message.' });
+          lastTelegramError = responseData.description || 'Telegram API rejected the message.';
+          res.status(400).json({ success: false, error: lastTelegramError });
         }
       } catch (fetchErr: any) {
         clearTimeout(timeoutId);
+        lastTelegramError = String(fetchErr?.message || 'Telegram dispatch failed');
         throw fetchErr;
       }
     } catch (err: any) {

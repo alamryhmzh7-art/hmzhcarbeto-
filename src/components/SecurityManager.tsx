@@ -22,6 +22,7 @@ import {
   applyPersistedVpsConfig,
   VPS_CONFIG_UPDATED_EVENT,
 } from '../utils/nativeExchangeGateway';
+import { getDeviceId } from '../utils/cloudSyncBus';
 import { auth, db, OperationType, handleFirestoreError, isFirestorePermissionError, isPrimaryOwnerUser } from '../lib/firebase';
 import { updatePassword, updateProfile } from 'firebase/auth';
 import { doc, updateDoc } from 'firebase/firestore';
@@ -162,7 +163,7 @@ export default function SecurityManager({
   const lastAutoVerifiedKeyRef = useRef<string>('');
   const autoVerifySeqRef = useRef<number>(0);
 
-  const persistVpsConfigEverywhere = async (next: {
+  const persistVpsConfigEverywhere = (next: {
     vpsServerUrl?: string;
     vpsAccessToken?: string;
     vpsOffloadEnabled?: boolean;
@@ -183,22 +184,22 @@ export default function SecurityManager({
     });
     const targetUid = supportTargetUserId || auth.currentUser?.uid;
     if (targetUid) {
-      try {
-        await updateDoc(doc(db, 'users', targetUid), {
-          'secureApiConnection.vpsServerUrl': applied.vpsServerUrl.slice(0, 300),
-          'secureApiConnection.vpsAccessToken': applied.vpsAccessToken
-            ? encryptForUser(applied.vpsAccessToken, targetUid)
-            : '',
-          'secureApiConnection.vpsOffloadEnabled': applied.vpsOffloadEnabled,
-          'secureApiConnection.vpsUpdatedAt': applied.vpsUpdatedAt,
-          updatedAt: nowTs,
-        });
-      } catch (err) {
+      // Persist to Firestore in the background so slow/offline mobile networks never block the VPS connect button
+      void updateDoc(doc(db, 'users', targetUid), {
+        'secureApiConnection.vpsServerUrl': applied.vpsServerUrl.slice(0, 300),
+        'secureApiConnection.vpsAccessToken': applied.vpsAccessToken
+          ? encryptForUser(applied.vpsAccessToken, targetUid)
+          : '',
+        'secureApiConnection.vpsOffloadEnabled': applied.vpsOffloadEnabled,
+        'secureApiConnection.vpsUpdatedAt': applied.vpsUpdatedAt,
+        'secureApiConnection.updatedByDeviceId': getDeviceId(),
+        updatedAt: nowTs,
+      }).catch((err) => {
         if (isFirestorePermissionError(err)) {
           handleFirestoreError(err, OperationType.UPDATE, `users/${targetUid}`);
         }
         console.warn('[SecurityManager] VPS cloud save notice:', err);
-      }
+      });
     }
     return applied;
   };
@@ -291,7 +292,7 @@ export default function SecurityManager({
     // Persist URL, sanitized token, and offload preference IMMEDIATELY (both localStorage & Firestore)
     // so the user's entered values stay saved even if the app closes or the probe temporarily fails.
     manualVpsSyncingRef.current = true;
-    const saved = await persistVpsConfigEverywhere({
+    const saved = persistVpsConfigEverywhere({
       vpsServerUrl: normalizedCandidate || candidate,
       vpsAccessToken: vpsTokenInput,
       vpsOffloadEnabled: vpsOffload,
@@ -315,7 +316,7 @@ export default function SecurityManager({
       if (res.normalizedUrl && res.normalizedUrl !== saved.vpsServerUrl) {
         manualVpsSyncingRef.current = true;
         try {
-          await persistVpsConfigEverywhere({
+          persistVpsConfigEverywhere({
             vpsServerUrl: res.normalizedUrl,
             vpsAccessToken: saved.vpsAccessToken,
             vpsOffloadEnabled: vpsOffload,
@@ -534,6 +535,11 @@ export default function SecurityManager({
     connection.apiKey,
     connection.apiSecret,
     connection.useTestnet,
+    connection.ipWhitelisting,
+    connection.withdrawalDisabled,
+    connection.readOnly,
+    connection.tradingEnabled,
+    connection.isConnected,
     connection.telegramBotToken,
     connection.telegramChatId,
   ]);
@@ -776,27 +782,26 @@ export default function SecurityManager({
         };
         onUpdateConnection(updatedPayload);
 
-        // Persist encrypted credentials immediately to Firestore (dot-notation preserves VPS link fields)
+        // Persist encrypted credentials immediately to Firestore in background (dot-notation preserves VPS link fields)
         const targetUid = supportTargetUserId || auth.currentUser?.uid;
         if (targetUid) {
-          try {
-            const nowTs = Date.now();
-            await updateDoc(doc(db, 'users', targetUid), {
-              'secureApiConnection.exchange': exchange,
-              'secureApiConnection.apiKey': encryptForUser(trimmedKey, targetUid),
-              'secureApiConnection.apiSecret': encryptForUser(trimmedSecret, targetUid),
-              'secureApiConnection.ipWhitelisting': ipWhitelisting,
-              'secureApiConnection.withdrawalDisabled': withdrawalDisabled,
-              'secureApiConnection.readOnly': readOnly,
-              'secureApiConnection.tradingEnabled': tradingEnabled,
-              'secureApiConnection.isConnected': true,
-              'secureApiConnection.useTestnet': useTestnet,
-              'secureApiConnection.lastTested': nowTs,
-              updatedAt: nowTs,
-            });
-          } catch (cloudErr) {
+          const nowTs = Date.now();
+          void updateDoc(doc(db, 'users', targetUid), {
+            'secureApiConnection.exchange': exchange,
+            'secureApiConnection.apiKey': encryptForUser(trimmedKey, targetUid),
+            'secureApiConnection.apiSecret': encryptForUser(trimmedSecret, targetUid),
+            'secureApiConnection.ipWhitelisting': ipWhitelisting,
+            'secureApiConnection.withdrawalDisabled': withdrawalDisabled,
+            'secureApiConnection.readOnly': readOnly,
+            'secureApiConnection.tradingEnabled': tradingEnabled,
+            'secureApiConnection.isConnected': true,
+            'secureApiConnection.useTestnet': useTestnet,
+            'secureApiConnection.lastTested': nowTs,
+            'secureApiConnection.updatedByDeviceId': getDeviceId(),
+            updatedAt: nowTs,
+          }).catch((cloudErr) => {
             console.warn('[SecurityManager] Immediate cloud API save skipped:', cloudErr);
-          }
+          });
         }
 
         setFeedback(
@@ -862,22 +867,60 @@ export default function SecurityManager({
   };
 
   // Handle saving Telegram Bot & Chat configurations
-  const handleSaveTelegram = (e: React.FormEvent) => {
+  const handleSaveTelegram = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanToken = telegramBotToken.trim();
+    const cleanChatId = telegramChatId.trim();
     onUpdateConnection({
-      telegramBotToken,
-      telegramChatId,
+      telegramBotToken: cleanToken,
+      telegramChatId: cleanChatId,
     });
-    setTelegramFeedback(
-      lang === 'ar'
-        ? '✅ تم حفظ وتبويب إعدادات تليجرام بنجاح! سيتم إرسال إشعارات التداول الحية إلى البوت المخصص.'
-        : '✅ Telegram Bot settings updated successfully! Live signal telemetry and alerts are bound.'
-    );
+    if (!cleanToken || !cleanChatId) {
+      setTelegramFeedback(
+        lang === 'ar'
+          ? '⚠️ تم الحفظ محلياً، لكن يرجى إدخال التوكن و Chat ID لتفعيل إشعارات السيرفر 24/7.'
+          : '⚠️ Saved locally, but enter both Bot Token and Chat ID to activate 24/7 VPS alerts.'
+      );
+      return;
+    }
+    try {
+      const syncRes = await nativeApiFetch('/api/autopilot/telegram', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          telegramBotToken: cleanToken,
+          telegramChatId: cleanChatId,
+          lang: lang === 'en' ? 'en' : 'ar',
+        }),
+      });
+      const syncData = await syncRes.json().catch(() => ({}));
+      if (syncRes.ok && syncData?.success && !syncData?.nativeMode) {
+        setTelegramFeedback(
+          lang === 'ar'
+            ? '✅ تم حفظ إعدادات تليجرام ومزامنتها مباشرة مع السيرفر 24/7! ستصلك الإشعارات حتى والجوال مغلق.'
+            : '✅ Telegram settings saved and synced to the 24/7 VPS server! Alerts will arrive even when your phone is off.'
+        );
+      } else {
+        setTelegramFeedback(
+          lang === 'ar'
+            ? '✅ تم حفظ إعدادات تليجرام، لكن تأكد من ربط السيرفر الـ VPS وتوكن الوصول لتعمل 24/7 والجوال مغلق.'
+            : '✅ Telegram settings saved, but verify your VPS link and access token for 24/7 offline alerts.'
+        );
+      }
+    } catch {
+      setTelegramFeedback(
+        lang === 'ar'
+          ? '✅ تم حفظ إعدادات تليجرام محلياً وسحابياً (تعذرت المزامنة الفورية مع الـ VPS — سيتم إعادة المحاولة تلقائياً).'
+          : '✅ Telegram settings saved locally/cloud (instant VPS sync failed — will retry automatically).'
+      );
+    }
   };
 
   // Dispatch a secure test telegram notification through backend gateway
   const handleTestTelegram = async () => {
-    if (!telegramBotToken || !telegramChatId) {
+    const cleanToken = telegramBotToken.trim();
+    const cleanChatId = telegramChatId.trim();
+    if (!cleanToken || !cleanChatId) {
       setTelegramFeedback(
         lang === 'ar'
           ? '⚠️ يرجى تزويد بوت تليجرام ومعرف المستخدم (Chat ID) أولاً لبدء الفحص.'
@@ -898,8 +941,8 @@ export default function SecurityManager({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          botToken: telegramBotToken,
-          chatId: telegramChatId,
+          botToken: cleanToken,
+          chatId: cleanChatId,
           message: messageText
         })
       });
@@ -908,10 +951,24 @@ export default function SecurityManager({
       setTelegramTesting(false);
 
       if (response.ok && resData.success) {
+        // Persist verified credentials to the 24/7 VPS server immediately
+        onUpdateConnection({
+          telegramBotToken: cleanToken,
+          telegramChatId: cleanChatId,
+        });
+        nativeApiFetch('/api/autopilot/telegram', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            telegramBotToken: cleanToken,
+            telegramChatId: cleanChatId,
+            lang: lang === 'en' ? 'en' : 'ar',
+          }),
+        }).catch(() => {});
         setTelegramFeedback(
           lang === 'ar'
-            ? '🚀 رائع! تم إرسال رسالة الاختبار بنجاح إلى حساب تليجرام الخاص بك. تحقق من هاتفك!'
-            : '🚀 Outstanding! Check your device - the secure test message has been dispatched to your Telegram app.'
+            ? '🚀 رائع! تم إرسال رسالة الاختبار وحفظها على السيرفر 24/7. تحقق من هاتفك!'
+            : '🚀 Outstanding! Test message sent and synced to the 24/7 server. Check your Telegram app!'
         );
       } else {
         setTelegramFeedback(
@@ -1438,6 +1495,10 @@ export default function SecurityManager({
                       <input
                         type="text"
                         required
+                        autoComplete="off"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={apiKey}
                         onChange={(e) => setApiKey(e.target.value)}
                         placeholder="e.g. bG9jYWxob3N0YXBp..."
@@ -1450,6 +1511,10 @@ export default function SecurityManager({
                       <input
                         type="password"
                         required
+                        autoComplete="new-password"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        spellCheck={false}
                         value={apiSecret}
                         onChange={(e) => setApiSecret(e.target.value)}
                         placeholder="••••••••••••••••••••••••••••••••••••"
@@ -1464,6 +1529,10 @@ export default function SecurityManager({
                         </label>
                         <input
                           type="password"
+                          autoComplete="new-password"
+                          autoCapitalize="none"
+                          autoCorrect="off"
+                          spellCheck={false}
                           value={passphrase}
                           onChange={(e) => setPassphrase(e.target.value)}
                           placeholder="Passphrase"
@@ -1660,11 +1729,13 @@ export default function SecurityManager({
                       const normalized = normalizeServerBaseUrl(trimmed);
                       if (normalized) {
                         setPlatformServerUrl(normalized);
-                        void persistVpsConfigEverywhere({
-                          vpsServerUrl: normalized,
-                          vpsAccessToken: vpsTokenInput,
-                          vpsOffloadEnabled: vpsOffload,
-                        });
+                        if (normalized !== getStoredExplicitServerUrl()) {
+                          persistVpsConfigEverywhere({
+                            vpsServerUrl: normalized,
+                            vpsAccessToken: vpsTokenInput,
+                            vpsOffloadEnabled: vpsOffload,
+                          });
+                        }
                       }
                     }}
                     onKeyDown={(e) => {
@@ -1695,12 +1766,13 @@ export default function SecurityManager({
                         }
                       }}
                       onBlur={() => {
+                        const prevToken = getVpsAccessToken();
                         const cleaned = setVpsAccessToken(vpsTokenInput);
                         if (cleaned !== vpsTokenInput) {
                           setVpsTokenInput(cleaned);
                         }
-                        if (cleaned || getVpsConfigUpdatedAt() > 0) {
-                          void persistVpsConfigEverywhere({
+                        if (cleaned !== prevToken && (cleaned || getVpsConfigUpdatedAt() > 0)) {
+                          persistVpsConfigEverywhere({
                             vpsServerUrl: platformServerUrl.trim() || undefined,
                             vpsAccessToken: cleaned,
                             vpsOffloadEnabled: vpsOffload,

@@ -324,9 +324,12 @@ export default function App() {
   const lastAppliedCloudConfigTsRef = useRef<number>(0);
   const lastAppliedCloudConfigVerRef = useRef<number>(0);
   const lastAppliedCloudWsTsRef = useRef<number>(0);
+  const lastAppliedCloudSecApiTsRef = useRef<number>(0);
+  const lastForegroundCloudPullRef = useRef<number>(0);
   const settingsSyncMountedRef = useRef<boolean>(false);
   const pendingImmediateSyncRef = useRef<boolean>(false);
   const deviceIdRef = useRef<string>(getDeviceId());
+  const [cloudSyncRev, setCloudSyncRev] = useState<number>(0);
   const syncLiveBalancesRef = useRef<((silent?: boolean) => Promise<void>) | null>(null);
   const [emailForSignIn, setEmailForSignIn] = useState<string>("");
   const [passwordForSignIn, setPasswordForSignIn] = useState<string>("");
@@ -2679,6 +2682,37 @@ export default function App() {
       userForcedDemo = localStorage.getItem("almoharif_user_forced_demo") === "true";
     } catch { /* ignore */ }
 
+    const extraPrefs: Record<string, string> = {};
+    try {
+      const extraKeys = [
+        "almoharif_spot_auto_config_v1",
+        "almoharif_futures_algo_symbols",
+        "almoharif_futures_pos_targets_v1",
+        "almoharif_advisor_auto_control",
+        "almoharif_auto_hedge_v1",
+        "almoharif_compounding_v1",
+        "almoharif_dynamic_sizing_v1",
+        "almoharif_news_filter_v1",
+        "almoharif_tech_breaker_v1",
+        "almoharif_multi_exchange_v1",
+        "almoharif_chart_interval",
+        "almoharif_chart_prefs",
+        "almoharif_rebound_min_strength",
+        "almoharif_full_binance_rebound_scan",
+        "almoharif_order_history_prefs",
+        "almoharif_toasts_muted",
+        "almoharif_simulations_enabled",
+        "almoharif_backtester_prefs",
+        "almoharif_spot_subtab",
+        "almoharif_futures_tab",
+        "almoharif_ai_selected_symbol",
+      ];
+      extraKeys.forEach((k) => {
+        const val = localStorage.getItem(k);
+        if (val !== null && val.length <= 16384) extraPrefs[k] = val;
+      });
+    } catch { /* ignore */ }
+
     const conn = apiConnectionRef.current;
     return {
       pairs: pairsRef.current.map((p) => ({
@@ -2712,6 +2746,7 @@ export default function App() {
       tradingHorizon: tradingHorizonRef.current,
       horizonOverrides: horizonOverridesRef.current,
       protectionSettings: protectionSettingsRef.current,
+      extraPrefs,
     };
   }, []);
 
@@ -2765,6 +2800,7 @@ export default function App() {
       vpsAccessToken: rawVpsToken ? encryptForUser(rawVpsToken.trim(), targetUid) : "",
       vpsOffloadEnabled: vpsOffloadEnabled !== false,
       vpsUpdatedAt,
+      updatedByDeviceId: deviceIdRef.current,
     };
   }, []);
 
@@ -2942,6 +2978,15 @@ export default function App() {
           localStorage.setItem("almoharif_advisor_targets_v1", JSON.stringify(merged));
         } catch { /* ignore */ }
       }
+      if (cfg && cfg.extraPrefs && typeof cfg.extraPrefs === "object") {
+        try {
+          Object.entries(cfg.extraPrefs).forEach(([k, v]) => {
+            if (typeof v === "string" && k.startsWith("almoharif_") && v.length <= 16384) {
+              localStorage.setItem(k, v);
+            }
+          });
+        } catch { /* ignore */ }
+      }
       if (cfg && typeof cfg.tradingHorizon === "string") {
         setTradingHorizon(normalizeTradingHorizon(cfg.tradingHorizon));
       } else if (useDefaults) {
@@ -3085,7 +3130,7 @@ export default function App() {
           ) {
             return prev;
           }
-          return {
+          const nextConn: ApiConnection = {
             ...prev,
             ...(options?.clearSecretKeys
               ? { apiKey: "", apiSecret: "", isConnected: false, lastTested: 0 }
@@ -3095,6 +3140,13 @@ export default function App() {
             telegramBotToken: nextToken,
             telegramChatId: nextChatId,
           };
+          apiConnectionRef.current = nextConn;
+          if (!supportTargetUserIdRef.current) {
+            try {
+              localStorage.setItem("almoharif_api_connection", JSON.stringify(nextConn));
+            } catch { /* ignore */ }
+          }
+          return nextConn;
         });
       }
 
@@ -3564,14 +3616,39 @@ export default function App() {
         }
       };
 
+      const hasApiDiff = (a: ApiConnection, b: ApiConnection): boolean =>
+        a.apiKey !== b.apiKey ||
+        a.apiSecret !== b.apiSecret ||
+        a.isConnected !== b.isConnected ||
+        a.useTestnet !== b.useTestnet ||
+        a.exchange !== b.exchange ||
+        a.ipWhitelisting !== b.ipWhitelisting ||
+        a.withdrawalDisabled !== b.withdrawalDisabled ||
+        a.readOnly !== b.readOnly ||
+        a.tradingEnabled !== b.tradingEnabled ||
+        a.telegramBotToken !== b.telegramBotToken ||
+        a.telegramChatId !== b.telegramChatId ||
+        a.vpsServerUrl !== b.vpsServerUrl ||
+        a.vpsAccessToken !== b.vpsAccessToken ||
+        a.vpsOffloadEnabled !== b.vpsOffloadEnabled;
+
+      const persistAndSetConn = (nextConn: ApiConnection) => {
+        apiConnectionRef.current = nextConn;
+        setApiConnection(nextConn);
+        if (!supportTargetUserIdRef.current) {
+          try {
+            localStorage.setItem("almoharif_api_connection", JSON.stringify(nextConn));
+          } catch { /* ignore */ }
+        }
+      };
+
       if (!localStorage.getItem(restoredApiKeyFlag)) {
         localStorage.setItem(restoredApiKeyFlag, "1");
         let restoredConn: ApiConnection | undefined;
-        if (userData.secureApiConnection?.apiKey && !apiConnectionRef.current.apiKey) {
+        if (userData.secureApiConnection) {
           restoredConn = decodeLatestConn();
-          if (restoredConn) {
-            apiConnectionRef.current = restoredConn;
-            setApiConnection(restoredConn);
+          if (restoredConn && (restoredConn.apiKey || restoredConn.vpsServerUrl || restoredConn.vpsAccessToken)) {
+            persistAndSetConn(restoredConn);
           }
         }
         if (userData.config) {
@@ -3582,6 +3659,7 @@ export default function App() {
           lastAppliedCloudWsTsRef.current = Number(userData.workspace.updatedAt || remoteCfgTs || Date.now());
           applyCloudWorkspaceToTerminal(userData.workspace, userData.walletUsdt, false);
         }
+        setCloudSyncRev((n) => n + 1);
         if (restoredConn?.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
           const cloudForcesDemo =
             userData.config?.userForcedDemo === true || userData.config?.isLiveTrading === false;
@@ -3598,18 +3676,8 @@ export default function App() {
         // Real-time two-way sync from another device (Mobile App <-> Web Platform)
         markCloudCfgSeen();
         const restoredConn = decodeLatestConn();
-        if (restoredConn) {
-          const cur = apiConnectionRef.current;
-          if (
-            restoredConn.apiKey !== cur.apiKey ||
-            restoredConn.apiSecret !== cur.apiSecret ||
-            restoredConn.isConnected !== cur.isConnected ||
-            restoredConn.useTestnet !== cur.useTestnet ||
-            restoredConn.exchange !== cur.exchange
-          ) {
-            apiConnectionRef.current = restoredConn;
-            setApiConnection(restoredConn);
-          }
+        if (restoredConn && hasApiDiff(restoredConn, apiConnectionRef.current)) {
+          persistAndSetConn(restoredConn);
         }
         applyCloudConfigToTerminal(userData.config, { overrideApiConn: restoredConn });
         if (userData.workspace) {
@@ -3625,23 +3693,14 @@ export default function App() {
             });
           }
         }
+        setCloudSyncRev((n) => n + 1);
       } else if (!hasHydratedFromCloudRef.current && userData.config) {
         // First snapshot on reload: adopt cloud Demo/Live, API keys, and newer config
-        if (hasNewerCloudVersion) {
+        if (hasNewerCloudVersion || (remoteDeviceId && remoteDeviceId !== deviceIdRef.current)) {
           markCloudCfgSeen();
           const restoredConn = decodeLatestConn();
-          if (restoredConn) {
-            const cur = apiConnectionRef.current;
-            if (
-              restoredConn.apiKey !== cur.apiKey ||
-              restoredConn.apiSecret !== cur.apiSecret ||
-              restoredConn.isConnected !== cur.isConnected ||
-              restoredConn.useTestnet !== cur.useTestnet ||
-              restoredConn.exchange !== cur.exchange
-            ) {
-              apiConnectionRef.current = restoredConn;
-              setApiConnection(restoredConn);
-            }
+          if (restoredConn && hasApiDiff(restoredConn, apiConnectionRef.current)) {
+            persistAndSetConn(restoredConn);
           }
           applyCloudConfigToTerminal(userData.config, { overrideApiConn: restoredConn });
           if (userData.workspace) {
@@ -3653,6 +3712,7 @@ export default function App() {
               preserveLiveBalances: targetIsLive,
             });
           }
+          setCloudSyncRev((n) => n + 1);
         }
       }
       hasHydratedFromCloudRef.current = true;
@@ -3717,21 +3777,51 @@ export default function App() {
       }
     }
 
-    // Always ensure live account API keys and settings stay synced with Firestore cloud profile across devices
-    if (userData?.secureApiConnection && !apiConnectionRef.current.apiKey && user?.uid) {
+    // Always keep API keys, permissions, exchange, testnet & Telegram synced when cloud secureApiConnection is newer
+    if (userData?.secureApiConnection && user?.uid && !supportTargetUserId) {
       try {
-        const restoredConn = decodeSecureApiConnection(
-          userData.secureApiConnection,
-          user.uid,
-          userData.config,
+        const sc = userData.secureApiConnection;
+        const remoteSecTs = Math.max(Number(sc.lastTested || 0), Number(sc.vpsUpdatedAt || 0));
+        const localSecTs = Math.max(
+          Number(apiConnectionRef.current.lastTested || 0),
+          Number(apiConnectionRef.current.vpsUpdatedAt || 0),
+          lastAppliedCloudSecApiTsRef.current,
         );
-        if (restoredConn.apiKey) {
-          apiConnectionRef.current = restoredConn;
-          setApiConnection(restoredConn);
-          if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
-            if (localStorage.getItem("almoharif_user_forced_demo") !== "true") {
-              setIsLiveTrading(true);
-              setTimeout(() => syncLiveBalancesRef.current?.(true), 150);
+        const fromOtherDevice =
+          typeof sc.updatedByDeviceId === "string" &&
+          sc.updatedByDeviceId !== "" &&
+          sc.updatedByDeviceId !== deviceIdRef.current;
+        const missingLocalKey = !apiConnectionRef.current.apiKey && Boolean(sc.apiKey);
+        if (missingLocalKey || (remoteSecTs > localSecTs && (fromOtherDevice || localSecTs === 0))) {
+          const restoredConn = decodeSecureApiConnection(sc, user.uid, userData.config);
+          if (remoteSecTs > 0) lastAppliedCloudSecApiTsRef.current = remoteSecTs;
+          const cur = apiConnectionRef.current;
+          const changed =
+            restoredConn.apiKey !== cur.apiKey ||
+            restoredConn.apiSecret !== cur.apiSecret ||
+            restoredConn.isConnected !== cur.isConnected ||
+            restoredConn.useTestnet !== cur.useTestnet ||
+            restoredConn.exchange !== cur.exchange ||
+            restoredConn.ipWhitelisting !== cur.ipWhitelisting ||
+            restoredConn.withdrawalDisabled !== cur.withdrawalDisabled ||
+            restoredConn.readOnly !== cur.readOnly ||
+            restoredConn.tradingEnabled !== cur.tradingEnabled ||
+            restoredConn.telegramBotToken !== cur.telegramBotToken ||
+            restoredConn.telegramChatId !== cur.telegramChatId;
+          if (changed) {
+            beginApplyingCloudConfig(1500);
+            apiConnectionRef.current = restoredConn;
+            setApiConnection(restoredConn);
+            try {
+              localStorage.setItem("almoharif_api_connection", JSON.stringify(restoredConn));
+            } catch { /* ignore */ }
+            if (restoredConn.isConnected && restoredConn.apiKey && restoredConn.apiSecret) {
+              const cloudForcesDemo =
+                userData.config?.userForcedDemo === true || userData.config?.isLiveTrading === false;
+              if (!cloudForcesDemo && localStorage.getItem("almoharif_user_forced_demo") !== "true") {
+                setIsLiveTrading(true);
+                setTimeout(() => syncLiveBalancesRef.current?.(true), 150);
+              }
             }
           }
         }
@@ -4029,28 +4119,51 @@ export default function App() {
       if (scrollDebounce) window.clearTimeout(scrollDebounce);
       scrollDebounce = window.setTimeout(saveScrollNow, 250);
     };
+    const pullLatestCloudUserDoc = () => {
+      const currentUser = userRef.current;
+      if (loadingRef.current || !currentUser || supportTargetUserIdRef.current || !auth.currentUser) return;
+      const now = Date.now();
+      if (now - lastForegroundCloudPullRef.current < 15000) return;
+      lastForegroundCloudPullRef.current = now;
+      getDoc(doc(db, "users", currentUser.uid))
+        .then((snap) => {
+          if (snap.exists()) {
+            setUserData(snap.data());
+          }
+        })
+        .catch(() => {
+          // ignore transient offline errors on resume
+        });
+    };
     const onVisibilityOrHide = () => {
       if (document.visibilityState === "hidden") {
         flushLocalResumeState();
         flushCloudSyncNowRef.current();
       } else if (document.visibilityState === "visible" && !supportTargetUserIdRef.current) {
+        // Pull freshest cloud doc after Android Doze / background pause so Web & APK stay identical
+        pullLatestCloudUserDoc();
         // Re-sync live wallet balances when returning to this tab/app in Live mode
         if (isLiveTradingRef.current && apiConnectionRef.current?.isConnected && apiConnectionRef.current?.apiKey) {
           syncLiveBalancesRef.current?.(true);
         }
       }
     };
+    const onOnlineResume = () => {
+      pullLatestCloudUserDoc();
+    };
     const onPageHideOrFreeze = () => {
       flushLocalResumeState();
       flushCloudSyncNowRef.current();
     };
     window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("online", onOnlineResume);
     window.addEventListener("pagehide", onPageHideOrFreeze);
     document.addEventListener("freeze", onPageHideOrFreeze);
     document.addEventListener("visibilitychange", onVisibilityOrHide);
     return () => {
       if (scrollDebounce) window.clearTimeout(scrollDebounce);
       window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("online", onOnlineResume);
       window.removeEventListener("pagehide", onPageHideOrFreeze);
       document.removeEventListener("freeze", onPageHideOrFreeze);
       document.removeEventListener("visibilitychange", onVisibilityOrHide);
@@ -5514,14 +5627,11 @@ export default function App() {
       autoSync();
       // Poll every 45s (server handles live WebSocket updates + shared cache) to prevent Binance 429/418 rate-limit bans
       balanceTimer = setInterval(autoSync, 45000);
-    } else {
-      // In demo mode, guarantee server-side live autopilot remains completely inactive
-      nativeApiFetch("/api/autopilot/sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: false }),
-      }).catch(() => {});
     }
+
+    // Do NOT send { enabled: false } here on initial mount before apiConnection hydrates from cloud/storage,
+    // otherwise simply opening the web/mobile app kills the 24/7 VPS autopilot session.
+    // Explicit Demo mode switches already terminate the session in handleToggleLiveTrading(false).
 
     return () => {
       if (balanceTimer) clearInterval(balanceTimer);
@@ -8507,8 +8617,16 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             horizonOverrides,
             activeSymbol: activePair?.symbol || "BTC/USDT",
             symbols: pairsRef.current.map((p) => p.symbol),
-            telegramBotToken: apiConnection.telegramBotToken || "",
-            telegramChatId: apiConnection.telegramChatId || "",
+            ...(apiConnection.telegramBotToken?.trim()
+              ? { telegramBotToken: apiConnection.telegramBotToken.trim() }
+              : {}),
+            ...(apiConnection.telegramChatId?.trim()
+              ? { telegramChatId: apiConnection.telegramChatId.trim() }
+              : {}),
+            whaleAlertsEnabled: Boolean(protectionSettingsRef.current.telegramWhaleAlertsEnabled),
+            whaleMinUsd: protectionSettingsRef.current.telegramWhaleMinUsd || 500000,
+            whaleCooldownSec: protectionSettingsRef.current.telegramWhaleCooldownSec || 300,
+            lang: langRef.current === "en" ? "en" : "ar",
           }),
         });
         if (!cancelled && res.ok) {
@@ -8554,6 +8672,50 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     tradingHorizon,
     horizonOverrides,
     activePair?.symbol,
+  ]);
+
+  // Always-on standalone 24/7 Telegram config sync to the VPS (works even when Futures Algo or app UI is closed)
+  useEffect(() => {
+    const token = String(apiConnection?.telegramBotToken || "").trim();
+    const chatId = String(apiConnection?.telegramChatId || "").trim();
+    if (!token || !chatId || supportTargetUserIdRef.current) return;
+
+    const pushTelegramToServer = () => {
+      nativeApiFetch("/api/autopilot/telegram", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          telegramBotToken: token,
+          telegramChatId: chatId,
+          whaleAlertsEnabled: Boolean(protectionSettings.telegramWhaleAlertsEnabled),
+          whaleMinUsd: protectionSettings.telegramWhaleMinUsd || 500000,
+          whaleCooldownSec: protectionSettings.telegramWhaleCooldownSec || 300,
+          lang: lang === "en" ? "en" : "ar",
+        }),
+      }).catch(() => {});
+    };
+
+    pushTelegramToServer();
+    const onOnline = () => pushTelegramToServer();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") pushTelegramToServer();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    apiConnection?.telegramBotToken,
+    apiConnection?.telegramChatId,
+    apiConnection?.vpsServerUrl,
+    apiConnection?.vpsAccessToken,
+    apiConnection?.vpsOffloadEnabled,
+    protectionSettings.telegramWhaleAlertsEnabled,
+    protectionSettings.telegramWhaleMinUsd,
+    protectionSettings.telegramWhaleCooldownSec,
+    lang,
   ]);
 
   // Calculate and simulate offline elapsed time profits automatically
@@ -8630,7 +8792,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
   );
 
   const handleUpdateApiConnection = useCallback((conn: Partial<ApiConnection>) => {
-    if (conn.isConnected === false) {
+    if (conn.isConnected === false && conn.apiKey === "") {
       nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
     }
     const wasLive = isLiveTradingRef.current;
@@ -8865,6 +9027,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             ) : resetVerified ? (
               <form
                 onSubmit={handleConfirmReset}
+                autoComplete="on"
                 className="w-full space-y-4 mb-4"
                 dir={lang === "ar" ? "rtl" : "ltr"}
               >
@@ -8876,15 +9039,31 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                     <span className="text-xs font-mono text-emerald-400 font-bold">
                       {resetEmail}
                     </span>
+                    <input
+                      type="email"
+                      name="username"
+                      autoComplete="username"
+                      value={resetEmail}
+                      readOnly
+                      tabIndex={-1}
+                      aria-hidden="true"
+                      className="sr-only"
+                    />
                   </div>
                 )}
 
                 <div className="space-y-1 w-full">
-                  <label className="block text-xs font-bold text-slate-400 text-start px-1">
+                  <label htmlFor="reset-new-password" className="block text-xs font-bold text-slate-400 text-start px-1">
                     {lang === "ar" ? "كلمة المرور الجديدة" : "New Password"}
                   </label>
                   <input
+                    id="reset-new-password"
+                    name="new-password"
                     type="password"
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="••••••••"
@@ -8895,11 +9074,17 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 </div>
 
                 <div className="space-y-1 w-full">
-                  <label className="block text-xs font-bold text-slate-400 text-start px-1">
+                  <label htmlFor="reset-confirm-password" className="block text-xs font-bold text-slate-400 text-start px-1">
                     {lang === "ar" ? "تأكيد كلمة المرور الجديدة" : "Confirm New Password"}
                   </label>
                   <input
+                    id="reset-confirm-password"
+                    name="confirm-password"
                     type="password"
+                    autoComplete="new-password"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     value={confirmNewPassword}
                     onChange={(e) => setConfirmNewPassword(e.target.value)}
                     placeholder="••••••••"
@@ -9166,15 +9351,23 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
           <form
             onSubmit={handleAuthSubmit}
+            autoComplete="on"
             className="w-full space-y-4 mb-5"
             dir={lang === "ar" ? "rtl" : "ltr"}
           >
             <div className="space-y-1.5">
-              <label className="block text-xs font-bold text-slate-300 text-start px-0.5">
+              <label htmlFor="auth-email" className="block text-xs font-bold text-slate-300 text-start px-0.5">
                 {lang === "ar" ? "البريد الإلكتروني" : "Email Address"}
               </label>
               <input
+                id="auth-email"
+                name="email"
                 type="email"
+                inputMode="email"
+                autoComplete={authMode === "login" ? "username" : "email"}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
                 value={emailForSignIn}
                 onChange={(e) => setEmailForSignIn(e.target.value)}
                 placeholder="name@example.com"
@@ -9185,11 +9378,17 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
             {authMode !== "forgot" && (
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-300 text-start px-0.5">
+                <label htmlFor="auth-password" className="block text-xs font-bold text-slate-300 text-start px-0.5">
                   {lang === "ar" ? "كلمة المرور" : "Password"}
                 </label>
                 <input
+                  id="auth-password"
+                  name="password"
                   type="password"
+                  autoComplete={authMode === "register" ? "new-password" : "current-password"}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  spellCheck={false}
                   value={passwordForSignIn}
                   onChange={(e) => setPasswordForSignIn(e.target.value)}
                   placeholder="••••••••••••"
@@ -10495,6 +10694,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 renderTradingSuspended()
               ) : (
                 <FuturesTrading
+                  key={`futures-sync-${cloudSyncRev}`}
                   lang={lang}
                   activePair={activePair}
                   allPairs={pairs}
@@ -10533,7 +10733,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             <div className={activeTab === "spot" ? "space-y-6 block" : "hidden"}>
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 <div className="lg:col-span-2">
-                  <InteractiveChart lang={lang} activePair={activePair} />
+                  <InteractiveChart key={`chart-sync-${cloudSyncRev}`} lang={lang} activePair={activePair} />
                 </div>
                 <div className="lg:col-span-1 flex flex-col gap-6">
                   <MarketGauge lang={lang} activePair={activePair} />
@@ -10551,6 +10751,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 renderTradingSuspended()
               ) : (
                 <SpotTrading
+                  key={`spot-sync-${cloudSyncRev}`}
                   lang={lang}
                   activePair={activePair.symbol}
                   pairs={pairs}
@@ -10568,6 +10769,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
             <div className={activeTab === "bots" ? "space-y-6 block" : "hidden"}>
               <BotTrading
+                key={`bots-sync-${cloudSyncRev}`}
                 lang={lang}
                 activePair={activePair}
                 activeBots={activeBots}

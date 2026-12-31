@@ -3064,6 +3064,14 @@ export async function handleNativeApiRequest(
       const nextCfg = {
         ...prev,
         ...body,
+        telegramBotToken:
+          typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
+            ? body.telegramBotToken.trim()
+            : (prev?.telegramBotToken || ''),
+        telegramChatId:
+          typeof body.telegramChatId === 'string' && body.telegramChatId.trim()
+            ? body.telegramChatId.trim()
+            : (prev?.telegramChatId || ''),
         enabled: true,
         managedSymbols: mergedManaged,
         updatedAt: Date.now(),
@@ -3071,6 +3079,39 @@ export async function handleNativeApiRequest(
       saveJsonStorage(NATIVE_AUTOPILOT_KEY, nextCfg);
       saveJsonStorage(NATIVE_BOT_ENABLED_KEY, true);
       return jsonResponse({ success: true, active: true, managedSymbols: mergedManaged, nativeMode: true });
+    }
+
+    if (pathname === '/api/autopilot/telegram' && method === 'POST') {
+      const prev = loadJsonStorage<any>(NATIVE_AUTOPILOT_KEY, {}) || {};
+      if (body.clear === true) {
+        saveJsonStorage(NATIVE_AUTOPILOT_KEY, {
+          ...prev,
+          telegramBotToken: '',
+          telegramChatId: '',
+        });
+        return jsonResponse({ success: true, telegramConfigured: false, whaleAlertsEnabled: false, nativeMode: true });
+      }
+      const nextToken =
+        typeof body.telegramBotToken === 'string' && body.telegramBotToken.trim()
+          ? body.telegramBotToken.trim()
+          : (prev?.telegramBotToken || '');
+      const nextChatId =
+        typeof body.telegramChatId === 'string' && body.telegramChatId.trim()
+          ? body.telegramChatId.trim()
+          : (prev?.telegramChatId || '');
+      saveJsonStorage(NATIVE_AUTOPILOT_KEY, {
+        ...prev,
+        telegramBotToken: nextToken,
+        telegramChatId: nextChatId,
+        whaleAlertsEnabled: Boolean(body.whaleAlertsEnabled),
+        updatedAt: Date.now(),
+      });
+      return jsonResponse({
+        success: true,
+        telegramConfigured: Boolean(nextToken && nextChatId),
+        whaleAlertsEnabled: Boolean(body.whaleAlertsEnabled),
+        nativeMode: true,
+      });
     }
 
     if (pathname === '/api/autopilot/session' && method === 'DELETE') {
@@ -3084,6 +3125,8 @@ export async function handleNativeApiRequest(
       return jsonResponse({
         success: true,
         active: Boolean(cfg?.enabled && cfg?.apiKey),
+        telegramConfigured: Boolean(cfg?.telegramBotToken && cfg?.telegramChatId),
+        whaleAlertsEnabled: Boolean(cfg?.whaleAlertsEnabled),
         lastTickAt: Date.now(),
         activePositionsCount: Array.isArray(cfg?.managedSymbols) ? cfg.managedSymbols.length : 0,
         managedSymbols: Array.isArray(cfg?.managedSymbols) ? cfg.managedSymbols : [],
@@ -3358,11 +3401,13 @@ export async function handleNativeApiRequest(
 let fetchBridgeInstalled = false;
 
 const rawWindowFetch: typeof window.fetch | null =
-  typeof window !== 'undefined' && typeof window.fetch === 'function'
-    ? window.fetch.bind(window)
-    : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
-      ? globalThis.fetch.bind(globalThis)
-      : null;
+  typeof window !== 'undefined' && typeof (window as any).CapacitorWebFetch === 'function'
+    ? (window as any).CapacitorWebFetch.bind(window)
+    : typeof window !== 'undefined' && typeof window.fetch === 'function'
+      ? window.fetch.bind(window)
+      : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
+        ? globalThis.fetch.bind(globalThis)
+        : null;
 
 const emitVpsAuthStatusFromResponse = (
   res: Response,

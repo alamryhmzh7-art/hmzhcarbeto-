@@ -2418,11 +2418,20 @@ export default function FuturesTrading({
       if (!canRunAlgo) {
         if (wasAlgoActiveRef.current) {
           wasAlgoActiveRef.current = false;
-          nativeApiFetch("/api/autopilot/sync", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: false }),
-          }).catch(() => {});
+          // Do not terminate the shared 24/7 VPS autopilot session if the global rebound radar is still active
+          let radarStillActive = false;
+          try {
+            radarStillActive = localStorage.getItem("almoharif_quick_scalp_scanner_enabled") === "true";
+          } catch {
+            radarStillActive = false;
+          }
+          if (!radarStillActive && !isAlgoActive) {
+            nativeApiFetch("/api/autopilot/sync", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: false }),
+            }).catch(() => {});
+          }
         }
         setServerAutopilotActive(false);
         return;
@@ -2430,6 +2439,8 @@ export default function FuturesTrading({
       wasAlgoActiveRef.current = true;
 
       try {
+        const tgTok = String(apiConnection.telegramBotToken || "").trim();
+        const tgChat = String(apiConnection.telegramChatId || "").trim();
         const res = await nativeApiFetch("/api/autopilot/sync", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -2452,8 +2463,8 @@ export default function FuturesTrading({
             managedSymbols: algoTradedSymbols,
             tradingHorizon: activeHorizon,
             horizonOverrides: activeHorizonOverrides,
-            telegramBotToken: apiConnection.telegramBotToken || "",
-            telegramChatId: apiConnection.telegramChatId || "",
+            ...(tgTok ? { telegramBotToken: tgTok } : {}),
+            ...(tgChat ? { telegramChatId: tgChat } : {}),
           }),
         });
         if (res.ok) {
@@ -2476,6 +2487,8 @@ export default function FuturesTrading({
     apiConnection?.apiSecret,
     apiConnection?.useTestnet,
     apiConnection?.exchange,
+    apiConnection?.telegramBotToken,
+    apiConnection?.telegramChatId,
     algoSide,
     algoLeverage,
     algoTakeProfit,
