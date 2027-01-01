@@ -646,9 +646,9 @@ export default function App() {
     return saved === "true"; // defaults to false (manual start preferred)
   });
 
-  const [reboundRadarTimeframe, setReboundRadarTimeframe] = useState<"1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "1d" | "1w">(() => {
+  const [reboundRadarTimeframe, setReboundRadarTimeframe] = useState<"1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "6h" | "1d" | "1w" | "1M">(() => {
     const saved = localStorage.getItem("almoharif_rebound_radar_timeframe");
-    return (saved as "1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "1d" | "1w") || "5m";
+    return (saved as "1m" | "5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "6h" | "1d" | "1w" | "1M") || "5m";
   });
 
   const [quickScalpScannerLog, setQuickScalpScannerLog] = useState<any[]>(() => {
@@ -704,6 +704,20 @@ export default function App() {
       localStorage.setItem("almoharif_rebound_radar_timeframe", reboundRadarTimeframe);
     }
   }, [reboundRadarTimeframe]);
+
+  // Keep radar timeframe strictly aligned whenever the user switches Short / Medium / Long horizon
+  useEffect(() => {
+    const allowedByHorizon: Record<TradingHorizon, Array<"5m" | "15m" | "30m" | "1h" | "2h" | "4h" | "6h" | "1d" | "1w" | "1M">> = {
+      SHORT_TERM: ["5m", "15m", "30m"],
+      MEDIUM_TERM: ["1h", "2h", "4h"],
+      LONG_TERM: ["6h", "1d", "1w", "1M"],
+    };
+    const allowed = allowedByHorizon[tradingHorizon] || allowedByHorizon.SHORT_TERM;
+    if (!allowed.includes(reboundRadarTimeframe as any)) {
+      const nextTf = tradingHorizon === "LONG_TERM" ? "1d" : tradingHorizon === "MEDIUM_TERM" ? "1h" : "5m";
+      setReboundRadarTimeframe(nextTf);
+    }
+  }, [tradingHorizon, reboundRadarTimeframe]);
 
   useEffect(() => {
     if (!supportTargetUserIdRef.current) {
@@ -7920,7 +7934,13 @@ export default function App() {
   // High-Speed 1-Minute & 5-Minute Quick Scalp Rebound Monitoring and Automated Entry
   const runFullBinanceReboundHunt = async (opts: { force?: boolean; autoEnter?: boolean } = {}) => {
     const now = Date.now();
-    const tf = reboundRadarTimeframeRef.current;
+    const activeHorizon = tradingHorizonRef.current;
+    const horizonTfsMap: Record<TradingHorizon, string[]> = {
+      SHORT_TERM: ["5m", "15m", "30m"],
+      MEDIUM_TERM: ["1h", "2h", "4h"],
+      LONG_TERM: ["6h", "1d", "1w", "1M"],
+    };
+    const scanTfs = horizonTfsMap[activeHorizon] || horizonTfsMap.SHORT_TERM;
     const minStr = reboundAutoEnterMinStrengthRef.current;
     const openSymbols = [
       ...futuresPositionsRef.current.map((p) => p.symbol).filter(Boolean),
@@ -7930,21 +7950,43 @@ export default function App() {
 
     if (opts.force) setFullScanLoading(true);
     try {
-      const resp = await nativeApiFetch("/api/scanner/best-rebound", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          timeframe: tf,
-          minStrength: minStr,
-          horizon: tradingHorizonRef.current,
-          excludeSymbols: Array.from(new Set(openSymbols)),
-          leverage: Math.max(1, Math.min(50, Math.round(manualLeverageRef.current || 8))),
-          useTestnet: apiConnectionRef.current?.useTestnet === true,
-          force: opts.force === true,
-        }),
-      });
-      if (!resp.ok) return null;
-      const data = await resp.json();
+      let data: any = null;
+      let tf = scanTfs[0];
+      let best: any = null;
+
+      for (const candidateTf of scanTfs) {
+        const resp = await nativeApiFetch("/api/scanner/best-rebound", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            timeframe: candidateTf,
+            minStrength: minStr,
+            horizon: activeHorizon,
+            excludeSymbols: Array.from(new Set(openSymbols)),
+            leverage: Math.max(1, Math.min(50, Math.round(manualLeverageRef.current || 8))),
+            useTestnet: apiConnectionRef.current?.useTestnet === true,
+            force: opts.force === true,
+          }),
+        });
+        if (!resp.ok) continue;
+        const d = await resp.json();
+        if (!d?.success) continue;
+        if (!data) {
+          data = d;
+          tf = candidateTf;
+        }
+        const cand = d.bestConfirmed;
+        if (cand && cand.isStrongConfirmed && cand.strengthPct >= minStr && (cand.signal === "BUY" || cand.signal === "SELL")) {
+          if (!best || cand.strengthPct > best.strengthPct || (cand.strengthPct === best.strengthPct && (cand.decisionScore || 0) > (best.decisionScore || 0))) {
+            best = cand;
+            data = d;
+            tf = candidateTf;
+          }
+        } else if (!best && d.closestCandidate && (!data.closestCandidate || d.closestCandidate.strengthPct > data.closestCandidate.strengthPct)) {
+          data = d;
+          tf = candidateTf;
+        }
+      }
       if (!data?.success) return null;
 
       setLastFullScanStats({
@@ -7954,8 +7996,7 @@ export default function App() {
         at: now,
       });
 
-      const scanHorizon = classifyOpportunityHorizon(tf, undefined, tradingHorizonRef.current);
-      const best = data.bestConfirmed;
+      const scanHorizon = classifyOpportunityHorizon(tf, undefined, activeHorizon);
 
       if (best && best.isStrongConfirmed && best.strengthPct >= minStr && (best.signal === "BUY" || best.signal === "SELL")) {
         // Ensure newly discovered Binance coin is tracked live in the watchlist/WS stream
@@ -9862,8 +9903,10 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                     <option value="1h">{lang === "ar" ? "1 ساعة" : "1h"}</option>
                     <option value="2h">{lang === "ar" ? "2 ساعة" : "2h"}</option>
                     <option value="4h">{lang === "ar" ? "4 ساعات" : "4h"}</option>
+                    <option value="6h">{lang === "ar" ? "6 ساعات" : "6h"}</option>
                     <option value="1d">{lang === "ar" ? "يومي (1D)" : "1D (Daily)"}</option>
                     <option value="1w">{lang === "ar" ? "أسبوعي (1W)" : "1W (Weekly)"}</option>
+                    <option value="1M">{lang === "ar" ? "شهري (1M)" : "1M (Monthly)"}</option>
                   </select>
                   <button
                     type="button"

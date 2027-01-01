@@ -355,15 +355,16 @@ export function classifyOpportunityHorizon(
   _rsi?: number,
   fallback: TradingHorizon = 'SHORT_TERM'
 ): OpportunityHorizonInfo {
-  const tf = String(timeframe || '').trim().toLowerCase();
+  const rawTf = String(timeframe || '').trim();
+  const tf = rawTf.toLowerCase();
   let id: TradingHorizon = normalizeTradingHorizon(fallback);
 
-  if (tf === '1m' || tf === '3m' || tf === '5m' || tf === '15m' || tf === '30m') {
-    id = 'SHORT_TERM';
-  } else if (tf === '1h' || tf === '2h' || tf === '4h' || tf === '6h' || tf === '8h' || tf === '12h') {
-    id = 'MEDIUM_TERM';
-  } else if (tf === '1d' || tf === '3d' || tf === '1w' || tf === '1mo') {
+  if (rawTf === '1M' || tf === '1mo' || tf === '6h' || tf === '1d' || tf === '3d' || tf === '1w') {
     id = 'LONG_TERM';
+  } else if (tf === '1h' || tf === '2h' || tf === '4h' || tf === '8h' || tf === '12h') {
+    id = 'MEDIUM_TERM';
+  } else if (tf === '1m' || tf === '3m' || tf === '5m' || tf === '15m' || tf === '30m') {
+    id = 'SHORT_TERM';
   }
 
   const profile = HORIZON_PROFILES[id];

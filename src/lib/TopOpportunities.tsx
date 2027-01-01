@@ -75,9 +75,56 @@ export default function TopOpportunities({
   const [loading, setLoading] = useState<boolean>(true);
   const [lastUpdated, setLastUpdated] = useState<number>(0);
 
-  // Local horizon & timeframe state for complete scanning (Auto All, Short, Medium, Long)
-  const [activeHorizon, setActiveHorizon] = useState<string>('AUTO_ALL');
-  const currentTf = activeHorizon === 'LONG_TERM' ? '4h' : activeHorizon === 'MEDIUM_TERM' ? '1h' : activeHorizon === 'AUTO_ALL' ? '5m' : '5m';
+  const normalizeLocalHz = (h?: string): 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' => {
+    if (h === 'LONG_TERM') return 'LONG_TERM';
+    if (h === 'MEDIUM_TERM') return 'MEDIUM_TERM';
+    return 'SHORT_TERM';
+  };
+
+  // Sync directly with the user's selected global horizon (Short / Medium / Long)
+  const [activeHorizon, setActiveHorizon] = useState<string>(() => normalizeLocalHz(tradingHorizon));
+  useEffect(() => {
+    if (tradingHorizon) {
+      setActiveHorizon(normalizeLocalHz(tradingHorizon));
+    }
+  }, [tradingHorizon]);
+
+  const horizonTimeframesMap: Record<string, { tf: string; hz: string }[]> = {
+    SHORT_TERM: [
+      { tf: '5m', hz: 'SHORT_TERM' },
+      { tf: '15m', hz: 'SHORT_TERM' },
+      { tf: '30m', hz: 'SHORT_TERM' },
+    ],
+    MEDIUM_TERM: [
+      { tf: '1h', hz: 'MEDIUM_TERM' },
+      { tf: '2h', hz: 'MEDIUM_TERM' },
+      { tf: '4h', hz: 'MEDIUM_TERM' },
+    ],
+    LONG_TERM: [
+      { tf: '6h', hz: 'LONG_TERM' },
+      { tf: '1d', hz: 'LONG_TERM' },
+      { tf: '1w', hz: 'LONG_TERM' },
+      { tf: '1M', hz: 'LONG_TERM' },
+    ],
+    AUTO_ALL: [
+      { tf: '5m', hz: 'SHORT_TERM' },
+      { tf: '15m', hz: 'SHORT_TERM' },
+      { tf: '30m', hz: 'SHORT_TERM' },
+      { tf: '1h', hz: 'MEDIUM_TERM' },
+      { tf: '2h', hz: 'MEDIUM_TERM' },
+      { tf: '4h', hz: 'MEDIUM_TERM' },
+      { tf: '6h', hz: 'LONG_TERM' },
+      { tf: '1d', hz: 'LONG_TERM' },
+    ],
+  };
+  const currentTfsLabel =
+    activeHorizon === 'LONG_TERM'
+      ? '6h / 1d / 1w / 1M'
+      : activeHorizon === 'MEDIUM_TERM'
+        ? '1h / 2h / 4h'
+        : activeHorizon === 'AUTO_ALL'
+          ? '5m–1d'
+          : '5m / 15m / 30m';
 
   const isAr = lang === 'ar';
   const excludeKey = excludeSymbols.join('|');
@@ -85,14 +132,7 @@ export default function TopOpportunities({
   const fetchVerifiedOpportunities = useCallback(async (force = false) => {
     setLoading(true);
     try {
-      const targets =
-        activeHorizon === 'AUTO_ALL'
-          ? [
-              { tf: '5m', hz: 'SHORT_TERM' },
-              { tf: '15m', hz: 'SHORT_TERM' },
-              { tf: '1h', hz: 'MEDIUM_TERM' },
-            ]
-          : [{ tf: currentTf, hz: activeHorizon }];
+      const targets = horizonTimeframesMap[activeHorizon] || horizonTimeframesMap.SHORT_TERM;
 
       const displayFloor = Math.min(68, reboundMinStrength);
       const responses = await Promise.all(
@@ -168,7 +208,7 @@ export default function TopOpportunities({
       setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentTf, reboundMinStrength, activeHorizon, excludeKey]);
+  }, [reboundMinStrength, activeHorizon, excludeKey]);
 
   useEffect(() => {
     void fetchVerifiedOpportunities(false);
@@ -178,9 +218,9 @@ export default function TopOpportunities({
 
   const horizonLabels: Record<string, { ar: string; en: string; tf: string }> = {
     AUTO_ALL: { ar: 'تلقائي (الكل)', en: 'Auto (All)', tf: 'ALL' },
-    SHORT_TERM: { ar: 'قصير المدى', en: 'Short-Term', tf: '5m' },
-    MEDIUM_TERM: { ar: 'متوسط المدى', en: 'Medium-Term', tf: '1h' },
-    LONG_TERM: { ar: 'طويل المدى', en: 'Long-Term', tf: '4h' },
+    SHORT_TERM: { ar: 'قصير المدى', en: 'Short-Term', tf: '5m/15m/30m' },
+    MEDIUM_TERM: { ar: 'متوسط المدى', en: 'Medium-Term', tf: '1h/2h/4h' },
+    LONG_TERM: { ar: 'طويل المدى', en: 'Long-Term', tf: '6h/1d/1w/1M' },
   };
 
   return (
@@ -196,8 +236,8 @@ export default function TopOpportunities({
             </h2>
             <p className="text-xs text-slate-400 font-medium">
               {isAr
-                ? `المسح على ${activeHorizon === 'AUTO_ALL' ? 'فريمات 5m / 15m / 1h' : `فريم ${currentTf}`} • الحد الأدنى ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • تم فحص ${scannedTotal} عملة` : ''}`
-                : `${activeHorizon === 'AUTO_ALL' ? '5m / 15m / 1h frames' : `${currentTf} frame`} • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
+                ? `المسح على فريمات ${currentTfsLabel} • الحد الأدنى ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • تم فحص ${scannedTotal} عملة` : ''}`
+                : `Scanning ${currentTfsLabel} frames • Min ≥${reboundMinStrength}% • BTC: ${btcTrend}${scannedTotal ? ` • ${scannedTotal} scanned` : ''}`}
             </p>
           </div>
         </div>
@@ -247,8 +287,8 @@ export default function TopOpportunities({
           <p className="text-xs text-slate-400 max-w-2xl mx-auto leading-relaxed">
             {closest
               ? isAr
-                ? `الأقرب حالياً: ${closest.symbol} (${closest.timeframe || currentTf}) — ${closest.directionLabelAr} (${closest.strengthPct}%) • ${closest.verdictAr}`
-                : `Closest: ${closest.symbol} (${closest.timeframe || currentTf}) — ${closest.directionLabelEn} (${closest.strengthPct}%) • ${closest.verdictEn}`
+                ? `الأقرب حالياً: ${closest.symbol} (${closest.timeframe || currentTfsLabel}) — ${closest.directionLabelAr} (${closest.strengthPct}%) • ${closest.verdictAr}`
+                : `Closest: ${closest.symbol} (${closest.timeframe || currentTfsLabel}) — ${closest.directionLabelEn} (${closest.strengthPct}%) • ${closest.verdictEn}`
               : isAr
                 ? 'تم فحص السوق للارتدادات والاختراقات مع الاتجاه بنفس محرك المستشار الذكي.'
                 : 'Scanned for both rebounds and trend breakouts with the exact Smart Advisor engine.'}

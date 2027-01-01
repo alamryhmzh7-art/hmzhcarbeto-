@@ -4070,6 +4070,12 @@ STRICT RULES:
 
           for (const top of confirmedList) {
             if (alertsSentThisTick >= maxAlertsPerTick) break;
+            const liveTgCheck = getEffectiveTelegramConfig();
+            const liveHorizonNow = normalizeTradingHorizon(liveTgCheck?.tradingHorizon || autopilotSession?.tradingHorizon || horizon);
+            if (liveHorizonNow !== horizon) {
+              // User switched trading horizon mid-scan — abort stale alerts immediately
+              return;
+            }
             const normSym = formatFuturesSymbol(top.symbol);
             const oppKey = `opp:${normSym}:${top.direction}:${scanTf}`;
             if (
@@ -4283,10 +4289,7 @@ STRICT RULES:
             Number.isFinite(Number(body.reboundMinStrength))
               ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
               : (serverTelegramConfig?.reboundMinStrength ?? autopilotSession.reboundMinStrength ?? 78),
-          tradingHorizon:
-            typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()
-              ? body.tradingHorizon.trim()
-              : (serverTelegramConfig?.tradingHorizon ?? autopilotSession.tradingHorizon ?? 'SHORT_TERM'),
+          tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || autopilotSession.tradingHorizon || serverTelegramConfig?.tradingHorizon),
           lang: body.lang === 'en' ? 'en' : (serverTelegramConfig?.lang ?? 'ar'),
           updatedAt: Date.now(),
         };
@@ -4379,18 +4382,27 @@ STRICT RULES:
           Number.isFinite(Number(body.reboundMinStrength))
             ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
             : (currentEffective?.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78),
-        tradingHorizon:
+        tradingHorizon: normalizeTradingHorizon(
           typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()
             ? body.tradingHorizon.trim()
-            : (currentEffective?.tradingHorizon ?? autopilotSession?.tradingHorizon ?? 'SHORT_TERM'),
+            : (currentEffective?.tradingHorizon ?? autopilotSession?.tradingHorizon ?? 'SHORT_TERM')
+        ),
         lang: body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (currentEffective?.lang ?? 'ar')),
         updatedAt: Date.now(),
       };
+      const tgHorizonTfs = getTimeframesForHorizon(serverTelegramConfig.tradingHorizon);
+      if (!tgHorizonTfs.includes(resolveChartTimeframe(serverTelegramConfig.reboundTimeframe))) {
+        serverTelegramConfig.reboundTimeframe = tgHorizonTfs[0];
+      }
       saveEncryptedTelegramConfig(serverTelegramConfig);
 
       if (autopilotSession) {
         autopilotSession.telegramBotToken = nextToken;
         autopilotSession.telegramChatId = nextChatId;
+        if (typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()) {
+          autopilotSession.tradingHorizon = normalizeTradingHorizon(body.tradingHorizon);
+          autopilotSession.reboundTimeframe = serverTelegramConfig.reboundTimeframe;
+        }
         saveEncryptedAutopilotSession(autopilotSession);
       }
 
@@ -4423,6 +4435,8 @@ STRICT RULES:
       telegramSource: effectiveTg?.source || null,
       whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
+      tradingHorizon: normalizeTradingHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      opportunityTimeframes: getTimeframesForHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
       lastOpportunityRadarTickAt,
@@ -4475,6 +4489,8 @@ STRICT RULES:
       telegramSource: effectiveTg?.source || null,
       whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
+      tradingHorizon: normalizeTradingHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      opportunityTimeframes: getTimeframesForHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
       lastOpportunityRadarTickAt,
