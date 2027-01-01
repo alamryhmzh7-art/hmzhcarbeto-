@@ -16,6 +16,7 @@ import https from 'https';
 import net from 'net';
 import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap } from './src/engine/index.ts';
 import { resolveCoinIntentFromPrompt } from './src/utils/coinResolver.ts';
+import { renderCandlestickPng, CandlestickChartOptions } from './server/candlestickPng.ts';
 
 // Fix for Node.js 18+ undici fetch IPv6 timeouts
 dns.setDefaultResultOrder('ipv4first');
@@ -452,6 +453,7 @@ async function startServer() {
     isVolatilityWarning?: boolean;
     aiExplanationAr: string;
     aiExplanationEn: string;
+    chartSpec?: Omit<CandlestickChartOptions, 'candles'>;
   }
 
   interface ServerAutopilotSession {
@@ -860,9 +862,155 @@ async function startServer() {
     return { ok: false, error: lastErrMsg, status: lastStatus, usedPlainFallback, attempts };
   };
 
+  const sendTelegramPhotoWithRetry = async (
+    botToken: string,
+    chatId: string,
+    pngBuffer: Buffer,
+    caption: string,
+    parseMode?: 'HTML' | null
+  ): Promise<{ ok: boolean; error?: string; status?: number; usedPlainFallback?: boolean; attempts: number; sentTextSeparately?: boolean }> => {
+    const cleanToken = sanitizeTelegramCredential(botToken);
+    const cleanChatId = sanitizeTelegramCredential(chatId);
+    const url = `https://api.telegram.org/bot${encodeURIComponent(cleanToken)}/sendPhoto`;
+    const backoffDelaysMs = [1500, 3000];
+    const captionTooLong = caption.length > 1000;
+    const effectiveCaption = captionTooLong ? caption.slice(0, 990) + '...' : caption;
+    let currentParseMode: 'HTML' | null = captionTooLong ? null : (parseMode || null);
+    let usedPlainFallback = false;
+    let lastErrMsg = 'Telegram sendPhoto failed';
+    let lastStatus: number | undefined;
+    let attempts = 0;
+
+    const sendOnce = async (mode: 'HTML' | null): Promise<Response> => {
+      const form = new FormData();
+      form.append('chat_id', cleanChatId);
+      form.append('caption', effectiveCaption);
+      if (mode) form.append('parse_mode', mode);
+      form.append('photo', new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }), 'candles.png');
+      return fetch(url, {
+        method: 'POST',
+        body: form,
+        signal: AbortSignal.timeout(18000),
+      });
+    };
+
+    for (let retryIdx = 0; retryIdx <= backoffDelaysMs.length; retryIdx++) {
+      attempts += 1;
+      try {
+        const resp = await sendOnce(currentParseMode);
+        lastStatus = resp.status;
+        const data: any = await resp.json().catch(() => ({}));
+        if (resp.ok && data?.ok) {
+          if (captionTooLong) {
+            await sendTelegramRequestWithRetry(cleanToken, cleanChatId, caption, parseMode);
+          }
+          return { ok: true, status: resp.status, usedPlainFallback, attempts, sentTextSeparately: captionTooLong };
+        }
+        const apiDesc = String(data?.description || `HTTP ${resp.status}`);
+        lastErrMsg = apiDesc;
+        if (
+          resp.status === 400 &&
+          currentParseMode !== null &&
+          /parse entities|unsupported start tag|unexpected end tag|can't find end tag|entity|parse_mode|html/i.test(apiDesc)
+        ) {
+          console.warn(`[Telegram Photo] HTTP 400 HTML parse error (${apiDesc}); retrying without parse_mode.`);
+          currentParseMode = null;
+          usedPlainFallback = true;
+          attempts += 1;
+          const plainResp = await sendOnce(null);
+          lastStatus = plainResp.status;
+          const plainData: any = await plainResp.json().catch(() => ({}));
+          if (plainResp.ok && plainData?.ok) {
+            return { ok: true, status: plainResp.status, usedPlainFallback: true, attempts };
+          }
+          lastErrMsg = String(plainData?.description || `HTTP ${plainResp.status}`);
+          return { ok: false, error: lastErrMsg, status: plainResp.status, usedPlainFallback: true, attempts };
+        }
+        if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
+          return { ok: false, error: lastErrMsg, status: resp.status, usedPlainFallback, attempts };
+        }
+        if (retryIdx < backoffDelaysMs.length) {
+          const retryAfterSec = Number(data?.parameters?.retry_after);
+          const waitMs = resp.status === 429 && Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(10000, retryAfterSec * 1000)
+            : backoffDelaysMs[retryIdx];
+          await new Promise((resolve) => setTimeout(resolve, waitMs));
+        }
+      } catch (err: any) {
+        const realCause = err?.cause?.code || err?.name || err?.message || 'Unknown error';
+        lastErrMsg = String(realCause);
+        console.warn(`[Telegram Photo] Attempt ${attempts} exception:`, realCause);
+        if (retryIdx < backoffDelaysMs.length) {
+          await new Promise((resolve) => setTimeout(resolve, backoffDelaysMs[retryIdx]));
+        }
+      }
+    }
+    return { ok: false, error: lastErrMsg, status: lastStatus, usedPlainFallback, attempts };
+  };
+
+  type SupportedScanTimeframe = '5m' | '15m' | '30m' | '1h' | '2h' | '4h' | '6h' | '1d' | '1w' | '1M';
+
+  const getTimeframesForHorizon = (horizon?: string | null): SupportedScanTimeframe[] => {
+    const h = normalizeTradingHorizon(horizon);
+    if (h === 'LONG_TERM') return ['6h', '1d', '1w', '1M'];
+    if (h === 'MEDIUM_TERM') return ['1h', '2h', '4h'];
+    return ['5m', '15m', '30m'];
+  };
+
+  const resolveChartTimeframe = (rawTf?: string): SupportedScanTimeframe => {
+    const raw = String(rawTf || '').trim();
+    if (raw === '1M') return '1M';
+    const clean = raw.toLowerCase();
+    if (clean === '1w') return '1w';
+    if (clean === '1d') return '1d';
+    if (clean === '6h') return '6h';
+    if (clean === '4h') return '4h';
+    if (clean === '2h') return '2h';
+    if (clean === '1h') return '1h';
+    if (clean === '30m') return '30m';
+    if (clean === '15m') return '15m';
+    return '5m';
+  };
+
+  const buildChartPngForSpec = async (
+    spec?: Omit<CandlestickChartOptions, 'candles'>
+  ): Promise<Buffer | null> => {
+    if (!spec?.symbol) return null;
+    try {
+      const cleanSym = formatFuturesSymbol(spec.symbol);
+      if (!cleanSym || !cleanSym.endsWith('USDT') || cleanSym.length <= 4) return null;
+      const tf = resolveChartTimeframe(spec.timeframe);
+      const bars = await fetchAdvisorBars(cleanSym, tf, 42, autopilotSession?.useTestnet === true);
+      if (!Array.isArray(bars) || bars.length < 5) return null;
+      const candles = bars.map((b) => ({
+        open: Number(b.open ?? b.price),
+        high: Number(b.high ?? b.price),
+        low: Number(b.low ?? b.price),
+        close: Number(b.price),
+        volume: Number(b.volume) || 0,
+      })).filter((c) => c.close > 0 && c.high > 0 && c.low > 0);
+      if (candles.length < 5) return null;
+      return renderCandlestickPng({
+        ...spec,
+        symbol: spec.symbol.includes('/') ? spec.symbol : `${cleanSym.slice(0, -4)}/USDT`,
+        timeframe: tf,
+        candles,
+      });
+    } catch (err: any) {
+      const realCause = err?.cause?.code || err?.name || err?.message || 'chart render error';
+      console.warn('[Telegram Chart] Could not render candlestick PNG:', realCause);
+      return null;
+    }
+  };
+
   const dispatchServerTelegramMessage = async (
     text: string,
-    opts?: { parseMode?: 'HTML' | null; dedupKey?: string; cooldownMs?: number }
+    opts?: {
+      parseMode?: 'HTML' | null;
+      dedupKey?: string;
+      cooldownMs?: number;
+      chartSpec?: Omit<CandlestickChartOptions, 'candles'>;
+    }
   ): Promise<boolean> => {
     const effective = getEffectiveTelegramConfig();
     if (!effective || !text) return false;
@@ -896,7 +1044,16 @@ async function startServer() {
     telegramInFlightKeys.add(textDedupKey);
 
     try {
-      const result = await sendTelegramRequestWithRetry(tgToken, tgChatId, text, opts?.parseMode);
+      let result: { ok: boolean; error?: string } | null = null;
+      if (opts?.chartSpec) {
+        const pngBuf = await buildChartPngForSpec(opts.chartSpec);
+        if (pngBuf) {
+          result = await sendTelegramPhotoWithRetry(tgToken, tgChatId, pngBuf, text, opts?.parseMode);
+        }
+      }
+      if (!result || !result.ok) {
+        result = await sendTelegramRequestWithRetry(tgToken, tgChatId, text, opts?.parseMode);
+      }
       if (result.ok) {
         const sentTs = Date.now();
         lastTelegramSentAt = sentTs;
@@ -1670,8 +1827,9 @@ async function startServer() {
         dedupKey = `err:${normSym}`;
         cooldownMs = 180000;
       } else if (evt.id.startsWith('srv-opp-')) {
-        // Group opportunity alerts per symbol so repeated scans never spam
-        dedupKey = `opp:${normSym}:${evt.id.includes('-BEARISH') ? 'BEARISH' : evt.id.includes('-BULLISH') ? 'BULLISH' : 'ANY'}`;
+        // Group opportunity alerts per symbol + direction + timeframe so each timeframe can alert cleanly without spam
+        const evtTf = evt.chartSpec?.timeframe || 'ANY';
+        dedupKey = `opp:${normSym}:${evt.id.includes('-BEARISH') ? 'BEARISH' : evt.id.includes('-BULLISH') ? 'BULLISH' : 'ANY'}:${evtTf}`;
         cooldownMs = 900000;
       } else if (evt.id.startsWith('srv-exit-') || evt.id.startsWith('srv-close-')) {
         dedupKey = `exit:${normSym}:${evt.profit ?? ''}`;
@@ -1683,7 +1841,12 @@ async function startServer() {
         dedupKey = `open:${evt.id}`;
         cooldownMs = 300000;
       }
-      void dispatchServerTelegramMessage(msgText, { parseMode: null, dedupKey, cooldownMs });
+      void dispatchServerTelegramMessage(msgText, {
+        parseMode: null,
+        dedupKey,
+        cooldownMs,
+        chartSpec: evt.chartSpec,
+      });
     }
   };
 
@@ -1692,21 +1855,32 @@ async function startServer() {
   let lastOpportunityRadarTickAt: number | null = null;
   let autopilotTickStuckRecoveredCount = 0;
 
+  const formatHorizonLabel = (horizon?: string | null, lang: 'ar' | 'en' = 'ar'): string => {
+    const h = normalizeTradingHorizon(horizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+    if (lang === 'en') {
+      return h === 'LONG_TERM' ? 'Long-Term' : h === 'MEDIUM_TERM' ? 'Medium-Term' : 'Short-Term';
+    }
+    return h === 'LONG_TERM' ? 'طويل المدى' : h === 'MEDIUM_TERM' ? 'متوسط المدى' : 'قصير المدى';
+  };
+
   const formatReboundOpportunityText = (
     top: ReboundScanCandidate,
-    opts: { timeframe: string; btcTrend: string; scannedTotal?: number; lang: 'ar' | 'en'; mode: 'OPPORTUNITY' | 'OPENED'; leverage?: number }
+    opts: { timeframe: string; btcTrend: string; scannedTotal?: number; lang: 'ar' | 'en'; mode: 'OPPORTUNITY' | 'OPENED'; leverage?: number; horizon?: string }
   ): string => {
     const isBuy = top.signal === 'BUY' || top.direction === 'BULLISH';
     const dirTagAr = isBuy ? 'شراء صعودي (LONG 📈)' : 'بيع هبوطي (SHORT 📉)';
     const dirTagEn = isBuy ? 'BUY / LONG 📈' : 'SELL / SHORT 📉';
     const scanMetaAr = opts.scannedTotal ? ` • فحص ${opts.scannedTotal} عملة` : '';
     const scanMetaEn = opts.scannedTotal ? ` • Scanned ${opts.scannedTotal}` : '';
+    const horizonAr = formatHorizonLabel(opts.horizon, 'ar');
+    const horizonEn = formatHorizonLabel(opts.horizon, 'en');
     if (opts.lang === 'en') {
       const header = opts.mode === 'OPENED'
         ? `🎯 [24/7 Trade Opened • Confirmed Rebound ${top.strengthPct}%] ${top.symbol} (${dirTagEn}${opts.leverage ? ` • ${opts.leverage}x` : ''})`
         : `🔎 [24/7 Opportunity Radar • ${opts.timeframe}${scanMetaEn}] ${top.symbol} (${dirTagEn})`;
       return (
         `${header}\n` +
+        `⏳ Horizon: ${horizonEn} (${opts.timeframe})\n` +
         `🛡️ Rebound Strength: ${top.strengthPct}%\n` +
         `📌 Rebound Type: ${top.directionLabelEn}\n` +
         `📖 Explanation: ${top.verdictEn}\n` +
@@ -1720,6 +1894,7 @@ async function startServer() {
       : `🔎 [رادار الفرص 24/7 • ${opts.timeframe}${scanMetaAr}] ${top.symbol} (${dirTagAr})`;
     return (
       `${header}\n` +
+      `⏳ المدى: ${horizonAr} (${opts.timeframe})\n` +
       `🛡️ نسبة الارتداد: ${top.strengthPct}%\n` +
       `📌 نوع الارتداد: ${top.directionLabelAr}\n` +
       `📖 الشرح والتحليل: ${top.verdictAr}\n` +
@@ -1913,11 +2088,18 @@ async function startServer() {
     persistAdvisorReviews();
   };
 
-  const resolveCanonicalReboundTf = (tf?: string): '5m' | '15m' | '1h' | '4h' => {
-    const clean = String(tf || '5m').toLowerCase().trim();
-    if (clean === '4h' || clean === '1d' || clean === '1w') return '4h';
-    if (clean === '1h' || clean === '2h') return '1h';
-    if (clean === '15m' || clean === '30m') return '15m';
+  const resolveCanonicalReboundTf = (tf?: string): SupportedScanTimeframe => {
+    const raw = String(tf || '5m').trim();
+    if (raw === '1M') return '1M';
+    const clean = raw.toLowerCase();
+    if (clean === '1w') return '1w';
+    if (clean === '1d') return '1d';
+    if (clean === '6h') return '6h';
+    if (clean === '4h') return '4h';
+    if (clean === '2h') return '2h';
+    if (clean === '1h') return '1h';
+    if (clean === '30m') return '30m';
+    if (clean === '15m') return '15m';
     return '5m';
   };
 
@@ -1956,7 +2138,7 @@ async function startServer() {
 
   const fetchAdvisorBars = async (
     cleanSym: string,
-    tf: '5m' | '15m' | '1h' | '4h',
+    tf: SupportedScanTimeframe,
     limit: number,
     isTestnet: boolean
   ): Promise<EngineKlineBar[]> => {
@@ -1967,8 +2149,18 @@ async function startServer() {
         : tf === '15m'
           ? autopilotState.klinesCache
           : autopilotState.klines1hCache;
-    const cacheKey = tf === '4h' ? `${cleanSym}__4h` : cleanSym;
-    const ttl = tf === '5m' ? 15000 : tf === '15m' ? 45000 : tf === '4h' ? 300000 : 180000;
+    const cacheKey = (tf === '5m' || tf === '15m' || tf === '1h') ? cleanSym : `${cleanSym}__${tf}`;
+    const ttl =
+      tf === '5m' ? 20000
+        : tf === '15m' ? 45000
+          : tf === '30m' ? 90000
+            : tf === '1h' ? 180000
+              : tf === '2h' ? 240000
+                : tf === '4h' ? 300000
+                  : tf === '6h' ? 420000
+                    : tf === '1d' ? 900000
+                      : tf === '1w' ? 1800000
+                        : 3600000;
     const cached = cacheBucket[cacheKey];
     if (cached && now - cached.fetchedAt < ttl && cached.data.length > 0) {
       return cached.data;
@@ -1979,7 +2171,7 @@ async function startServer() {
       if (!getBinanceBlockUntil('futures', isTestnet)) {
         const resp = await binanceFetch(
           'futures',
-          `${baseFuturesUrl}/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${tf}&limit=${limit}`,
+          `${baseFuturesUrl}/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(tf)}&limit=${limit}`,
           undefined,
           { isTestnet }
         );
@@ -2006,7 +2198,7 @@ async function startServer() {
         const rawM: any = await mirrorResp.json().catch(() => []);
         const bars = parseAdvisorBars(rawM);
         if (bars.length > 0) {
-          cacheBucket[cleanSym] = { data: bars, fetchedAt: now };
+          cacheBucket[cacheKey] = { data: bars, fetchedAt: now };
           return bars;
         }
       }
@@ -2070,8 +2262,9 @@ async function startServer() {
     isTestnet?: boolean;
     force?: boolean;
   } = {}) => {
-    const allowedTf = new Set(['1m', '5m', '15m', '30m', '1h', '2h', '4h']);
-    const timeframe = allowedTf.has(String(opts.timeframe || '5m')) ? String(opts.timeframe || '5m') : '5m';
+    const allowedTf = new Set(['5m', '15m', '30m', '1h', '2h', '4h', '6h', '1d', '1w', '1M']);
+    const rawTf = String(opts.timeframe || '5m').trim();
+    const timeframe = allowedTf.has(rawTf) ? rawTf : resolveCanonicalReboundTf(rawTf);
     const minStrength = Math.max(68, Math.min(98, Number(opts.minStrength) || 75));
     const horizon = normalizeTradingHorizon(opts.horizon);
     const sideBias = opts.sideBias || 'NEUTRAL';
@@ -2231,7 +2424,7 @@ async function startServer() {
             ]);
             const effective15m = advisorTf === '15m' ? histTf : hist15m;
             const effective1h = advisorTf === '1h' ? histTf : hist1h;
-            const effectivePrimary = histTf.length >= 8 ? histTf : effective15m;
+            const effectivePrimary = histTf.length >= 6 ? histTf : effective15m;
             if (effectivePrimary.length < 6) return null;
 
             const preInputs: EngineInputs = {
@@ -3141,6 +3334,9 @@ STRICT RULES:
                   ? 'جني ربح'
                   : 'وقف خسارة سريع';
             const signedProfitStr = `${netRealizedPnl >= 0 ? '+' : ''}${netRealizedPnl.toFixed(2)}`;
+            const exitHorizonAr = formatHorizonLabel(hProfile.id, 'ar');
+            const exitHorizonEn = formatHorizonLabel(hProfile.id, 'en');
+            const exitTf = sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m');
             pushAutopilotEvent({
               id: `srv-exit-${Date.now()}-${pos.rawSymbol}`,
               symbol: pos.symbol,
@@ -3149,8 +3345,15 @@ STRICT RULES:
               milestonePercentage: parseFloat(netRoePct.toFixed(1)),
               isMilestone: netRealizedPnl > 0,
               isVolatilityWarning: netRealizedPnl < 0,
-              aiExplanationAr: `🤖 [تداول خلفي 24/7] تم إغلاق صفقة ${pos.symbol} (${exitReasonAr}: ${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% | الصافي: ${signedProfitStr} USDT).`,
-              aiExplanationEn: `🤖 [24/7 Background Autopilot] Auto-closed ${pos.symbol} (${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% ROE | Net: ${signedProfitStr} USDT).`
+              aiExplanationAr: `🤖 [تداول خلفي 24/7] تم إغلاق صفقة ${pos.symbol} (${exitReasonAr}: ${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% | الصافي: ${signedProfitStr} USDT)\n⏳ المدى: ${exitHorizonAr}`,
+              aiExplanationEn: `🤖 [24/7 Background Autopilot] Auto-closed ${pos.symbol} (${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% ROE | Net: ${signedProfitStr} USDT)\n⏳ Horizon: ${exitHorizonEn}`,
+              chartSpec: {
+                symbol: pos.symbol,
+                timeframe: exitTf,
+                horizon: hProfile.id,
+                direction: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
+                entryPrice: pos.markPrice,
+              },
             });
           }
         }
@@ -3307,9 +3510,12 @@ STRICT RULES:
       let bestLimits: { decimals: number; priceDecimals: number; minNotional: number } = { decimals: 1, priceDecimals: 2, minNotional: 5 };
       let bestReboundStrength = 0;
       let bestReboundCandidate: ReboundScanCandidate | null = null;
+      const horizonTimeframes = getTimeframesForHorizon(hProfile.id);
+      let bestReboundTimeframe: SupportedScanTimeframe = horizonTimeframes[0];
 
-      let lastHuntDiag: { scannedTotal: number; closestSymbol?: string; closestPct?: number; closestVerdictAr?: string; closestVerdictEn?: string; minStr: number } | null = null;
-      // Full-Binance Strong Confirmed Rebound Hunter (up to 98%): prioritizes #1 verified rebound across ALL liquid USDT Futures
+      let lastHuntDiag: { scannedTotal: number; closestSymbol?: string; closestPct?: number; closestVerdictAr?: string; closestVerdictEn?: string; minStr: number; scannedTfs?: string[] } | null = null;
+      // Full-Binance Strong Confirmed Rebound Hunter: scans ALL timeframes belonging to the active Trading Horizon
+      // (SHORT: 5m/15m/30m, MEDIUM: 1h/2h/4h, LONG: 6h/1d/1w/1M) and picks the #1 verified setup.
       if (sess.algoAutoSearchPair && sess.fullBinanceReboundScan !== false) {
         try {
           const minHuntStr = Math.max(68, Math.min(95, Number(sess.reboundMinStrength) || 78));
@@ -3319,27 +3525,62 @@ STRICT RULES:
             ...Object.keys(autopilotState.lastLossTime).filter((s) => nowMs - (autopilotState.lastLossTime[s] || 0) < 1800000),
             ...Object.keys(autopilotState.advisorRejectCooldown).filter((s) => nowMs - (autopilotState.advisorRejectCooldown[s] || 0) < 300000),
           ];
-          const hunt = await scanAllBinanceForBestRebound({
-            timeframe: sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m'),
-            minStrength: minHuntStr,
-            horizon: hProfile.id,
-            sideBias: sess.sideBias,
-            excludeSymbols: excludedList,
-            leverage: effectiveManualLev,
-            isTestnet,
-          });
+
+          let bestHuntOverall: { candidate: ReboundScanCandidate; tf: SupportedScanTimeframe; scannedTotal: number } | null = null;
+          let closestOverall: { candidate: ReboundScanCandidate; tf: SupportedScanTimeframe; scannedTotal: number } | null = null;
+          let totalScannedRef = 0;
+
+          for (const scanTf of horizonTimeframes) {
+            try {
+              const hunt = await scanAllBinanceForBestRebound({
+                timeframe: scanTf,
+                minStrength: minHuntStr,
+                horizon: hProfile.id,
+                sideBias: sess.sideBias,
+                excludeSymbols: excludedList,
+                leverage: effectiveManualLev,
+                isTestnet,
+              });
+              totalScannedRef = Math.max(totalScannedRef, hunt.scannedTotal || 0);
+              if (hunt.bestConfirmed && hunt.bestConfirmed.isStrongConfirmed) {
+                if (
+                  !bestHuntOverall ||
+                  hunt.bestConfirmed.strengthPct > bestHuntOverall.candidate.strengthPct ||
+                  (hunt.bestConfirmed.strengthPct === bestHuntOverall.candidate.strengthPct &&
+                    hunt.bestConfirmed.decisionScore > bestHuntOverall.candidate.decisionScore)
+                ) {
+                  bestHuntOverall = { candidate: hunt.bestConfirmed, tf: scanTf, scannedTotal: hunt.scannedTotal || 0 };
+                }
+              }
+              if (hunt.closestCandidate) {
+                if (
+                  !closestOverall ||
+                  hunt.closestCandidate.strengthPct > closestOverall.candidate.strengthPct
+                ) {
+                  closestOverall = { candidate: hunt.closestCandidate, tf: scanTf, scannedTotal: hunt.scannedTotal || 0 };
+                }
+              }
+            } catch {
+              // continue scanning remaining timeframes
+            }
+          }
+
           lastHuntDiag = {
-            scannedTotal: hunt.scannedTotal || 0,
-            closestSymbol: hunt.closestCandidate?.symbol,
-            closestPct: hunt.closestCandidate?.strengthPct,
-            closestVerdictAr: hunt.closestCandidate?.verdictAr,
-            closestVerdictEn: hunt.closestCandidate?.verdictEn,
+            scannedTotal: totalScannedRef,
+            closestSymbol: closestOverall?.candidate.symbol,
+            closestPct: closestOverall?.candidate.strengthPct,
+            closestVerdictAr: closestOverall?.candidate.verdictAr,
+            closestVerdictEn: closestOverall?.candidate.verdictEn,
             minStr: minHuntStr,
+            scannedTfs: horizonTimeframes,
           };
-          // Keep the Smart Advisor Gate monitor visibly alive with the latest verified or filtered scan check
-          const monitorCand = hunt.bestConfirmed || hunt.closestCandidate;
-          if (monitorCand && monitorCand.symbol) {
-            const monKey = `MON_${formatFuturesSymbol(monitorCand.symbol)}`;
+
+          // Keep the Smart Advisor Gate monitor visibly alive with the strongest setup across horizon timeframes
+          const monitorEntry = bestHuntOverall || closestOverall;
+          if (monitorEntry && monitorEntry.candidate.symbol) {
+            const monitorCand = monitorEntry.candidate;
+            const monTf = monitorEntry.tf;
+            const monKey = `MON_${formatFuturesSymbol(monitorCand.symbol)}_${monTf}`;
             if (nowMs - (autopilotState.lastErrorToastAt[monKey] || 0) > 120000) {
               autopilotState.lastErrorToastAt[monKey] = nowMs;
               const monApproved = Boolean(monitorCand.isStrongConfirmed && monitorCand.strengthPct >= minHuntStr);
@@ -3361,16 +3602,17 @@ STRICT RULES:
                 rsi5m: monitorCand.rsi15m || 50,
                 btcTrend,
                 reasonAr: monApproved
-                  ? `✅ [مراقب المستشار — ${sess.reboundTimeframe || '5m'}] ${monitorCand.directionLabelAr} (${monitorCand.strengthPct}% ≥ ${minHuntStr}%) | فوليوم ${monitorCand.volRatio}x — ${monitorCand.adviceAr}`
-                  : `🛡️ [مراقب المستشار — ${sess.reboundTimeframe || '5m'}] لا يوجد ارتداد مؤكد (الأقرب ${monitorCand.symbol}: ${monitorCand.strengthPct}% < ${minHuntStr}% أو فخ كاذب) — تم الانتظار لحماية الرصيد.`,
+                  ? `✅ [مراقب المستشار — ${monTf}] ${monitorCand.directionLabelAr} (${monitorCand.strengthPct}% ≥ ${minHuntStr}%) | فوليوم ${monitorCand.volRatio}x — ${monitorCand.adviceAr}`
+                  : `🛡️ [مراقب المستشار — ${horizonTimeframes.join('/')}] لا يوجد ارتداد مؤكد (الأقرب ${monitorCand.symbol} على ${monTf}: ${monitorCand.strengthPct}% < ${minHuntStr}%) — تم الانتظار لحماية الرصيد.`,
                 reasonEn: monApproved
-                  ? `✅ [Advisor Monitor — ${sess.reboundTimeframe || '5m'}] ${monitorCand.directionLabelEn} (${monitorCand.strengthPct}% ≥ ${minHuntStr}%) | Vol ${monitorCand.volRatio}x`
-                  : `🛡️ [Advisor Monitor — ${sess.reboundTimeframe || '5m'}] Filtered ${monitorCand.symbol} (${monitorCand.strengthPct}% < ${minHuntStr}% or fakeout) — waiting safely.`,
+                  ? `✅ [Advisor Monitor — ${monTf}] ${monitorCand.directionLabelEn} (${monitorCand.strengthPct}% ≥ ${minHuntStr}%) | Vol ${monitorCand.volRatio}x`
+                  : `🛡️ [Advisor Monitor — ${horizonTimeframes.join('/')}] Closest ${monitorCand.symbol} (${monTf}): ${monitorCand.strengthPct}% < ${minHuntStr}% — waiting safely.`,
               });
             }
           }
-          if (hunt.bestConfirmed && hunt.bestConfirmed.isStrongConfirmed) {
-            const top = hunt.bestConfirmed;
+
+          if (bestHuntOverall && bestHuntOverall.candidate.isStrongConfirmed) {
+            const top = bestHuntOverall.candidate;
             const cleanTop = formatFuturesSymbol(top.symbol);
             const topLimits = await getFuturesSymbolLimits(baseUrl, isTestnet, cleanTop, top.price);
             const canSize = margin * maxLevCap >= topLimits.minNotional * 1.02;
@@ -3384,6 +3626,7 @@ STRICT RULES:
               bestLimits = topLimits;
               bestReboundStrength = top.strengthPct;
               bestReboundCandidate = top;
+              bestReboundTimeframe = bestHuntOverall.tf;
               bestDecision = {
                 action: top.signal,
                 score: Math.max(top.strengthPct, top.decisionScore),
@@ -3392,8 +3635,8 @@ STRICT RULES:
                 takeProfitRef: top.plan.tp2,
                 stopLossRef: top.plan.stopLoss,
                 reasons: [top.verdictAr],
-                aiCommentaryAr: `${top.directionLabelAr} (${top.strengthPct}%) — ${top.adviceAr}`,
-                aiCommentaryEn: `${top.directionLabelEn} (${top.strengthPct}%) — ${top.adviceEn}`,
+                aiCommentaryAr: `${top.directionLabelAr} (${top.strengthPct}% • ${bestHuntOverall.tf}) — ${top.adviceAr}`,
+                aiCommentaryEn: `${top.directionLabelEn} (${top.strengthPct}% • ${bestHuntOverall.tf}) — ${top.adviceEn}`,
               } as ReturnType<typeof evaluateTradeDecision>;
             }
           }
@@ -3618,7 +3861,7 @@ STRICT RULES:
         tradingHorizon: hProfile.id,
         confirmedReboundStrength: bestReboundStrength > 0 ? bestReboundStrength : undefined,
         minReboundStrength: minEnforcedStrength,
-        reboundTimeframe: sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m'),
+        reboundTimeframe: bestReboundTimeframe,
       });
 
       if (!advisorVerdict.approved) {
@@ -3713,7 +3956,9 @@ STRICT RULES:
           }
         } catch { /* server loop still enforces -12% SL */ }
 
-        const openTf = sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m');
+        const openTf = bestReboundTimeframe;
+        const openHorizonAr = formatHorizonLabel(hProfile.id, 'ar');
+        const openHorizonEn = formatHorizonLabel(hProfile.id, 'en');
         pushAutopilotEvent({
           id: `srv-open-${orderData.orderId}-${Date.now()}`,
           symbol: bestPairSym,
@@ -3726,8 +3971,9 @@ STRICT RULES:
                 lang: 'ar',
                 mode: 'OPENED',
                 leverage: currentLev,
+                horizon: hProfile.id,
               })
-            : `🤖 [تداول خلفي آمن 24/7] تم فتح صفقة ${tradeSide === 'LONG' ? 'شراء 📈' : 'بيع 📉'} لزوج ${bestPairSym} بتوافق BTC والـ 1H والـ 5M (تقييم ${bestDecision.score} | رافعة ${currentLev}x | وقف -${hRisk.stopLossRoe}% | هدف +${hRisk.tp2Roe}%).`,
+            : `🤖 [تداول خلفي آمن 24/7] تم فتح صفقة ${tradeSide === 'LONG' ? 'شراء 📈' : 'بيع 📉'} لزوج ${bestPairSym} بتوافق BTC والـ 1H والـ 5M (تقييم ${bestDecision.score} | رافعة ${currentLev}x | وقف -${hRisk.stopLossRoe}% | هدف +${hRisk.tp2Roe}%)\n⏳ المدى: ${openHorizonAr} (${openTf})`,
           aiExplanationEn: bestReboundCandidate
             ? formatReboundOpportunityText(bestReboundCandidate, {
                 timeframe: openTf,
@@ -3736,8 +3982,22 @@ STRICT RULES:
                 lang: 'en',
                 mode: 'OPENED',
                 leverage: currentLev,
+                horizon: hProfile.id,
               })
-            : `🤖 [24/7 Safe Autopilot] Opened ${tradeSide} on ${bestPairSym} aligned with BTC+1H+5M (Score ${bestDecision.score} | ${currentLev}x | -${hRisk.stopLossRoe}% SL | +${hRisk.tp2Roe}% TP).`
+            : `🤖 [24/7 Safe Autopilot] Opened ${tradeSide} on ${bestPairSym} aligned with BTC+1H+5M (Score ${bestDecision.score} | ${currentLev}x | -${hRisk.stopLossRoe}% SL | +${hRisk.tp2Roe}% TP)\n⏳ Horizon: ${openHorizonEn} (${openTf})`,
+          chartSpec: {
+            symbol: bestPairSym,
+            timeframe: openTf,
+            horizon: hProfile.id,
+            direction: tradeSide,
+            strengthPct: bestReboundCandidate?.strengthPct,
+            entryPrice: bestPrice,
+            tp1: bestReboundCandidate?.plan?.tp1,
+            tp2: bestReboundCandidate?.plan?.tp2,
+            stopLoss: bestReboundCandidate?.plan?.stopLoss,
+            support: bestReboundCandidate?.support,
+            resistance: bestReboundCandidate?.resistance,
+          },
         });
       } else {
         const lastWarn = autopilotState.lastErrorToastAt[cleanTarget] || 0;
@@ -3782,60 +4042,89 @@ STRICT RULES:
     opportunityRadarStartedAt = Date.now();
     lastOpportunityRadarTickAt = opportunityRadarStartedAt;
     try {
-      const tf = effectiveTg.reboundTimeframe || autopilotSession?.reboundTimeframe || '5m';
-      const minStr = Math.max(68, Math.min(95, Number(effectiveTg.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78)));
       const horizon = normalizeTradingHorizon(effectiveTg.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const horizonTfs = getTimeframesForHorizon(horizon);
+      const minStr = Math.max(68, Math.min(95, Number(effectiveTg.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78)));
       const isTestnet = autopilotSession?.useTestnet === true;
       const lev = Math.max(1, Math.min(50, Number(autopilotSession?.leverage) || 8));
 
-      const hunt = await scanAllBinanceForBestRebound({
-        timeframe: tf,
-        minStrength: minStr,
-        horizon,
-        sideBias: autopilotSession?.sideBias,
-        leverage: lev,
-        isTestnet,
-      });
+      let alertsSentThisTick = 0;
+      const maxAlertsPerTick = 3;
 
-      const top = hunt.bestConfirmed;
-      if (!top || !top.isStrongConfirmed || top.strengthPct < minStr || (top.signal !== 'BUY' && top.signal !== 'SELL')) {
-        return;
+      for (const scanTf of horizonTfs) {
+        if (alertsSentThisTick >= maxAlertsPerTick) break;
+        try {
+          const hunt = await scanAllBinanceForBestRebound({
+            timeframe: scanTf,
+            minStrength: minStr,
+            horizon,
+            sideBias: autopilotSession?.sideBias,
+            leverage: lev,
+            isTestnet,
+          });
+
+          const confirmedList = (hunt.topConfirmed && hunt.topConfirmed.length > 0
+            ? hunt.topConfirmed
+            : (hunt.bestConfirmed ? [hunt.bestConfirmed] : [])
+          ).filter((c) => c && c.isStrongConfirmed && c.strengthPct >= minStr && (c.signal === 'BUY' || c.signal === 'SELL'));
+
+          for (const top of confirmedList) {
+            if (alertsSentThisTick >= maxAlertsPerTick) break;
+            const normSym = formatFuturesSymbol(top.symbol);
+            const oppKey = `opp:${normSym}:${top.direction}:${scanTf}`;
+            if (
+              telegramInFlightKeys.has(oppKey) ||
+              Date.now() - (telegramAlertCooldownMap[oppKey] || 0) < 900000
+            ) {
+              continue;
+            }
+
+            const msgAr = formatReboundOpportunityText(top, {
+              timeframe: scanTf,
+              btcTrend: hunt.btcTrend,
+              scannedTotal: hunt.scannedTotal,
+              lang: 'ar',
+              mode: 'OPPORTUNITY',
+              horizon,
+            });
+            const msgEn = formatReboundOpportunityText(top, {
+              timeframe: scanTf,
+              btcTrend: hunt.btcTrend,
+              scannedTotal: hunt.scannedTotal,
+              lang: 'en',
+              mode: 'OPPORTUNITY',
+              horizon,
+            });
+
+            lastOpportunityAlertAt = Date.now();
+            lastOpportunitySymbol = `${top.symbol} (${scanTf})`;
+            alertsSentThisTick += 1;
+            pushAutopilotEvent({
+              id: `srv-opp-${Date.now()}-${normSym}-${top.direction}-${scanTf}`,
+              symbol: top.symbol,
+              timestamp: lastOpportunityAlertAt,
+              isMilestone: true,
+              aiExplanationAr: msgAr,
+              aiExplanationEn: msgEn,
+              chartSpec: {
+                symbol: top.symbol,
+                timeframe: scanTf,
+                horizon,
+                direction: top.direction === 'BEARISH' ? 'SHORT' : 'LONG',
+                strengthPct: top.strengthPct,
+                entryPrice: top.price,
+                tp1: top.plan?.tp1,
+                tp2: top.plan?.tp2,
+                stopLoss: top.plan?.stopLoss,
+                support: top.support,
+                resistance: top.resistance,
+              },
+            });
+          }
+        } catch {
+          // continue scanning remaining timeframes
+        }
       }
-
-      const normSym = formatFuturesSymbol(top.symbol);
-      const oppKey = `opp:${normSym}:${top.direction}`;
-      if (
-        telegramInFlightKeys.has(oppKey) ||
-        Date.now() - (telegramAlertCooldownMap[oppKey] || 0) < 900000
-      ) {
-        return;
-      }
-
-      const msgAr = formatReboundOpportunityText(top, {
-        timeframe: tf,
-        btcTrend: hunt.btcTrend,
-        scannedTotal: hunt.scannedTotal,
-        lang: 'ar',
-        mode: 'OPPORTUNITY',
-      });
-      const msgEn = formatReboundOpportunityText(top, {
-        timeframe: tf,
-        btcTrend: hunt.btcTrend,
-        scannedTotal: hunt.scannedTotal,
-        lang: 'en',
-        mode: 'OPPORTUNITY',
-      });
-
-      lastOpportunityAlertAt = Date.now();
-      lastOpportunitySymbol = top.symbol;
-      pushAutopilotEvent({
-        id: `srv-opp-${Date.now()}-${normSym}-${top.direction}`,
-        symbol: top.symbol,
-        timestamp: lastOpportunityAlertAt,
-        isMilestone: true,
-        aiExplanationAr: msgAr,
-        aiExplanationEn: msgEn,
-      });
     } catch {
       // Keep radar quiet on transient network blips
     } finally {
@@ -7942,11 +8231,35 @@ Communication Guidelines:
         return;
       }
 
-      const result = await sendTelegramRequestWithRetry(String(botToken), String(chatId), String(message), 'HTML');
+      const { chartSymbol, chartTimeframe, chartHorizon, chartLevels } = req.body || {};
+      let result: { ok: boolean; error?: string; status?: number; usedPlainFallback?: boolean; attempts: number } | null = null;
+      let sentPhoto = false;
+      if (chartSymbol && typeof chartSymbol === 'string') {
+        const pngBuf = await buildChartPngForSpec({
+          symbol: chartSymbol,
+          timeframe: typeof chartTimeframe === 'string' && chartTimeframe.trim() ? chartTimeframe.trim() : '5m',
+          horizon: typeof chartHorizon === 'string' ? chartHorizon : undefined,
+          direction: chartLevels?.direction,
+          strengthPct: Number.isFinite(Number(chartLevels?.strengthPct)) ? Number(chartLevels.strengthPct) : undefined,
+          entryPrice: Number.isFinite(Number(chartLevels?.entryPrice)) ? Number(chartLevels.entryPrice) : undefined,
+          tp1: Number.isFinite(Number(chartLevels?.tp1)) ? Number(chartLevels.tp1) : undefined,
+          tp2: Number.isFinite(Number(chartLevels?.tp2)) ? Number(chartLevels.tp2) : undefined,
+          stopLoss: Number.isFinite(Number(chartLevels?.stopLoss)) ? Number(chartLevels.stopLoss) : undefined,
+          support: Number.isFinite(Number(chartLevels?.support)) ? Number(chartLevels.support) : undefined,
+          resistance: Number.isFinite(Number(chartLevels?.resistance)) ? Number(chartLevels.resistance) : undefined,
+        });
+        if (pngBuf) {
+          result = await sendTelegramPhotoWithRetry(String(botToken), String(chatId), pngBuf, String(message), 'HTML');
+          sentPhoto = result.ok;
+        }
+      }
+      if (!result || !result.ok) {
+        result = await sendTelegramRequestWithRetry(String(botToken), String(chatId), String(message), 'HTML');
+      }
       if (result.ok) {
         lastTelegramSentAt = Date.now();
         lastTelegramError = null;
-        res.json({ success: true, usedPlainFallback: Boolean(result.usedPlainFallback), attempts: result.attempts });
+        res.json({ success: true, sentPhoto, usedPlainFallback: Boolean(result.usedPlainFallback), attempts: result.attempts });
       } else {
         lastTelegramError = String(result.error || 'Telegram API rejected the message.');
         const httpStatus = result.status && result.status >= 400 && result.status < 500 ? 400 : 502;

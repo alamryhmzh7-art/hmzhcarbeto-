@@ -2196,12 +2196,34 @@ export default function App() {
     }
 
     const isAr = lang === "ar";
-    const resolvedHorizon = toast.horizon ? HORIZON_PROFILES[toast.horizon] : null;
+    const isNonTradeMetaToast =
+      toast.botId === "mode-switch" ||
+      toast.botId === "cloud-sync" ||
+      toast.botId === "owner-support" ||
+      toast.botId === "system";
+    const effectiveHorizonKey = toast.horizon || (!isNonTradeMetaToast ? tradingHorizon : undefined);
+    const horizonNameAr =
+      effectiveHorizonKey === "LONG_TERM"
+        ? "طويل المدى"
+        : effectiveHorizonKey === "MEDIUM_TERM"
+          ? "متوسط المدى"
+          : effectiveHorizonKey === "SHORT_TERM"
+            ? "قصير المدى"
+            : "";
+    const horizonNameEn =
+      effectiveHorizonKey === "LONG_TERM"
+        ? "Long-Term"
+        : effectiveHorizonKey === "MEDIUM_TERM"
+          ? "Medium-Term"
+          : effectiveHorizonKey === "SHORT_TERM"
+            ? "Short-Term"
+            : "";
+    const resolvedHorizon = effectiveHorizonKey ? HORIZON_PROFILES[effectiveHorizonKey] : null;
     const horizonLineAr = resolvedHorizon
-      ? `\n⏳ المدى الزمني: <b>${toast.horizonLabelAr || resolvedHorizon.shortLabelAr}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
+      ? `\n⏳ المدى الزمني: <b>${horizonNameAr}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
       : "";
     const horizonLineEn = resolvedHorizon
-      ? `\n⏳ Time Horizon: <b>${toast.horizonLabelEn || resolvedHorizon.labelEn}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
+      ? `\n⏳ Time Horizon: <b>${horizonNameEn}</b>${toast.timeframe ? ` (${toast.timeframe.toUpperCase()})` : ""}`
       : "";
     let title = "🔔 <b>تنبيه منصة التداول الهجين (Hamza Al-Moharif Hybrid bot)</b>";
     let body = "";
@@ -2256,7 +2278,7 @@ export default function App() {
         toast.botId === "owner-support" ||
         toast.botId === "system";
       title = isScannerToast
-        ? `🔎 <b>${isAr ? "تنبيه فرصة جديدة — ماسح الارتداد" : "New Rebound Opportunity Alert"}${resolvedHorizon ? ` — ${isAr ? (toast.horizonLabelAr || resolvedHorizon.shortLabelAr) : (toast.horizonLabelEn || resolvedHorizon.labelEn)}` : ""}</b>`
+        ? `🔎 <b>${isAr ? "تنبيه فرصة جديدة — ماسح الارتداد" : "New Rebound Opportunity Alert"}${resolvedHorizon ? ` — ${isAr ? horizonNameAr : horizonNameEn}` : ""}</b>`
         : isNonCloseSystemToast
           ? `🔔 <b>${isAr ? "تحديث النظام / الصفقة" : "System / Trade Update"}</b>`
           : "🏆 <b>إنجاز صفقة واقتناص عائد (Trade Profit Update)</b>";
@@ -2319,6 +2341,18 @@ export default function App() {
 
     const finalMessage = `${title}\n\n${body}\n\n${asciiChart}\n\n🤖 <i>إشعار آلي آمن ومباشر من خدمة الأمان لـ حمزه المحترف</i>`;
 
+    const shouldAttachChart =
+      !isNonTradeMetaToast &&
+      !toast.isError &&
+      toast.symbol !== "PORTFOLIO_LIQUIDATION" &&
+      /USDT/i.test(String(toast.symbol || ""));
+    const inferredDirection =
+      /SELL|SHORT|بيع|هبوطي|شورت/i.test(`${toast.aiExplanationAr || ""} ${toast.aiExplanationEn || ""}`)
+        ? "SHORT"
+        : /BUY|LONG|شراء|صعودي/i.test(`${toast.aiExplanationAr || ""} ${toast.aiExplanationEn || ""}`)
+          ? "LONG"
+          : undefined;
+
     try {
       await nativeApiFetch("/api/telegram/send", {
         method: "POST",
@@ -2327,6 +2361,14 @@ export default function App() {
           botToken: telegramBotToken,
           chatId: telegramChatId,
           message: finalMessage,
+          ...(shouldAttachChart
+            ? {
+                chartSymbol: toast.symbol,
+                chartTimeframe: toast.timeframe || (effectiveHorizonKey === "LONG_TERM" ? "1h" : effectiveHorizonKey === "MEDIUM_TERM" ? "15m" : "5m"),
+                chartHorizon: effectiveHorizonKey || "SHORT_TERM",
+                chartLevels: inferredDirection ? { direction: inferredDirection } : undefined,
+              }
+            : {}),
         }),
       });
     } catch (err) {
@@ -2335,7 +2377,7 @@ export default function App() {
         err,
       );
     }
-  }, [lang]);
+  }, [lang, tradingHorizon]);
 
   // Unified toast dispatch wrapper that additionally sends real-time Telegram alerts
   const handleTriggerToast = useCallback((toast: ToastNotification) => {
