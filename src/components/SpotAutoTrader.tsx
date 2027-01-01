@@ -650,13 +650,17 @@ export default function SpotAutoTrader({
         }
       }
 
-      // Score candidate Spot pairs
+      // Score candidate Spot pairs (exclude stablecoin/fiat pairs so we never try to buy USDC with USDT)
+      const STABLE_BASES = new Set(['USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'EUR', 'AEUR', 'USTC', 'USD1', 'USDE', 'PYUSD', 'PAX', 'SUSD']);
       const openSymbols = new Set(openForMode.map((p) => p.symbol));
       const pool = cfg.autoSearchPairs && allPairs.length > 0 ? allPairs : [activePairRef.current];
       const candidates = pool
         .filter((p) => {
           if (!p || !p.symbol || Number(p.currentPrice) <= 0) return false;
-          if (!p.symbol.toUpperCase().endsWith('/USDT')) return false;
+          const upperSym = p.symbol.toUpperCase();
+          if (!upperSym.endsWith('/USDT')) return false;
+          const base = upperSym.split('/')[0];
+          if (STABLE_BASES.has(base)) return false;
           if (openSymbols.has(p.symbol)) return false;
           const cd = cooldownSymbolRef.current[p.symbol] || 0;
           if (cd > Date.now()) return false;
@@ -725,15 +729,15 @@ export default function SpotAutoTrader({
 
       busyRef.current = true;
       setIsScanning(true);
-      lastEntryTsRef.current = Date.now();
       try {
+        const exactOrderUsdt = parseFloat(desiredUsdt.toFixed(2));
         const res = await onSubmitOrderRef.current({
           symbol: best.pair.symbol,
           type: 'MARKET',
           side: 'BUY',
           price: entryPrice,
           amount: buyQty,
-          total: parseFloat((buyQty * entryPrice).toFixed(2)),
+          total: exactOrderUsdt,
           leverage: 1,
           isFutures: false,
           originType: 'BOT',
@@ -753,6 +757,7 @@ export default function SpotAutoTrader({
           });
           return;
         }
+        lastEntryTsRef.current = Date.now();
 
         const newPos: SpotAutoPosition = {
           id: `spot-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1515,6 +1520,13 @@ export default function SpotAutoTrader({
             </button>
           )}
         </div>
+
+        {lastScanText && (
+          <div className="flex items-center gap-2 bg-slate-950/80 border border-slate-800 rounded-lg px-3 py-1.5 text-[10px] text-slate-300">
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${config.isActive ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`} />
+            <span className="truncate">{lastScanText}</span>
+          </div>
+        )}
 
         {logs.length === 0 ? (
           <p className="text-[11px] text-slate-500 py-3 text-center">

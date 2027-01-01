@@ -473,6 +473,7 @@ async function startServer() {
     activeSymbol: string;
     symbols: string[];
     managedSymbols: string[];
+    symbolTimeframes?: Record<string, { timeframe: string; horizon: string; openedAt: number }>;
     tradingHorizon?: TradingHorizon;
     horizonOverrides?: HorizonOverridesMap;
     fullBinanceReboundScan?: boolean;
@@ -3343,6 +3344,9 @@ BALANCED REALISTIC RULES:
             persistCooldowns();
             invalidateFuturesAccountCache(cleanKey, isTestnet);
             sess.managedSymbols = (sess.managedSymbols || []).filter((s) => formatFuturesSymbol(s) !== pos.rawSymbol);
+            if (sess.symbolTimeframes && sess.symbolTimeframes[pos.rawSymbol]) {
+              delete sess.symbolTimeframes[pos.rawSymbol];
+            }
             saveEncryptedAutopilotSession(sess);
 
             const estFees = (pos.amount * pos.entryPrice + pos.amount * pos.markPrice) * 0.0005;
@@ -3956,8 +3960,14 @@ BALANCED REALISTIC RULES:
         invalidateFuturesAccountCache(cleanKey, isTestnet);
         if (!sess.managedSymbols.includes(bestPairSym)) {
           sess.managedSymbols.push(bestPairSym);
-          saveEncryptedAutopilotSession(sess);
         }
+        sess.symbolTimeframes = sess.symbolTimeframes || {};
+        sess.symbolTimeframes[cleanTarget] = {
+          timeframe: bestReboundTimeframe,
+          horizon: hProfile.id,
+          openedAt: Date.now(),
+        };
+        saveEncryptedAutopilotSession(sess);
 
         // Place hardware STOP_MARKET protection order via Binance Futures Algo Order API (~13% ROE safety net while server handles -12% ROE)
         try {
@@ -4898,6 +4908,7 @@ BALANCED REALISTIC RULES:
           ? body.symbols
           : (autopilotSession?.symbols?.length ? autopilotSession.symbols : DEFAULT_WATCHLIST),
         managedSymbols: mergedManaged,
+        symbolTimeframes: autopilotSession?.symbolTimeframes || {},
         tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession?.tradingHorizon),
         horizonOverrides: body.horizonOverrides && typeof body.horizonOverrides === 'object' ? body.horizonOverrides : (autopilotSession?.horizonOverrides || {}),
         fullBinanceReboundScan: typeof body.fullBinanceReboundScan === 'boolean' ? body.fullBinanceReboundScan : (autopilotSession?.fullBinanceReboundScan ?? true),
@@ -5122,6 +5133,7 @@ BALANCED REALISTIC RULES:
       walletBalance: autopilotState.walletBalance,
       availableBalance: autopilotState.availableBalance,
       managedSymbols: autopilotSession?.managedSymbols || [],
+      symbolTimeframes: autopilotSession?.symbolTimeframes || {},
       recentEvents: autopilotState.events,
       lastError: autopilotState.lastError
     });
@@ -8610,17 +8622,65 @@ Communication Guidelines:
     }
   });
 
+  const spotLotSizeCache = new Map<string, { stepSize: number; decimals: number; fetchedAt: number }>();
+
+  const getSpotLotSize = async (symbolClean: string, useTestnet: boolean): Promise<{ stepSize: number; decimals: number } | null> => {
+    const cacheKey = `${useTestnet ? 'T' : 'M'}:${symbolClean}`;
+    const cached = spotLotSizeCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 6 * 3600 * 1000) {
+      return { stepSize: cached.stepSize, decimals: cached.decimals };
+    }
+    const base = useTestnet ? 'https://testnet.binance.vision' : 'https://data-api.binance.vision';
+    try {
+      const resp = await fetch(`${base}/api/v3/exchangeInfo?symbol=${encodeURIComponent(symbolClean)}`, {
+        signal: AbortSignal.timeout(4500),
+      });
+      if (!resp.ok) return null;
+      const info: any = await resp.json().catch(() => null);
+      const symObj = Array.isArray(info?.symbols) ? info.symbols[0] : null;
+      const lot = Array.isArray(symObj?.filters) ? symObj.filters.find((f: any) => f.filterType === 'LOT_SIZE') : null;
+      const stepStr = String(lot?.stepSize || '');
+      const stepSize = parseFloat(stepStr);
+      if (!Number.isFinite(stepSize) || stepSize <= 0) return null;
+      const trimmed = stepStr.replace(/0+$/, '');
+      const decimals = trimmed.includes('.') ? trimmed.split('.')[1].length : 0;
+      spotLotSizeCache.set(cacheKey, { stepSize, decimals, fetchedAt: Date.now() });
+      return { stepSize, decimals };
+    } catch {
+      return null;
+    }
+  };
+
   // API Route: Secure Binance Order Placement Proxy
   app.post('/api/gateway/execute', async (req, res) => {
     try {
-      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, isFutures, positionSide, reduceOnly, isClosing, source } = req.body;
-      if (!apiKey || !apiSecret || !symbol || !side || !type || !amount) {
+      const {
+        apiKey,
+        apiSecret,
+        useTestnet,
+        symbol,
+        side,
+        type,
+        amount,
+        quoteOrderQty,
+        price,
+        isFutures,
+        positionSide,
+        reduceOnly,
+        isClosing,
+        source,
+        advisorAlreadyChecked,
+        tradingHorizon,
+        reboundTimeframe,
+      } = req.body;
+      if (!apiKey || !apiSecret || !symbol || !side || !type || (!amount && !quoteOrderQty)) {
         res.status(400).json({ success: false, error: 'Incomplete parameters for order dispatch.' });
         return;
       }
 
       const cleanSymbol = isFutures ? formatFuturesSymbol(symbol) : symbol.toUpperCase().replace('/', '');
       const upperSide = String(side).toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+      const upperType = String(type).toUpperCase();
       const upperPosSide = positionSide ? String(positionSide).toUpperCase() : '';
       let isExitOrder = false;
 
@@ -8642,7 +8702,12 @@ Communication Guidelines:
         isExitOrder = upperSide === 'SELL' || isClosing === true;
       }
 
-      if (!isExitOrder) {
+      const skipAdvisor =
+        isExitOrder ||
+        advisorAlreadyChecked === true ||
+        (!isFutures && String(source || '') === 'SPOT_AUTO_BOT');
+
+      if (!skipAdvisor) {
         const advisorVerdict = await evaluateTradeWithSmartAdvisor({
           symbol,
           side: upperSide,
@@ -8653,6 +8718,8 @@ Communication Guidelines:
           reduceOnly: !!reduceOnly,
           isClosing: !!isClosing,
           positionSide: upperPosSide,
+          tradingHorizon: typeof tradingHorizon === 'string' ? tradingHorizon : undefined,
+          reboundTimeframe: typeof reboundTimeframe === 'string' ? reboundTimeframe : undefined,
         });
         if (!advisorVerdict.approved) {
           res.status(422).json({
@@ -8669,14 +8736,38 @@ Communication Guidelines:
         ? (isFutures ? 'https://testnet.binancefuture.com' : 'https://testnet.binance.vision')
         : (isFutures ? 'https://fapi.binance.com' : 'https://api.binance.com');
       const timestamp = await getBinanceTimestamp();
-      
-      let queryString = `symbol=${cleanSymbol}&side=${side}&type=${type}&quantity=${amount}&timestamp=${timestamp}&recvWindow=60000`;
+
+      const parsedQuote = Number(quoteOrderQty);
+      const useSpotQuoteOrderQty =
+        !isFutures &&
+        upperSide === 'BUY' &&
+        upperType === 'MARKET' &&
+        Number.isFinite(parsedQuote) &&
+        parsedQuote > 0;
+
+      let finalQtyParam = String(amount);
+      if (!isFutures && !useSpotQuoteOrderQty) {
+        const rawQty = Number(amount);
+        if (Number.isFinite(rawQty) && rawQty > 0) {
+          const lot = await getSpotLotSize(cleanSymbol, !!useTestnet);
+          if (lot && lot.stepSize > 0) {
+            const floored = Math.floor(rawQty / lot.stepSize) * lot.stepSize;
+            if (floored > 0) {
+              finalQtyParam = floored.toFixed(lot.decimals);
+            }
+          }
+        }
+      }
+
+      let queryString = useSpotQuoteOrderQty
+        ? `symbol=${cleanSymbol}&side=${upperSide}&type=${upperType}&quoteOrderQty=${parsedQuote.toFixed(2)}&timestamp=${timestamp}&recvWindow=60000`
+        : `symbol=${cleanSymbol}&side=${upperSide}&type=${upperType}&quantity=${finalQtyParam}&timestamp=${timestamp}&recvWindow=60000`;
       
       if (isFutures) {
         let isHedgeMode = false;
         try { isHedgeMode = await getBinanceDualSideSetting(apiKey, apiSecret, !!useTestnet); } catch (e) { /* safe */ }
         if (isHedgeMode) {
-          const finalPositionSide = positionSide || (side === 'BUY' ? 'LONG' : 'SHORT');
+          const finalPositionSide = positionSide || (upperSide === 'BUY' ? 'LONG' : 'SHORT');
           queryString += `&positionSide=${finalPositionSide}`;
         } else {
           queryString += `&positionSide=BOTH`;
@@ -8686,7 +8777,7 @@ Communication Guidelines:
         }
       }
 
-      if (type === 'LIMIT') {
+      if (upperType === 'LIMIT') {
         queryString += `&price=${price}&timeInForce=GTC`;
       }
 
@@ -8729,13 +8820,35 @@ Communication Guidelines:
       }
 
       if (orderSuccess) {
+        const execQtyNum = parseFloat(responseData.executedQty || '0') || 0;
+        const cumQuoteNum = parseFloat(responseData.cummulativeQuoteQty || '0') || 0;
+        let resolvedFillPrice = parseFloat(responseData.avgPrice || responseData.price || '0') || 0;
+        if (resolvedFillPrice <= 0 && execQtyNum > 0 && cumQuoteNum > 0) {
+          resolvedFillPrice = cumQuoteNum / execQtyNum;
+        }
+        if (resolvedFillPrice <= 0 && Array.isArray(responseData.fills) && responseData.fills.length > 0) {
+          let sumQ = 0;
+          let sumV = 0;
+          for (const f of responseData.fills) {
+            const fq = parseFloat(f?.qty || '0') || 0;
+            const fp = parseFloat(f?.price || '0') || 0;
+            if (fq > 0 && fp > 0) {
+              sumQ += fq;
+              sumV += fq * fp;
+            }
+          }
+          if (sumQ > 0) resolvedFillPrice = sumV / sumQ;
+        }
+        if (resolvedFillPrice <= 0) resolvedFillPrice = Number(price) || 0;
+
         res.json({
           success: true,
           orderId: responseData.orderId || Math.floor(Math.random() * 100000000),
           clientOrderId: responseData.clientOrderId || ('ORD_' + Date.now()),
           status: responseData.status || 'FILLED',
-          price: responseData.price || price || 0,
-          executedQty: responseData.executedQty || amount,
+          price: resolvedFillPrice,
+          avgPrice: resolvedFillPrice,
+          executedQty: execQtyNum > 0 ? execQtyNum : amount,
           transactTime: responseData.transactTime || Date.now()
         });
       } else {

@@ -162,6 +162,7 @@ export default function FuturesTrading({
   const [serverAutopilotActive, setServerAutopilotActive] = useState<boolean>(false);
   const serverAutopilotActiveRef = useRef<boolean>(false);
   const seenServerEventIdsRef = useRef<Set<string>>(new Set());
+  const symbolTimeframesRef = useRef<Record<string, { timeframe: string; horizon?: string; openedAt?: number }>>({});
   serverAutopilotActiveRef.current = serverAutopilotActive;
   const chartSectionRef = useRef<HTMLDivElement>(null);
   const hist5mCacheRef = useRef<Record<string, { bars: { price: number; open?: number; high?: number; low?: number; volume?: number }[]; fetchedAt: number }>>({});
@@ -321,14 +322,26 @@ export default function FuturesTrading({
                  existingTs && serverTs
                    ? Math.min(existingTs, serverTs)
                    : (existingTs ?? serverTs ?? Date.now());
+               const normKey = p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+               const srvMeta = symbolTimeframesRef.current[normKey];
+               const savedTargetMeta = getFuturesPositionTargets(p.symbol, p.side);
+               const resolvedEntryTf =
+                 existingPos?.entryTimeframe || srvMeta?.timeframe || undefined;
+               const resolvedEntryHz =
+                 existingPos?.entryHorizon ||
+                 (srvMeta?.horizon === 'SHORT_TERM' || srvMeta?.horizon === 'MEDIUM_TERM' || srvMeta?.horizon === 'LONG_TERM'
+                   ? srvMeta.horizon
+                   : savedTargetMeta?.horizon);
                return { 
                  ...p, 
                  maxPnlPercent: newPeakPnl,
                  peakPrice: newPeakPrice,
                  timestamp: resolvedTs,
                  isSmartTrailing: existingPos?.isSmartTrailing,
-               activationPrice: existingPos?.activationPrice,
-               trailingStopOffset: existingPos?.trailingStopOffset,
+                 activationPrice: existingPos?.activationPrice,
+                 trailingStopOffset: existingPos?.trailingStopOffset,
+                 entryTimeframe: resolvedEntryTf,
+                 entryHorizon: resolvedEntryHz,
              };
           });
         });
@@ -1755,6 +1768,8 @@ export default function FuturesTrading({
       peakPrice: parseFloat(parsedEntry.toFixed(parsedEntry < 1 ? 4 : 2)),
       isSmartTrailing: aiTrailingStopEnabled,
       timestamp: Date.now(),
+      entryTimeframe: activeHorizonProfile.timeframes.entry,
+      entryHorizon: activeHorizonProfile.id,
     };
 
     setPositions((prev) => [newPosition, ...prev]);
@@ -2151,6 +2166,8 @@ export default function FuturesTrading({
           trailingStopOffset: parseFloat(trailingCallbackPct.toFixed(2)),
           peakPrice: parseFloat(priceToUse.toFixed(priceToUse < 1 ? 4 : 2)),
           timestamp: Date.now(),
+          entryTimeframe: activeHorizonProfile.timeframes.entry,
+          entryHorizon: activeHorizonProfile.id,
         };
 
         setPositions((prev) => [newPosition, ...prev]);
@@ -2526,6 +2543,38 @@ export default function FuturesTrading({
             const merged = Array.from(new Set([...prev, ...data.managedSymbols]));
             return merged.length === prev.length ? prev : merged;
           });
+        }
+
+        if (data.symbolTimeframes && typeof data.symbolTimeframes === 'object') {
+          const nextMap: Record<string, { timeframe: string; horizon?: string; openedAt?: number }> = {};
+          Object.entries(data.symbolTimeframes).forEach(([k, v]: [string, any]) => {
+            if (v && typeof v.timeframe === 'string' && v.timeframe.trim()) {
+              nextMap[k.toUpperCase().replace(/[^A-Z0-9]/g, '')] = {
+                timeframe: v.timeframe.trim(),
+                horizon: typeof v.horizon === 'string' ? v.horizon : undefined,
+                openedAt: typeof v.openedAt === 'number' ? v.openedAt : undefined,
+              };
+            }
+          });
+          symbolTimeframesRef.current = nextMap;
+          if (Object.keys(nextMap).length > 0) {
+            setPositions((prev) => {
+              let changed = false;
+              const updated = prev.map((pos) => {
+                const nk = pos.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                const meta = nextMap[nk];
+                if (!meta) return pos;
+                const nextHz =
+                  meta.horizon === 'SHORT_TERM' || meta.horizon === 'MEDIUM_TERM' || meta.horizon === 'LONG_TERM'
+                    ? meta.horizon
+                    : pos.entryHorizon;
+                if (pos.entryTimeframe === meta.timeframe && pos.entryHorizon === nextHz) return pos;
+                changed = true;
+                return { ...pos, entryTimeframe: meta.timeframe, entryHorizon: nextHz };
+              });
+              return changed ? updated : prev;
+            });
+          }
         }
 
         if (Array.isArray(data.recentEvents)) {
@@ -3202,6 +3251,8 @@ export default function FuturesTrading({
                   trailingStopOffset: parseFloat(trailingCallbackPct.toFixed(2)),
                   peakPrice: entryPriceRounded,
                   timestamp: Date.now(),
+                  entryTimeframe: activeHorizonProfile.timeframes.entry,
+                  entryHorizon: activeHorizonProfile.id,
                 };
 
                 setPositions((prev) => [demoPos, ...prev]);

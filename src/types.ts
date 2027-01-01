@@ -330,4 +330,6 @@ export interface FuturesPosition {
   isAlgoBot?: boolean;
   isLive?: boolean;
   botId?: string;
+  entryTimeframe?: string; // e.g. "5m", "15m", "30m", "1h", "2h", "4h", "6h", "1d", "1w", "1M"
+  entryHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
 }

@@ -6389,49 +6389,52 @@ export default function App() {
             ? "QUICK_BUY"
             : "MANUAL";
 
-      const advisorVerdict = await consultSmartTradeAdvisor({
-        symbol: newOrder.symbol,
-        side: newOrder.side,
-        marketType: newOrder.isFutures ? "FUTURES" : "SPOT",
-        source: sourceLabel,
-        leverage: newOrder.leverage || 1,
-        price: newOrder.price,
-        useTestnet: apiConnection.useTestnet === true,
-        reduceOnly: !!newOrder.reduceOnly,
-        isClosing: !!newOrder.isClosing,
-        tradingHorizon: tradingHorizonRef.current,
-        reboundTimeframe: reboundRadarTimeframeRef.current,
-        minReboundStrength: newOrder.originType === "BOT" ? reboundAutoEnterMinStrengthRef.current : undefined,
-      });
-
-      if (!advisorVerdict.approved) {
-        const nowReject = Date.now();
-        setQuickScalpScannerLog((prev) => [{
-          id: `adv-reject-${nowReject}-${Math.random()}`,
-          timestamp: nowReject,
+      const isSpotAutoBotBuy = !newOrder.isFutures && newOrder.originType === "BOT" && newOrder.side === "BUY";
+      if (!isSpotAutoBotBuy) {
+        const advisorVerdict = await consultSmartTradeAdvisor({
           symbol: newOrder.symbol,
-          type: "WARNING",
-          msgAr: `🛡️ [رفض المستشار الذكي] ${newOrder.symbol} (${newOrder.side}): ${advisorVerdict.reasonAr}`,
-          msgEn: `🛡️ [Smart Advisor Veto] ${newOrder.symbol} (${newOrder.side}): ${advisorVerdict.reasonEn}`,
-        }, ...prev.slice(0, 49)]);
+          side: newOrder.side,
+          marketType: newOrder.isFutures ? "FUTURES" : "SPOT",
+          source: sourceLabel,
+          leverage: newOrder.leverage || 1,
+          price: newOrder.price,
+          useTestnet: apiConnection.useTestnet === true,
+          reduceOnly: !!newOrder.reduceOnly,
+          isClosing: !!newOrder.isClosing,
+          tradingHorizon: tradingHorizonRef.current,
+          reboundTimeframe: reboundRadarTimeframeRef.current,
+          minReboundStrength: newOrder.originType === "BOT" ? reboundAutoEnterMinStrengthRef.current : undefined,
+        });
 
-        if (newOrder.originType === "BOT") {
-          throw new Error(advisorVerdict.reasonAr);
+        if (!advisorVerdict.approved) {
+          const nowReject = Date.now();
+          setQuickScalpScannerLog((prev) => [{
+            id: `adv-reject-${nowReject}-${Math.random()}`,
+            timestamp: nowReject,
+            symbol: newOrder.symbol,
+            type: "WARNING",
+            msgAr: `🛡️ [رفض المستشار الذكي] ${newOrder.symbol} (${newOrder.side}): ${advisorVerdict.reasonAr}`,
+            msgEn: `🛡️ [Smart Advisor Veto] ${newOrder.symbol} (${newOrder.side}): ${advisorVerdict.reasonEn}`,
+          }, ...prev.slice(0, 49)]);
+
+          if (newOrder.originType === "BOT") {
+            throw new Error(advisorVerdict.reasonAr);
+          }
+
+          handleTriggerToast({
+            id: `adv-manual-veto-${nowReject}`,
+            symbol: newOrder.symbol,
+            timestamp: nowReject,
+            isVolatilityWarning: true,
+            aiExplanationAr: `🛡️ [قرار المستشار الذكي قبل فتح الصفقة]\nتم إيقاف صفقة ${newOrder.side === "BUY" ? "الشراء" : "البيع"} على ${newOrder.symbol} لحماية رصيدك:\n${advisorVerdict.reasonAr}`,
+            aiExplanationEn: `🛡️ [Smart Advisor Pre-Trade Veto]\nBlocked ${newOrder.side} order on ${newOrder.symbol} to protect your capital:\n${advisorVerdict.reasonEn}`,
+          });
+          return false;
         }
 
-        handleTriggerToast({
-          id: `adv-manual-veto-${nowReject}`,
-          symbol: newOrder.symbol,
-          timestamp: nowReject,
-          isVolatilityWarning: true,
-          aiExplanationAr: `🛡️ [قرار المستشار الذكي قبل فتح الصفقة]\nتم إيقاف صفقة ${newOrder.side === "BUY" ? "الشراء" : "البيع"} على ${newOrder.symbol} لحماية رصيدك:\n${advisorVerdict.reasonAr}`,
-          aiExplanationEn: `🛡️ [Smart Advisor Pre-Trade Veto]\nBlocked ${newOrder.side} order on ${newOrder.symbol} to protect your capital:\n${advisorVerdict.reasonEn}`,
-        });
-        return false;
-      }
-
-      if (advisorVerdict.advisorPlan) {
-        gateAdvisorPlan = advisorVerdict.advisorPlan;
+        if (advisorVerdict.advisorPlan) {
+          gateAdvisorPlan = advisorVerdict.advisorPlan;
+        }
       }
     }
 
@@ -6441,9 +6444,9 @@ export default function App() {
     let finalAmount = newOrder.amount;
     let orderStoredLive = false;
 
-    // 5. Dynamic Position Sizing based on live market volatility
+    // 5. Dynamic Position Sizing applies ONLY to Futures — Spot always honors the exact user-specified USDT amount
     let effectiveAmount = newOrder.amount;
-    if (!isExitOrder && protectionSettingsRef.current.dynamicSizingEnabled) {
+    if (!isExitOrder && newOrder.isFutures && protectionSettingsRef.current.dynamicSizingEnabled) {
       const dynamicSizeResult = calculateDynamicPositionSize(newOrder.amount, livePairObj, {
         enabled: true,
         minScaleFactor: protectionSettingsRef.current.dynamicMinScale,
@@ -6566,6 +6569,9 @@ export default function App() {
                     source: sourceLabel,
                     stopLoss: effectiveStopLoss,
                     autoStopLoss: isOpeningTrade,
+                    advisorAlreadyChecked: !isExitOrder,
+                    tradingHorizon: tradingHorizonRef.current,
+                    reboundTimeframe: reboundRadarTimeframeRef.current,
                   }
                 : {
                     apiKey: apiConnection.apiKey,
@@ -6576,10 +6582,20 @@ export default function App() {
                     side: newOrder.side,
                     type: newOrder.type === "STOP_LIMIT" ? "LIMIT" : newOrder.type,
                     amount: finalAmount,
+                    ...(newOrder.side === "BUY" && newOrder.type === "MARKET"
+                      ? {
+                          quoteOrderQty: parseFloat(
+                            (newOrder.total > 0 ? newOrder.total : newOrder.price * finalAmount).toFixed(2)
+                          ),
+                        }
+                      : {}),
                     price: newOrder.price,
                     isFutures: false,
                     isClosing: !!newOrder.isClosing,
-                    source: sourceLabel,
+                    source: newOrder.originType === "BOT" ? "SPOT_AUTO_BOT" : sourceLabel,
+                    advisorAlreadyChecked: !isExitOrder,
+                    tradingHorizon: tradingHorizonRef.current,
+                    reboundTimeframe: reboundRadarTimeframeRef.current,
                   }
             ),
           });
@@ -6623,9 +6639,10 @@ export default function App() {
             if (newOrder.originType !== "BOT") {
               alert(
                 lang === "ar"
-                  ? `❌ رفضت بينانس تنفيذ الصفقة.\n\nالسبب: ${resData.error || "عطل مجهول"}.\n\nملاحظة هامة: لتنفيذ الصفقات حقيقياً يجب التأكد من توفر رصيد كافٍ لتغطية قيمة الصفقة المحددة حسب شروط المنصة، ويجب إدخال مفتاح API صحيح تماماً.\n\nتم حفظ الصفقة الآن كمحاكاة تجريبية.`
+                  ? `❌ رفضت بينانس تنفيذ الصفقة.\n\nالسبب: ${resData.error || "عطل مجهول"}.\n\nملاحظة هامة: لتنفيذ الصفقات حقيقياً يجب التأكد من توفر رصيد كافٍ لتغطية قيمة الصفقة المحددة حسب شروط المنصة، ويجب إدخال مفتاح API صحيح تماماً.`
                   : `❌ Binance order rejected: ${resData.error || "Unknown error"}.\nNote: Spot orders must meet the exchange's minimum notional value and API keys must have Spot Trading Enabled.`
               );
+              return false;
             }
             throw new Error(`Binance order rejected: ${resData.error || "Unknown error"}`);
           }
@@ -6634,6 +6651,7 @@ export default function App() {
           if (newOrder.originType === "BOT") {
             throw err;
           }
+          return false;
         }
       } else {
         if (newOrder.originType !== "BOT") {

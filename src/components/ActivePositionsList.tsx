@@ -83,6 +83,68 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                   <span className={`text-[9px] px-1.5 py-0.5 rounded font-bold ${p.side === 'LONG' ? 'bg-emerald-900/50 text-emerald-300' : 'bg-rose-900/50 text-rose-300'}`}>
                     {p.side} {p.leverage}x
                   </span>
+                  {(() => {
+                    const tf = p.entryTimeframe;
+                    const hz = p.entryHorizon;
+                    const inferredHz =
+                      hz ||
+                      (tf && /^(5m|15m|30m|1m|1s)$/i.test(tf)
+                        ? 'SHORT_TERM'
+                        : tf && /^(1h|2h|4h)$/i.test(tf)
+                          ? 'MEDIUM_TERM'
+                          : tf && /^(6h|1d|1w|1M)$/.test(tf)
+                            ? 'LONG_TERM'
+                            : undefined);
+                    const hzLabelAr =
+                      inferredHz === 'LONG_TERM'
+                        ? 'طويل المدى'
+                        : inferredHz === 'MEDIUM_TERM'
+                          ? 'متوسط المدى'
+                          : inferredHz === 'SHORT_TERM'
+                            ? 'قصير المدى'
+                            : '';
+                    const hzLabelEn =
+                      inferredHz === 'LONG_TERM'
+                        ? 'Long'
+                        : inferredHz === 'MEDIUM_TERM'
+                          ? 'Medium'
+                          : inferredHz === 'SHORT_TERM'
+                            ? 'Short'
+                            : '';
+                    const colorCls =
+                      inferredHz === 'LONG_TERM'
+                        ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                        : inferredHz === 'MEDIUM_TERM'
+                          ? 'bg-indigo-950/70 border-indigo-500/40 text-indigo-300'
+                          : inferredHz === 'SHORT_TERM'
+                            ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
+                            : 'bg-slate-950/70 border-slate-700 text-slate-400';
+
+                    const label = tf
+                      ? (lang === 'ar' ? `فريم ${tf}` : `TF ${tf}`)
+                      : inferredHz
+                        ? (lang === 'ar' ? hzLabelAr : hzLabelEn)
+                        : (lang === 'ar' ? 'فريم غير مسجّل' : 'TF N/A');
+                    const titleText = tf
+                      ? (lang === 'ar'
+                          ? `تم فتح هذه الصفقة بناءً على فريم ${tf}${hzLabelAr ? ` (${hzLabelAr})` : ''}`
+                          : `Opened from ${tf} timeframe${hzLabelEn ? ` (${hzLabelEn})` : ''}`)
+                      : (lang === 'ar'
+                          ? 'صفقة مفتوحة قبل تفعيل تسجيل الفريم أو من خارج البوت'
+                          : 'Opened before timeframe tracking or externally on Binance');
+                    return (
+                      <span
+                        className={`inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded border font-mono font-bold ${colorCls}`}
+                        title={titleText}
+                      >
+                        <Clock className="w-2.5 h-2.5" />
+                        <span>{label}</span>
+                        {tf && hzLabelAr && (
+                          <span className="font-sans opacity-80">• {lang === 'ar' ? hzLabelAr : hzLabelEn}</span>
+                        )}
+                      </span>
+                    );
+                  })()}
                   {p.isSmartTrailing && (
                     <span className="flex items-center gap-0.5 bg-indigo-900/50 text-indigo-300 text-[8px] px-1.5 py-0.5 rounded-full border border-indigo-500/30">
                       <Cpu className="w-2.5 h-2.5" />
