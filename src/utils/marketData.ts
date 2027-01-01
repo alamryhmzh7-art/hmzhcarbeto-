@@ -210,11 +210,13 @@ export function generateHistoricalData(symbol: string, days: number = 30, interv
   
   // Set timeframe based on interval
   let unitMs = 24 * 60 * 60 * 1000; // 1 day
-  if (interval === '1m') unitMs = 60 * 1000;
+  if (interval === '1s') unitMs = 1000;
+  else if (interval === '1m') unitMs = 60 * 1000;
   else if (interval === '5m') unitMs = 5 * 60 * 1000;
   else if (interval === '15m') unitMs = 15 * 60 * 1000;
   else if (interval === '30m') unitMs = 30 * 60 * 1000;
   else if (interval === '1h') unitMs = 60 * 60 * 1000;
+  else if (interval === '2h') unitMs = 2 * 60 * 60 * 1000;
   else if (interval === '4h') unitMs = 4 * 60 * 60 * 1000;
 
   const decimals =

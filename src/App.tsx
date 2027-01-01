@@ -8695,7 +8695,31 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             if (side === "BUY" && avail <= 0) {
               return { ok: false, messageAr: "رصيد USDT الفوري فارغ", messageEn: "Spot USDT balance is empty" };
             }
-            const spendUsdt = Math.min(avail * 0.25, avail);
+            let customSpotAlloc = NaN;
+            try {
+              const rawSpotCfg = localStorage.getItem("almoharif_spot_auto_config_v1");
+              if (rawSpotCfg) {
+                const parsedSpotCfg = JSON.parse(rawSpotCfg);
+                const rawAlloc = String(parsedSpotCfg?.allocationUsdt ?? "").trim();
+                if (rawAlloc.length > 0) {
+                  customSpotAlloc = Number(rawAlloc);
+                }
+              }
+            } catch {
+              // ignore storage errors
+            }
+            const minSpotOrderUsdt = 1;
+            if (side === "BUY" && Number.isFinite(customSpotAlloc) && customSpotAlloc > 0 && customSpotAlloc < minSpotOrderUsdt) {
+              return {
+                ok: false,
+                messageAr: `المبلغ المحدد لصفقات الفوري ($${customSpotAlloc}) أقل من الحد الأدنى ($${minSpotOrderUsdt})`,
+                messageEn: `Configured Spot trade amount ($${customSpotAlloc}) is below minimum ($${minSpotOrderUsdt})`,
+              };
+            }
+            const spendUsdt =
+              Number.isFinite(customSpotAlloc) && customSpotAlloc >= minSpotOrderUsdt
+                ? Math.min(customSpotAlloc, avail * 0.996)
+                : Math.min(avail * 0.25, avail);
             const qty = formatPrecision(spendUsdt / livePrice, sym, livePrice);
             if (qty <= 0) {
               return { ok: false, messageAr: "الكمية المحسوبة أقل من الحد الأدنى", messageEn: "Calculated quantity too small" };

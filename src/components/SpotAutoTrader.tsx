@@ -144,8 +144,8 @@ function formatPriceSmart(val: number): string {
 function roundQty(qty: number, price: number): number {
   if (!Number.isFinite(qty) || qty <= 0) return 0;
   if (price >= 10000) return parseFloat(qty.toFixed(6));
-  if (price >= 100) return parseFloat(qty.toFixed(4));
-  if (price >= 1) return parseFloat(qty.toFixed(3));
+  if (price >= 100) return parseFloat(qty.toFixed(5));
+  if (price >= 1) return parseFloat(qty.toFixed(4));
   return parseFloat(qty.toFixed(2));
 }
 
@@ -625,9 +625,9 @@ export default function SpotAutoTrader({
         return;
       }
 
-      // Check free Spot USDT balance
+      // Check free Spot USDT balance (allow down to $1 — Binance Live enforces pair-specific NOTIONAL server-side if higher)
       const freeUsdt = Number(portfolioRef.current?.usdt) || 0;
-      const minOrderUsdt = isLiveRef.current ? 11 : 5;
+      const minOrderUsdt = 1;
       if (freeUsdt < minOrderUsdt) {
         setLastScanText(
           langRef.current === 'ar'
@@ -685,16 +685,30 @@ export default function SpotAutoTrader({
 
       if (best.score < cfg.minScore) return;
 
-      // Compute safe Spot allocation (never overspend free USDT)
+      // Compute safe Spot allocation (always honor user-specified per-trade amount in BOTH modes)
       const remainingSlots = Math.max(1, cfg.maxConcurrentTrades - openForMode.length);
       const safeUsdt = freeUsdt * 0.996; // reserve fee cushion
-      const parsedManual = parseFloat(cfg.allocationUsdt);
-      const desiredUsdt =
-        cfg.executionMode === 'MANUAL_CONFIG' && Number.isFinite(parsedManual) && parsedManual >= minOrderUsdt
-          ? Math.min(parsedManual, safeUsdt)
-          : Math.min(safeUsdt / remainingSlots, safeUsdt);
+      const rawAlloc = String(cfg.allocationUsdt ?? '').trim();
+      const hasCustomAlloc = rawAlloc.length > 0;
+      const parsedManual = hasCustomAlloc ? Number(rawAlloc) : NaN;
 
-      if (desiredUsdt < minOrderUsdt) return;
+      let desiredUsdt: number;
+      if (hasCustomAlloc) {
+        if (!Number.isFinite(parsedManual) || parsedManual < minOrderUsdt) {
+          setLastScanText(
+            langRef.current === 'ar'
+              ? `المبلغ المحدد للصفقة (${rawAlloc} USDT) أقل من الحد الأدنى ($${minOrderUsdt})`
+              : `Specified trade size (${rawAlloc} USDT) is below minimum ($${minOrderUsdt})`,
+          );
+          return;
+        }
+        desiredUsdt = Math.min(parsedManual, safeUsdt);
+      } else {
+        desiredUsdt = Math.min(safeUsdt / remainingSlots, safeUsdt);
+      }
+
+      // Allow exact $1 balance to execute cleanly after the 0.4% fee cushion ($0.996)
+      if (desiredUsdt < 0.5) return;
 
       const entryPrice = Number(best.pair.currentPrice);
       const buyQty = roundQty(desiredUsdt / entryPrice, entryPrice);
@@ -780,11 +794,17 @@ export default function SpotAutoTrader({
         });
       } catch (err: any) {
         cooldownSymbolRef.current[best.pair.symbol] = Date.now() + 90_000;
+        const rawErr = String(err?.message || '');
+        const isNotionalErr = /NOTIONAL/i.test(rawErr);
         appendLog({
           symbol: best.pair.symbol,
           type: 'WARN',
-          msgAr: `🛡️ لم تُنفَّذ صفقة ${best.pair.symbol}: ${err?.message || 'رفض من المستشار الذكي أو بينانس'}`,
-          msgEn: `🛡️ Skipped ${best.pair.symbol}: ${err?.message || 'Rejected by Advisor or exchange'}`,
+          msgAr: isNotionalErr
+            ? `🛡️ منصة بينانس رفضت حجم الصفقة ($${desiredUsdt.toFixed(2)}) لأن الحد الأدنى لهذا الزوج أعلى في التداول الحقيقي.`
+            : `🛡️ لم تُنفَّذ صفقة ${best.pair.symbol}: ${rawErr || 'رفض من المستشار الذكي أو بينانس'}`,
+          msgEn: isNotionalErr
+            ? `🛡️ Binance rejected order size ($${desiredUsdt.toFixed(2)}) — this pair requires a higher live MIN_NOTIONAL.`
+            : `🛡️ Skipped ${best.pair.symbol}: ${rawErr || 'Rejected by Advisor or exchange'}`,
         });
       } finally {
         busyRef.current = false;
@@ -887,6 +907,11 @@ export default function SpotAutoTrader({
   const effectiveStratDefaults = STRATEGY_DEFAULTS[config.strategy];
   const displayedTp = config.executionMode === 'SMART_AUTO' ? effectiveStratDefaults.tp : config.takeProfitPct;
   const displayedSl = config.executionMode === 'SMART_AUTO' ? effectiveStratDefaults.sl : config.stopLossPct;
+  const trimmedAllocUsdt = String(config.allocationUsdt ?? '').trim();
+  const parsedAllocUsdt = trimmedAllocUsdt.length > 0 ? Number(trimmedAllocUsdt) : NaN;
+  const activeMinOrderUsdt = 1;
+  const hasValidCustomAlloc = Number.isFinite(parsedAllocUsdt) && parsedAllocUsdt >= activeMinOrderUsdt;
+  const hasInvalidCustomAlloc = trimmedAllocUsdt.length > 0 && !hasValidCustomAlloc;
 
   return (
     <div className="space-y-4" dir={lang === 'ar' ? 'rtl' : 'ltr'}>
@@ -1014,9 +1039,13 @@ export default function SpotAutoTrader({
               </p>
               <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-400 leading-relaxed">
                 <li>
-                  {lang === 'ar'
-                    ? `يقسّم رصيد الفوري المتاح بأمان على ${config.maxConcurrentTrades} صفقات كحد أقصى بدون أي رافعة أو خطر تصفية.`
-                    : `Safely splits free Spot USDT across up to ${config.maxConcurrentTrades} positions with zero leverage or liquidation risk.`}
+                  {hasValidCustomAlloc
+                    ? lang === 'ar'
+                      ? `يتداول بالمبلغ المحدد لكل صفقة ($${parsedAllocUsdt.toFixed(2)} USDT) بحد أقصى ${config.maxConcurrentTrades} صفقات بدون أي رافعة أو خطر تصفية.`
+                      : `Trades your exact specified amount ($${parsedAllocUsdt.toFixed(2)} USDT per trade) across up to ${config.maxConcurrentTrades} positions with zero leverage or liquidation risk.`
+                    : lang === 'ar'
+                      ? `يقسّم رصيد الفوري المتاح بأمان على ${config.maxConcurrentTrades} صفقات كحد أقصى بدون أي رافعة أو خطر تصفية.`
+                      : `Safely splits free Spot USDT across up to ${config.maxConcurrentTrades} positions with zero leverage or liquidation risk.`}
                 </li>
                 <li>
                   {lang === 'ar'
@@ -1129,7 +1158,44 @@ export default function SpotAutoTrader({
               className="w-full accent-emerald-500 cursor-pointer h-1.5 bg-slate-800 rounded-lg"
             />
 
-            <div className={`grid grid-cols-2 sm:grid-cols-3 gap-2.5 pt-1 ${config.executionMode === 'SMART_AUTO' ? 'opacity-50 pointer-events-none select-none' : ''}`}>
+            {/* Per-Trade Spot Allocation — always editable in BOTH Smart Auto and Manual modes */}
+            <div className="pt-1">
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[10px] font-bold text-slate-200">
+                  {lang === 'ar' ? 'حجم الصفقة المحدد (USDT)' : 'Exact Trade Size (USDT)'}
+                </label>
+                <span className={`text-[10px] font-mono ${hasInvalidCustomAlloc ? 'text-rose-400' : hasValidCustomAlloc ? 'text-emerald-400' : 'text-slate-400'}`}>
+                  {hasInvalidCustomAlloc
+                    ? lang === 'ar'
+                      ? `الحد الأدنى $${activeMinOrderUsdt}`
+                      : `Min $${activeMinOrderUsdt}`
+                    : hasValidCustomAlloc
+                      ? lang === 'ar'
+                        ? `مفعّل: $${parsedAllocUsdt.toFixed(2)} / صفقة`
+                        : `Active: $${parsedAllocUsdt.toFixed(2)} / trade`
+                      : lang === 'ar'
+                        ? 'فارغ = تقسيم تلقائي'
+                        : 'Blank = auto split'}
+                </span>
+              </div>
+              <input
+                type="number"
+                step="0.5"
+                min={activeMinOrderUsdt}
+                placeholder={lang === 'ar' ? `أدخل المبلغ بالـ USDT (حتى لو 1 دولار) — فارغ للتلقائي` : `Enter USDT amount (even $1) — blank for auto`}
+                value={config.allocationUsdt}
+                onChange={(e) => setConfig((prev) => ({ ...prev, allocationUsdt: e.target.value }))}
+                className={`w-full bg-slate-900 border rounded-lg px-2.5 py-2 text-xs font-mono text-white focus:outline-none ${
+                  hasInvalidCustomAlloc
+                    ? 'border-rose-500/70 focus:border-rose-500'
+                    : hasValidCustomAlloc
+                      ? 'border-emerald-500/60 focus:border-emerald-400'
+                      : 'border-slate-700 focus:border-indigo-500'
+                }`}
+              />
+            </div>
+
+            <div className={`grid grid-cols-2 gap-2.5 pt-0.5 ${config.executionMode === 'SMART_AUTO' ? 'opacity-50 pointer-events-none select-none' : ''}`}>
               <div>
                 <label className="text-[10px] font-bold text-emerald-400 block mb-1">
                   {lang === 'ar' ? 'هدف الربح %' : 'Take Profit %'}
@@ -1157,21 +1223,6 @@ export default function SpotAutoTrader({
                   value={displayedSl}
                   onChange={(e) => setConfig((prev) => ({ ...prev, stopLossPct: Math.max(0.3, Math.abs(parseFloat(e.target.value) || 2.0)) }))}
                   className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-rose-300 focus:outline-none focus:border-rose-500"
-                />
-              </div>
-
-              <div className="col-span-2 sm:col-span-1">
-                <label className="text-[10px] font-bold text-slate-300 block mb-1">
-                  {lang === 'ar' ? 'حجم الصفقة (USDT)' : 'Order Size (USDT)'}
-                </label>
-                <input
-                  type="number"
-                  step="1"
-                  min="5"
-                  placeholder={lang === 'ar' ? 'تلقائي' : 'Auto'}
-                  value={config.allocationUsdt}
-                  onChange={(e) => setConfig((prev) => ({ ...prev, allocationUsdt: e.target.value }))}
-                  className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs font-mono text-white focus:outline-none focus:border-indigo-500"
                 />
               </div>
             </div>

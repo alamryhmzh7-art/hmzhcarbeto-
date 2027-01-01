@@ -47,15 +47,17 @@ interface ChartPoint {
   label: string;
 }
 
-const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1D'] as const;
+const TIMEFRAMES = ['1s', '1m', '5m', '15m', '30m', '1h', '2h', '4h', '1D'] as const;
 
 function getIntervalSeconds(tf: string): number {
   switch (tf) {
+    case '1s': return 1;
     case '1m': return 60;
     case '5m': return 300;
     case '15m': return 900;
     case '30m': return 1800;
     case '1h': return 3600;
+    case '2h': return 7200;
     case '4h': return 14400;
     case '1D': return 86400;
     default: return 3600;
@@ -262,8 +264,8 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
       setCandles(cached);
     }
 
-    const limit = interval === '1m' ? 200 : interval === '5m' ? 180 : 160;
-    const refreshMs = interval === '1m' ? 20000 : interval === '5m' ? 35000 : 60000;
+    const limit = interval === '1s' ? 180 : interval === '1m' ? 200 : interval === '5m' ? 180 : 160;
+    const refreshMs = interval === '1s' ? 3000 : interval === '1m' ? 20000 : interval === '5m' ? 35000 : 60000;
     let isCurrent = true;
     const controller = new AbortController();
 
@@ -349,7 +351,9 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
       const label =
         interval === '1D'
           ? d.toISOString().slice(0, 10)
-          : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          : interval === '1s'
+            ? `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+            : `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 
       mapped.push({
         time: ts as UTCTimestamp,
@@ -562,6 +566,9 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
         vertLines: { color: isHighContrast ? '#161b22' : '#181c23' },
         horzLines: { color: isHighContrast ? '#1f2937' : '#181c23' },
       },
+      timeScale: {
+        secondsVisible: interval === '1s',
+      },
     });
 
     candleSeries.applyOptions({
@@ -575,7 +582,7 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
         minMove,
       },
     });
-  }, [isHighContrast, precision, minMove]);
+  }, [isHighContrast, precision, minMove, interval]);
 
   // Populate candlestick & volume series when historical candles update
   useEffect(() => {
@@ -895,13 +902,13 @@ export default function InteractiveChart({ lang, activePair, market = 'spot' }: 
         {/* Timeframes + Indicators + Interactive Chart Tools */}
         <div className="flex items-center gap-1.5 flex-wrap">
           {/* Timeframe Bar */}
-          <div className="flex items-center bg-[#161a1e] p-0.5 rounded-md border border-[#2b3139]" dir="ltr">
+          <div className="flex items-center bg-[#161a1e] p-0.5 rounded-md border border-[#2b3139] overflow-x-auto max-w-full" dir="ltr">
             {TIMEFRAMES.map((tf) => (
               <button
                 key={tf}
                 type="button"
                 onClick={() => setInterval(tf)}
-                className={`px-2 py-1 text-[11px] rounded font-mono font-bold transition cursor-pointer ${
+                className={`px-2 py-1 text-[11px] rounded font-mono font-bold transition cursor-pointer shrink-0 ${
                   interval === tf
                     ? 'bg-[#2b3139] text-[#f0b90b]'
                     : 'text-[#848e9c] hover:text-white'

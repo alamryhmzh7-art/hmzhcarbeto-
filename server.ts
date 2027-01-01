@@ -5390,7 +5390,8 @@ BALANCED REALISTIC RULES:
     const candles: any[] = [];
     const now = Date.now();
     let intervalMs = 24 * 60 * 60 * 1000;
-    if (interval === '1m') intervalMs = 60 * 1000;
+    if (interval === '1s') intervalMs = 1000;
+    else if (interval === '1m') intervalMs = 60 * 1000;
     else if (interval === '5m') intervalMs = 5 * 60 * 1000;
     else if (interval === '15m') intervalMs = 15 * 60 * 1000;
     else if (interval === '30m') intervalMs = 30 * 60 * 1000;
@@ -5401,10 +5402,10 @@ BALANCED REALISTIC RULES:
     else if (interval === '1w') intervalMs = 7 * 24 * 60 * 60 * 1000;
     else if (interval === '1M') intervalMs = 30 * 24 * 60 * 60 * 1000;
 
-    let currPrice = basePrice * 0.95;
+    let currPrice = basePrice * (interval === '1s' ? 0.999 : 0.95);
     for (let i = limit; i >= 0; i--) {
       const openTime = now - (i * intervalMs);
-      const volatility = currPrice * 0.012;
+      const volatility = currPrice * (interval === '1s' ? 0.0004 : 0.012);
       const open = currPrice;
       const change = (Math.sin(i * 0.5) * 0.5 + (Math.random() - 0.48)) * volatility;
       const close = open + change;
@@ -5754,6 +5755,7 @@ BALANCED REALISTIC RULES:
       else if (rawInt === '1d') binanceInterval = '1d';
       else if (rawInt === '3d') binanceInterval = '3d';
       else if (rawInt === '1w') binanceInterval = '1w';
+      else if (rawInt === '1s') binanceInterval = '1s';
       else if (rawInt === '1m') binanceInterval = '1m';
       else if (rawInt === '5m') binanceInterval = '5m';
       else if (rawInt === '15m') binanceInterval = '15m';
@@ -5763,7 +5765,8 @@ BALANCED REALISTIC RULES:
       else if (rawInt === '4h') binanceInterval = '4h';
 
       const limitVal = parseInt(limit as string) || 100;
-      const ttlMs = binanceInterval === '1m' ? 15000
+      const ttlMs = binanceInterval === '1s' ? 2000
+        : binanceInterval === '1m' ? 15000
         : binanceInterval === '5m' ? 30000
         : binanceInterval === '15m' ? 90000
         : binanceInterval === '30m' ? 120000
@@ -5787,8 +5790,9 @@ BALANCED REALISTIC RULES:
             const is1000FuturesAlias = market === 'futures' && cleanSymbol === `1000${spotFallbackSymbol}`;
 
             try {
-              if (market === 'futures') {
+              if (market === 'futures' && binanceInterval !== '1s') {
                 // Try Futures klines first unless rate-limited, then fall back cleanly to Binance Vision public klines
+                // (Note: Binance Futures does not offer 1s klines, so 1s always fetches real-time Spot klines below.)
                 if (Date.now() >= getBinanceBlockUntil('futures', false)) {
                   try {
                     const fRes = await binanceFetch('futures', `https://fapi.binance.com/fapi/v1/klines?symbol=${cleanSymbol}&interval=${binanceInterval}&limit=${limitVal}`);
@@ -5840,7 +5844,9 @@ BALANCED REALISTIC RULES:
               const openTime = new Date(openMs);
               const timeStr = (binanceInterval === '1d' || binanceInterval === '3d' || binanceInterval === '1w' || binanceInterval === '1M')
                 ? openTime.toLocaleDateString('en-US', { day: '2-digit', month: 'short' })
-                : openTime.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+                : binanceInterval === '1s'
+                  ? openTime.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                  : openTime.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
               return {
                 time: timeStr,
