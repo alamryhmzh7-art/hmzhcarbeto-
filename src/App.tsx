@@ -2170,13 +2170,22 @@ export default function App() {
       return;
     }
     // Skip redundant frontend Telegram alert when 24/7 server opportunity radar is actively dispatching alerts
-    if (
-      serverTelegramOppActiveRef.current &&
+    const isOpportunityToast =
       (toast.botId === "full-binance-rebound-hunter" || toast.botId === "rebound-radar") &&
       !(toast.aiExplanationAr || "").includes("تم دخول") &&
-      !(toast.aiExplanationEn || "").includes("Auto-entered")
-    ) {
-      return;
+      !(toast.aiExplanationEn || "").includes("Auto-entered");
+    if (isOpportunityToast) {
+      if (serverTelegramOppActiveRef.current) {
+        return;
+      }
+      // Strict user rule: only send opportunity notifications exceeding 95%
+      const strengthMatch = `${toast.aiExplanationAr || ""} ${toast.aiExplanationEn || ""}`.match(
+        /(?:نسبة الارتداد|Rebound Strength|Confirmed Strength|مؤكد)[^0-9]{0,16}(\d{2,3})\s*%/i
+      );
+      const parsedStrength = strengthMatch ? Number(strengthMatch[1]) : 0;
+      if (!Number.isFinite(parsedStrength) || parsedStrength <= 95) {
+        return;
+      }
     }
 
     // Read from ref to always ensure we get the latest saved token/ID in real-time background threads
@@ -8011,20 +8020,10 @@ export default function App() {
           const futuresAvail = portfolioRef.current.futuresUsdt ?? 0;
           const futuresWalletTotal = Math.max(futuresWalletUsdtRef.current || 0, futuresAvail);
           if (futuresAvail > 0 && futuresWalletTotal > 0) {
-            const activeCount = getActiveTradesCount();
             const oneThird = (futuresWalletTotal / 3) * 0.985;
-            const halfSlice = (futuresWalletTotal / 2) * 0.96;
-            const singleSlice = futuresAvail * 0.94;
-            let entryAmountUsdt = parseFloat(Math.min(oneThird, futuresAvail * 0.985).toFixed(4));
+            // Strict user rule: enter every trade with ONLY 1/3 of balance (never scale up to 1/2 or full balance)
+            const entryAmountUsdt = parseFloat(Math.min(oneThird, futuresAvail * 0.985).toFixed(4));
             let lev = Math.max(1, Math.min(125, Math.round(manualLeverageRef.current || 1)));
-            // Small-balance fallback matching server.ts so accounts < $2 at 8x can still place 1 valid >=$5.1 Binance order
-            if (isLiveTradingRef.current && entryAmountUsdt * lev < 5.25) {
-              if (halfSlice * lev >= 5.25 && futuresAvail >= halfSlice && activeCount < 2) {
-                entryAmountUsdt = parseFloat(Math.min(halfSlice, futuresAvail * 0.96).toFixed(4));
-              } else if (singleSlice * lev >= 5.25 && activeCount === 0) {
-                entryAmountUsdt = parseFloat(singleSlice.toFixed(4));
-              }
-            }
             if (entryAmountUsdt > 0 && entryAmountUsdt * lev < 5.5) {
               lev = Math.min(20, Math.ceil(5.6 / entryAmountUsdt));
             }
@@ -8192,8 +8191,17 @@ export default function App() {
       
       const logsToBatch: any[] = [];
       
-      // Periodic "Best Opportunity" summary for the Radar log (every 3 minutes) — uses strict anti-fakeout rebound engine
-      const currentTimeframe = reboundRadarTimeframeRef.current;
+      // Periodic "Best Opportunity" summary for the Radar log (every 3 minutes) — strictly bound to active horizon
+      const activeSumHorizon = tradingHorizonRef.current;
+      const sumAllowedTfs: string[] =
+        activeSumHorizon === "LONG_TERM"
+          ? ["6h", "1d", "1w", "1M"]
+          : activeSumHorizon === "MEDIUM_TERM"
+            ? ["1h", "2h", "4h"]
+            : ["5m", "15m", "30m"];
+      const currentTimeframe = sumAllowedTfs.includes(reboundRadarTimeframeRef.current)
+        ? reboundRadarTimeframeRef.current
+        : sumAllowedTfs[0];
       if (now - lastRadarSummaryTimeRef.current > 180000) {
         const btcPairRadarSum = availablePairs.find((p) => p.symbol === "BTC/USDT");
         const btcTrendSum: "UP" | "DOWN" | "SIDEWAYS" = btcPairRadarSum
@@ -8202,26 +8210,37 @@ export default function App() {
 
         const bestCandidate = availablePairs.reduce((best, coin) => {
           if (hasActiveTradeOnSymbol(coin.symbol)) return best;
-          let hist = priceHistory5mRef.current[coin.symbol] || [];
+          let hist: any[] = [];
           if (currentTimeframe === "1m") hist = priceHistoryRef.current[coin.symbol] || [];
-          if (currentTimeframe === "15m") hist = priceHistory15mRef.current[coin.symbol] || [];
-          if (currentTimeframe === "30m") hist = priceHistory30mRef.current[coin.symbol] || [];
-          if (currentTimeframe === "1h") hist = priceHistory1hRef.current[coin.symbol] || [];
-          if (currentTimeframe === "2h") hist = priceHistory2hRef.current[coin.symbol] || [];
-          if (currentTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
-          if (currentTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
-          if (currentTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "5m") hist = priceHistory5mRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "15m") hist = priceHistory15mRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "30m") hist = priceHistory30mRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "1h") hist = priceHistory1hRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "2h") hist = priceHistory2hRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "4h") hist = priceHistory4hRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "1d") hist = priceHistory1dRef.current[coin.symbol] || [];
+          else if (currentTimeframe === "1w") hist = priceHistory1wRef.current[coin.symbol] || [];
 
-          const hist15m = priceHistory15mRef.current[coin.symbol] || [];
-          const hist1h = priceHistory1hRef.current[coin.symbol] || [];
-          if (hist.length < 6 && hist15m.length < 6) return best;
+          const histAnchor =
+            activeSumHorizon === "LONG_TERM"
+              ? (priceHistory1dRef.current[coin.symbol] || [])
+              : activeSumHorizon === "MEDIUM_TERM"
+                ? (priceHistory4hRef.current[coin.symbol] || [])
+                : (priceHistory15mRef.current[coin.symbol] || []);
+          const histMacro =
+            activeSumHorizon === "LONG_TERM"
+              ? (priceHistory1wRef.current[coin.symbol] || [])
+              : activeSumHorizon === "MEDIUM_TERM"
+                ? (priceHistory4hRef.current[coin.symbol] || [])
+                : (priceHistory1hRef.current[coin.symbol] || []);
+          if (hist.length < 6 && histAnchor.length < 6) return best;
 
           const rb = detectFirstCandleRebound({
             symbol: coin.symbol,
             currentPrice: coin.currentPrice,
-            hist5m: hist.length >= 6 ? hist : hist15m,
-            hist15m,
-            hist1h,
+            hist5m: hist.length >= 6 ? hist : histAnchor,
+            hist15m: histAnchor.length >= 6 ? histAnchor : hist,
+            hist1h: histMacro.length >= 6 ? histMacro : hist,
             volume24h: coin.volume24h,
             change24h: coin.change24h,
             rsi: coin.rsi,
@@ -8744,7 +8763,14 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
             algoAutoSearchPair: fullBinanceReboundScanEnabled,
             fullBinanceReboundScan: fullBinanceReboundScanEnabled,
             reboundMinStrength: reboundAutoEnterMinStrength,
-            reboundTimeframe: reboundRadarTimeframe,
+            reboundTimeframe: (() => {
+              const allowed = tradingHorizon === "LONG_TERM"
+                ? ["6h", "1d", "1w", "1M"]
+                : tradingHorizon === "MEDIUM_TERM"
+                  ? ["1h", "2h", "4h"]
+                  : ["5m", "15m", "30m"];
+              return allowed.includes(reboundRadarTimeframe) ? reboundRadarTimeframe : allowed[0];
+            })(),
             tradingHorizon,
             horizonOverrides,
             activeSymbol: activePair?.symbol || "BTC/USDT",
@@ -8823,7 +8849,14 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
           whaleMinUsd: protectionSettings.telegramWhaleMinUsd || 500000,
           whaleCooldownSec: protectionSettings.telegramWhaleCooldownSec || 300,
           opportunityAlertsEnabled: true,
-          reboundTimeframe: reboundRadarTimeframe || "5m",
+          reboundTimeframe: (() => {
+            const allowed = tradingHorizon === "LONG_TERM"
+              ? ["6h", "1d", "1w", "1M"]
+              : tradingHorizon === "MEDIUM_TERM"
+                ? ["1h", "2h", "4h"]
+                : ["5m", "15m", "30m"];
+            return allowed.includes(reboundRadarTimeframe) ? reboundRadarTimeframe : allowed[0];
+          })(),
           reboundMinStrength: reboundAutoEnterMinStrength || 78,
           tradingHorizon: tradingHorizon || "SHORT_TERM",
           lang: lang === "en" ? "en" : "ar",

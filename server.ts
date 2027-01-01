@@ -1827,6 +1827,10 @@ async function startServer() {
         dedupKey = `err:${normSym}`;
         cooldownMs = 180000;
       } else if (evt.id.startsWith('srv-opp-')) {
+        // Strict user rule: only send opportunity alerts exceeding 95% (> 95)
+        if (!Number.isFinite(Number(evt.chartSpec?.strengthPct)) || Number(evt.chartSpec?.strengthPct) <= 95) {
+          return;
+        }
         // Group opportunity alerts per symbol + direction + timeframe so each timeframe can alert cleanly without spam
         const evtTf = evt.chartSpec?.timeframe || 'ANY';
         dedupKey = `opp:${normSym}:${evt.id.includes('-BEARISH') ? 'BEARISH' : evt.id.includes('-BULLISH') ? 'BULLISH' : 'ANY'}:${evtTf}`;
@@ -2262,11 +2266,16 @@ async function startServer() {
     isTestnet?: boolean;
     force?: boolean;
   } = {}) => {
-    const allowedTf = new Set(['5m', '15m', '30m', '1h', '2h', '4h', '6h', '1d', '1w', '1M']);
-    const rawTf = String(opts.timeframe || '5m').trim();
-    const timeframe = allowedTf.has(rawTf) ? rawTf : resolveCanonicalReboundTf(rawTf);
-    const minStrength = Math.max(68, Math.min(98, Number(opts.minStrength) || 75));
     const horizon = normalizeTradingHorizon(opts.horizon);
+    const allowedForHorizon = getTimeframesForHorizon(horizon);
+    const allowedTf = new Set(['5m', '15m', '30m', '1h', '2h', '4h', '6h', '1d', '1w', '1M']);
+    const rawTf = String(opts.timeframe || allowedForHorizon[0]).trim();
+    const resolvedTf = allowedTf.has(rawTf) ? (rawTf as SupportedScanTimeframe) : resolveCanonicalReboundTf(rawTf);
+    // Strict horizon ↔ timeframe invariant: never allow scanning 5m when MEDIUM_TERM or LONG_TERM is selected
+    const timeframe: SupportedScanTimeframe = allowedForHorizon.includes(resolvedTf)
+      ? resolvedTf
+      : allowedForHorizon[0];
+    const minStrength = Math.max(60, Math.min(98, Number(opts.minStrength) || 75));
     const sideBias = opts.sideBias || 'NEUTRAL';
     const leverage = Math.max(1, Math.min(50, Number(opts.leverage) || 8));
     const isTestnet = opts.isTestnet === true;
@@ -2412,27 +2421,32 @@ async function startServer() {
         const batch = shortlist.slice(i, i + 6);
         const batchResults = await Promise.allSettled(
           batch.map(async (coin): Promise<ReboundScanCandidate | null> => {
-            const advisorTf = resolveCanonicalReboundTf(timeframe);
-            const [histTf, hist15m, hist1h] = await Promise.all([
+            const advisorTf = timeframe;
+            const anchorTf: SupportedScanTimeframe =
+              horizon === 'LONG_TERM' ? '1d' : horizon === 'MEDIUM_TERM' ? '4h' : '15m';
+            const macroTf: SupportedScanTimeframe =
+              horizon === 'LONG_TERM' ? '1w' : horizon === 'MEDIUM_TERM' ? '4h' : '30m';
+            const [histTf, histAnchorRaw, histMacroRaw] = await Promise.all([
               fetchAdvisorBars(coin.rawSymbol, advisorTf, advisorTf === '5m' ? 30 : 28, isTestnet),
-              advisorTf === '15m'
+              advisorTf === anchorTf
                 ? Promise.resolve<EngineKlineBar[]>([])
-                : fetchAdvisorBars(coin.rawSymbol, '15m', 48, isTestnet),
-              advisorTf === '1h'
+                : fetchAdvisorBars(coin.rawSymbol, anchorTf, 48, isTestnet),
+              advisorTf === macroTf || macroTf === anchorTf
                 ? Promise.resolve<EngineKlineBar[]>([])
-                : fetchAdvisorBars(coin.rawSymbol, '1h', 30, isTestnet),
+                : fetchAdvisorBars(coin.rawSymbol, macroTf, 30, isTestnet),
             ]);
-            const effective15m = advisorTf === '15m' ? histTf : hist15m;
-            const effective1h = advisorTf === '1h' ? histTf : hist1h;
-            const effectivePrimary = histTf.length >= 6 ? histTf : effective15m;
+            const effectiveAnchor = advisorTf === anchorTf ? histTf : histAnchorRaw;
+            const effectiveMacro =
+              advisorTf === macroTf ? histTf : (macroTf === anchorTf ? effectiveAnchor : histMacroRaw);
+            const effectivePrimary = histTf.length >= 6 ? histTf : effectiveAnchor;
             if (effectivePrimary.length < 6) return null;
 
             const preInputs: EngineInputs = {
               symbol: coin.symbol,
               currentPrice: coin.price,
               hist5m: effectivePrimary,
-              hist15m: effective15m.length >= 6 ? effective15m : effectivePrimary,
-              hist1h: effective1h,
+              hist15m: effectiveAnchor.length >= 6 ? effectiveAnchor : effectivePrimary,
+              hist1h: effectiveMacro.length >= 6 ? effectiveMacro : effectivePrimary,
               volume24h: coin.volume24h,
               change24h: coin.change24h,
               btcTrend,
@@ -2450,7 +2464,7 @@ async function startServer() {
 
             const dirSide: 'BUY' | 'SELL' = rb.direction === 'BEARISH' ? 'SELL' : 'BUY';
             const srCheck = evaluateSupportResistanceGuard(enrichedInputs, dirSide);
-            const rsi1h = calculateWilderRsi(effective1h.map((b) => b.price), 14) ?? derived.rsi;
+            const rsi1h = calculateWilderRsi(effectiveMacro.map((b) => b.price), 14) ?? derived.rsi;
 
             const volRatio = computeEffectiveVolRatio(effectivePrimary);
 
@@ -2459,7 +2473,7 @@ async function startServer() {
               horizon: hProfile.id,
               direction: planDir,
               currentPrice: coin.price,
-              bars: effective15m.length >= 8 ? effective15m : effectivePrimary,
+              bars: effectiveAnchor.length >= 8 ? effectiveAnchor : effectivePrimary,
               high24h: coin.high24h,
               low24h: coin.low24h,
               leverage,
@@ -3432,18 +3446,8 @@ BALANCED REALISTIC RULES:
 
       const totalFuturesBal = Math.max(walletBalance, availableBalance);
       const oneThirdMargin = (totalFuturesBal / 3) * 0.985;
-      const halfMargin = (totalFuturesBal / 2) * 0.96;
-      const singleMargin = availableBalance * 0.94;
-
-      let margin = Math.min(oneThirdMargin, availableBalance * 0.985);
-      // Small-balance fallback: if 1/3 wallet * manual leverage cannot meet Binance $5+ min notional, scale to 1/2 or 1 trade
-      if (margin * effectiveManualLev < 5.25) {
-        if (halfMargin * effectiveManualLev >= 5.25 && availableBalance >= halfMargin && activePositions.length < 2) {
-          margin = Math.min(halfMargin, availableBalance * 0.96);
-        } else if (singleMargin * effectiveManualLev >= 5.25 && activePositions.length === 0) {
-          margin = singleMargin;
-        }
-      }
+      // Strict user rule: enter every trade with ONLY 1/3 of balance (never scale up to 1/2 or full balance)
+      const margin = Math.min(oneThirdMargin, availableBalance * 0.985);
       if (margin <= 0) return;
 
       if (margin * maxLevCap < 5.10) {
@@ -3455,8 +3459,8 @@ BALANCED REALISTIC RULES:
             symbol: 'BINANCE_MIN',
             timestamp: nowMs,
             isVolatilityWarning: true,
-            aiExplanationAr: `⚠️ [تنبيه الرصيد والرافعة] الرصيد المتاح ($${availableBalance.toFixed(2)}) مع الرافعة الحالية (${maxLevCap}x) يساوي $${(margin * maxLevCap).toFixed(2)} وهو أقل من الحد الأدنى لصفقات بينانس ($5.10). ارفع الرافعة اليدوية أو زِد رصيد العقود الآجلة.`,
-            aiExplanationEn: `⚠️ [Balance/Leverage Alert] Available margin ($${availableBalance.toFixed(2)}) at ${maxLevCap}x produces $${(margin * maxLevCap).toFixed(2)}, below Binance's $5.10 minimum order notional.`
+            aiExplanationAr: `⚠️ [تنبيه الرصيد والرافعة] ثلث الرصيد ($${margin.toFixed(2)}) مع الرافعة الحالية (${maxLevCap}x) يساوي $${(margin * maxLevCap).toFixed(2)} وهو أقل من الحد الأدنى لصفقات بينانس ($5.10). تم الالتزام بقاعدة الثلث وعدم زيادة حجم الدخول.`,
+            aiExplanationEn: `⚠️ [Balance/Leverage Alert] 1/3 margin ($${margin.toFixed(2)}) at ${maxLevCap}x produces $${(margin * maxLevCap).toFixed(2)}, below Binance's $5.10 minimum order notional.`
           });
         }
         return;
@@ -4066,7 +4070,8 @@ BALANCED REALISTIC RULES:
     try {
       const horizon = normalizeTradingHorizon(effectiveTg.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
       const horizonTfs = getTimeframesForHorizon(horizon);
-      const minStr = Math.max(68, Math.min(95, Number(effectiveTg.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78)));
+      // Strict user rule: only send opportunity notifications exceeding 95% (96%–98%)
+      const minAlertStr = 96;
       const isTestnet = autopilotSession?.useTestnet === true;
       const lev = Math.max(1, Math.min(50, Number(autopilotSession?.leverage) || 8));
 
@@ -4078,7 +4083,7 @@ BALANCED REALISTIC RULES:
         try {
           const hunt = await scanAllBinanceForBestRebound({
             timeframe: scanTf,
-            minStrength: minStr,
+            minStrength: minAlertStr,
             horizon,
             sideBias: autopilotSession?.sideBias,
             leverage: lev,
@@ -4088,7 +4093,7 @@ BALANCED REALISTIC RULES:
           const confirmedList = (hunt.topConfirmed && hunt.topConfirmed.length > 0
             ? hunt.topConfirmed
             : (hunt.bestConfirmed ? [hunt.bestConfirmed] : [])
-          ).filter((c) => c && c.isStrongConfirmed && c.strengthPct >= minStr && (c.signal === 'BUY' || c.signal === 'SELL'));
+          ).filter((c) => c && c.isStrongConfirmed && c.strengthPct > 95 && (c.signal === 'BUY' || c.signal === 'SELL'));
 
           for (const top of confirmedList) {
             if (alertsSentThisTick >= maxAlertsPerTick) break;
@@ -4196,6 +4201,637 @@ BALANCED REALISTIC RULES:
     void runServerOpportunityRadarTick();
   }, 60000);
 
+  // Interactive 24/7 Telegram Coin Analysis Bot (long-polling getUpdates, strict authorized chatId only)
+  const ARABIC_COIN_ALIASES: Record<string, string> = {
+    'بيتكوين': 'BTC',
+    'بتكوين': 'BTC',
+    'البيتكوين': 'BTC',
+    'البتكوين': 'BTC',
+    'ايثريوم': 'ETH',
+    'إيثريوم': 'ETH',
+    'ايثيريوم': 'ETH',
+    'إيثيريوم': 'ETH',
+    'الايثريوم': 'ETH',
+    'الإيثريوم': 'ETH',
+    'سولانا': 'SOL',
+    'السولانا': 'SOL',
+    'ريبل': 'XRP',
+    'الريبل': 'XRP',
+    'بينانس': 'BNB',
+    'دوج': 'DOGE',
+    'دوجكوين': 'DOGE',
+    'كاردانو': 'ADA',
+    'ادا': 'ADA',
+    'أدا': 'ADA',
+    'افاكس': 'AVAX',
+    'أفاكس': 'AVAX',
+    'لينك': 'LINK',
+    'تون': 'TON',
+    'تونكوين': 'TON',
+    'سوي': 'SUI',
+    'اربيترام': 'ARB',
+    'أربيتروم': 'ARB',
+    'اربيتروم': 'ARB',
+    'اوبتيميزم': 'OP',
+    'أوبتيميزم': 'OP',
+    'شيب': 'SHIB',
+    'شيبا': 'SHIB',
+    'بيبي': 'PEPE',
+    'ترون': 'TRX',
+    'لايتكوين': 'LTC',
+    'دوت': 'DOT',
+    'بولكادوت': 'DOT',
+    'نير': 'NEAR',
+    'ابتوس': 'APT',
+    'أبتوس': 'APT',
+    'اتوم': 'ATOM',
+    'أتوم': 'ATOM',
+    'بوليجون': 'POL',
+    'ماتيك': 'POL',
+    'انجكتيف': 'INJ',
+    'إنجكتيف': 'INJ',
+    'فيتش': 'FET',
+    'رندر': 'RENDER',
+    'بونك': 'BONK',
+    'ويف': 'WIF',
+    'ايثينا': 'ENA',
+    'إيثينا': 'ENA',
+    'ستيلار': 'XLM',
+    'فيل': 'FIL',
+    'فايلكوين': 'FIL',
+    'جالا': 'GALA',
+    'وورلدكوين': 'WLD',
+    'يوني': 'UNI',
+    'اف': 'AAVE',
+    'أفي': 'AAVE',
+    'ساند': 'SAND',
+    'مانا': 'MANA',
+    'الذهب': 'PAXG',
+    'ذهب': 'PAXG',
+  };
+
+  type ParsedTelegramCommand =
+    | { kind: 'HELP' }
+    | { kind: 'STATUS' }
+    | { kind: 'ANALYZE'; coinBase: string; explicitTf?: SupportedScanTimeframe; explicitHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' }
+    | { kind: 'IGNORE' };
+
+  const parseTelegramCommand = (rawInput: string): ParsedTelegramCommand => {
+    const cleaned = String(rawInput || '')
+      .replace(/[\u200E\u200F\u061C]/g, '')
+      .replace(/@[A-Za-z0-9_]+/g, ' ')
+      .trim();
+    if (!cleaned || cleaned.length > 80) return { kind: 'IGNORE' };
+
+    const low = cleaned.toLowerCase().replace(/^[/!$#]+/, '').trim();
+    if (
+      /^(start|help|menu|commands|cmd|مساعدة|مساعده|اوامر|أوامر|الاوامر|الأوامر|منو|مرحبا|هلا|اهلا|أهلا)$/.test(low)
+    ) {
+      return { kind: 'HELP' };
+    }
+    if (/^(status|state|health|horizon|الحالة|الحاله|حالة|حاله|السيرفر|المدى|وضع)$/.test(low)) {
+      return { kind: 'STATUS' };
+    }
+
+    let explicitHorizon: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' | undefined;
+    let explicitTf: SupportedScanTimeframe | undefined;
+
+    const rawTokens = cleaned
+      .replace(/^[/]+/, '')
+      .replace(/[,:;!?؟،()[\]{}]+/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+
+    const remaining: string[] = [];
+    const verbSet = new Set([
+      'analyze', 'analysis', 'check', 'scan', 'price', 'chart', 'rebound', 'coin', 'token',
+      'تحليل', 'حلل', 'افحص', 'فحص', 'شوف', 'اخبار', 'أخبار', 'توقع', 'توقعات', 'عملة', 'عمله',
+      'العملة', 'العمله', 'سعر', 'فريم', 'مدى', 'مدي', 'على', 'علا', 'في', 'عن', 'لي', 'لنا', 'الارتداد', 'ارتداد',
+    ]);
+
+    for (const tok of rawTokens) {
+      const tLow = tok.toLowerCase().replace(/^[$#]+/, '');
+      if (tok === '1M' || tLow === '1mo' || tLow === 'شهر' || tLow === 'شهري') {
+        explicitTf = '1M';
+        explicitHorizon = 'LONG_TERM';
+        continue;
+      }
+      if (/^(5m|15m|30m|1h|2h|4h|6h|1d|1w)$/.test(tLow)) {
+        explicitTf = tLow as SupportedScanTimeframe;
+        if (tLow === '5m' || tLow === '15m' || tLow === '30m') explicitHorizon = 'SHORT_TERM';
+        else if (tLow === '1h' || tLow === '2h' || tLow === '4h') explicitHorizon = 'MEDIUM_TERM';
+        else explicitHorizon = 'LONG_TERM';
+        continue;
+      }
+      if (tLow === 'short' || tLow === 'قصير' || tLow === 'القصير') {
+        explicitHorizon = 'SHORT_TERM';
+        continue;
+      }
+      if (tLow === 'medium' || tLow === 'mid' || tLow === 'متوسط' || tLow === 'المتوسط') {
+        explicitHorizon = 'MEDIUM_TERM';
+        continue;
+      }
+      if (tLow === 'long' || tLow === 'طويل' || tLow === 'الطويل') {
+        explicitHorizon = 'LONG_TERM';
+        continue;
+      }
+      if (tLow === 'ساعة' || tLow === 'ساعه') { explicitTf = '1h'; explicitHorizon = 'MEDIUM_TERM'; continue; }
+      if (tLow === 'ساعتين') { explicitTf = '2h'; explicitHorizon = 'MEDIUM_TERM'; continue; }
+      if (tLow === 'يوم' || tLow === 'يومي') { explicitTf = '1d'; explicitHorizon = 'LONG_TERM'; continue; }
+      if (tLow === 'اسبوع' || tLow === 'أسبوع' || tLow === 'اسبوعي' || tLow === 'أسبوعي') { explicitTf = '1w'; explicitHorizon = 'LONG_TERM'; continue; }
+      if (verbSet.has(tLow)) continue;
+      remaining.push(tok.replace(/^[$#]+/, ''));
+    }
+
+    if (remaining.length === 0) return { kind: 'IGNORE' };
+
+    for (const tok of remaining) {
+      const arAlias = ARABIC_COIN_ALIASES[tok.trim()] || ARABIC_COIN_ALIASES[tok.trim().toLowerCase()];
+      if (arAlias) {
+        return { kind: 'ANALYZE', coinBase: arAlias, explicitTf, explicitHorizon };
+      }
+    }
+
+    // Only accept clean ASCII ticker-like tokens when 1-2 tokens remain
+    if (remaining.length <= 2) {
+      const candidate = remaining[0].toUpperCase().replace(/[^A-Z0-9/]/g, '');
+      const stripped = candidate.replace(/\/USDT$/, '').replace(/USDT$/, '').replace(/\/$/, '');
+      if (/^[A-Z0-9]{2,12}$/.test(stripped) && !/^\d+$/.test(stripped)) {
+        return { kind: 'ANALYZE', coinBase: stripped, explicitTf, explicitHorizon };
+      }
+    }
+
+    return { kind: 'IGNORE' };
+  };
+
+  const formatPriceForTg = (price: number): string => {
+    if (!Number.isFinite(price) || price <= 0) return '0';
+    if (price >= 1000) return price.toFixed(2);
+    if (price >= 10) return price.toFixed(3);
+    if (price >= 1) return price.toFixed(4);
+    if (price >= 0.01) return price.toFixed(5);
+    return price.toFixed(6);
+  };
+
+  const analyzeCoinForTelegram = async (
+    coinBase: string,
+    opts?: { explicitTf?: SupportedScanTimeframe; explicitHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' }
+  ): Promise<{ found: boolean; text: string; chartSpec?: Omit<CandlestickChartOptions, 'candles'> }> => {
+    const effectiveTg = getEffectiveTelegramConfig();
+    const activeHorizon = normalizeTradingHorizon(
+      opts?.explicitHorizon || effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+    );
+    const horizonAr = formatHorizonLabel(activeHorizon, 'ar');
+    const isTestnet = autopilotSession?.useTestnet === true;
+
+    const candidates = coinBase.startsWith('1000')
+      ? [`${coinBase}USDT`]
+      : [`${coinBase}USDT`, `1000${coinBase}USDT`];
+
+    let resolvedSym = '';
+    let price = 0;
+    let change24h = 0;
+    let volume24h = 0;
+
+    for (const sym of candidates) {
+      const cached = autopilotState.tickersCache.data[sym];
+      if (cached && cached.price > 0) {
+        resolvedSym = sym;
+        price = cached.price;
+        change24h = cached.change24h || 0;
+        volume24h = cached.volume24h || 0;
+        break;
+      }
+    }
+
+    if (!resolvedSym) {
+      for (const sym of candidates) {
+        try {
+          const fResp = await fetch(
+            `https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(sym)}`,
+            { signal: AbortSignal.timeout(5000) }
+          );
+          if (fResp.ok) {
+            const d: any = await fResp.json().catch(() => null);
+            const p = parseFloat(d?.lastPrice || '0');
+            if (p > 0) {
+              resolvedSym = sym;
+              price = p;
+              change24h = parseFloat(d?.priceChangePercent || '0') || 0;
+              volume24h = parseFloat(d?.quoteVolume || '0') || 0;
+              autopilotState.tickersCache.data[sym] = { price, change24h, volume24h };
+              break;
+            }
+          }
+        } catch { /* try vision mirror */ }
+        try {
+          const spotSym = sym.startsWith('1000') ? sym.slice(4) : sym;
+          const vResp = await fetch(
+            `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(spotSym)}`,
+            { signal: AbortSignal.timeout(5000) }
+          );
+          if (vResp.ok) {
+            const d: any = await vResp.json().catch(() => null);
+            const p = parseFloat(d?.lastPrice || '0');
+            if (p > 0) {
+              resolvedSym = spotSym;
+              price = p;
+              change24h = parseFloat(d?.priceChangePercent || '0') || 0;
+              volume24h = parseFloat(d?.quoteVolume || '0') || 0;
+              autopilotState.tickersCache.data[spotSym] = { price, change24h, volume24h };
+              break;
+            }
+          }
+        } catch { /* try next */ }
+      }
+    }
+
+    if (!resolvedSym || price <= 0) {
+      return {
+        found: false,
+        text: `⚠️ لم أجد عملة باسم (${coinBase}) على بينانس.\nجرّب إرسال رمز العملة مثل: BTC أو SOL أو ETH 4h`,
+      };
+    }
+
+    const displaySym = resolvedSym.endsWith('USDT')
+      ? `${resolvedSym.slice(0, -4)}/USDT`
+      : `${coinBase}/USDT`;
+    const horizonTfs = getTimeframesForHorizon(activeHorizon);
+    const targetTfs: SupportedScanTimeframe[] = opts?.explicitTf
+      ? [opts.explicitTf]
+      : horizonTfs;
+
+    // Strictly bind anchor & macro bars to the selected horizon (no 5m/15m leakage on Medium/Long)
+    const secondaryTf: SupportedScanTimeframe =
+      activeHorizon === 'LONG_TERM' ? '1d' : activeHorizon === 'MEDIUM_TERM' ? '4h' : '15m';
+    const macroTf: SupportedScanTimeframe =
+      activeHorizon === 'LONG_TERM' ? '1w' : activeHorizon === 'MEDIUM_TERM' ? '4h' : '30m';
+
+    const [anchorBars, macroBars, btcTrend] = await Promise.all([
+      fetchAdvisorBars(resolvedSym, secondaryTf, 48, isTestnet),
+      macroTf === secondaryTf
+        ? Promise.resolve<EngineKlineBar[]>([])
+        : fetchAdvisorBars(resolvedSym, macroTf, 36, isTestnet),
+      resolveBtcMacroTrend(isTestnet),
+    ]);
+    const effectiveMacroBars = macroTf === secondaryTf ? anchorBars : macroBars;
+
+    const hProfile = resolveEffectiveHorizonProfile(activeHorizon);
+
+    type TfEval = {
+      tf: SupportedScanTimeframe;
+      bars: EngineKlineBar[];
+      dec: ReturnType<typeof evaluateTradeDecision>;
+      rebound: ReturnType<typeof detectFirstCandleRebound>;
+      srBuy: ReturnType<typeof evaluateSupportResistanceGuard>;
+      srSell: ReturnType<typeof evaluateSupportResistanceGuard>;
+      derived: ReturnType<typeof deriveMarketMetrics>;
+      strictlyConfirmed: boolean;
+      volRatio: number;
+      rsiTf: number;
+      rsiSecondary: number;
+      plan: ReturnType<typeof computeHorizonTradePlan>;
+      direction: 'LONG' | 'SHORT';
+      support: number;
+      resistance: number;
+      rankScore: number;
+    };
+
+    const rsiSecondaryFallback = calculateWilderRsi(
+      anchorBars.map((b) => b.price).filter((p) => p > 0),
+      14
+    );
+
+    const evals: TfEval[] = [];
+    for (const tf of targetTfs) {
+      const bars = tf === secondaryTf && anchorBars.length >= 8
+        ? anchorBars
+        : tf === macroTf && effectiveMacroBars.length >= 8
+          ? effectiveMacroBars
+          : await fetchAdvisorBars(resolvedSym, tf, 42, isTestnet);
+      if (!Array.isArray(bars) || bars.length < 6) continue;
+
+      const preInputs: EngineInputs = {
+        symbol: displaySym,
+        currentPrice: price,
+        hist5m: bars,
+        hist15m: anchorBars.length >= 6 ? anchorBars : bars,
+        hist1h: effectiveMacroBars.length >= 6 ? effectiveMacroBars : bars,
+        volume24h,
+        change24h,
+        btcTrend,
+        horizon: activeHorizon,
+      };
+      const derived = deriveMarketMetrics(preInputs);
+      const enriched: EngineInputs = {
+        ...preInputs,
+        rsi: derived.rsi,
+        whaleActivity: derived.whaleActivity,
+        horizon: activeHorizon,
+      };
+      const dec = evaluateTradeDecision(enriched);
+      const rebound = detectFirstCandleRebound(enriched);
+      const srBuy = evaluateSupportResistanceGuard(enriched, 'BUY');
+      const srSell = evaluateSupportResistanceGuard(enriched, 'SELL');
+      const rbDirSide: 'BUY' | 'SELL' = rebound.direction === 'BEARISH' ? 'SELL' : 'BUY';
+      const srActive = rbDirSide === 'SELL' ? srSell : srBuy;
+      const strictlyConfirmed =
+        rebound.isStrongConfirmed &&
+        !rebound.isFakeoutWarning &&
+        rebound.signal === rbDirSide &&
+        srActive.passed;
+
+      const tfCloses = bars.map((b) => b.price).filter((p) => p > 0);
+      const rsiTf = calculateWilderRsi(tfCloses, 14) ?? derived.rsi;
+      const rsiSecondary = rsiSecondaryFallback ?? rsiTf;
+      const volRatio = computeEffectiveVolRatio(bars);
+      const lows = bars.slice(-24).map((b) => b.low ?? b.price).filter((v) => v > 0);
+      const highs = bars.slice(-24).map((b) => b.high ?? b.price).filter((v) => v > 0);
+      const support = lows.length > 0 ? Math.min(...lows) : price * 0.985;
+      const resistance = highs.length > 0 ? Math.max(...highs) : price * 1.015;
+
+      const direction: 'LONG' | 'SHORT' = strictlyConfirmed
+        ? (rebound.direction === 'BULLISH' ? 'LONG' : 'SHORT')
+        : rebound.direction === 'BEARISH'
+          ? 'SHORT'
+          : rebound.direction === 'BULLISH'
+            ? 'LONG'
+            : dec.action === 'SELL'
+              ? 'SHORT'
+              : dec.action === 'BUY'
+                ? 'LONG'
+                : (change24h >= 0 ? 'LONG' : 'SHORT');
+
+      const plan = computeHorizonTradePlan({
+        horizon: activeHorizon,
+        direction,
+        currentPrice: price,
+        bars,
+        leverage: hProfile.risk.recommendedLeverage,
+        confirmationStatus: strictlyConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
+      });
+
+      const rankScore =
+        (strictlyConfirmed ? 1000 : 0) +
+        (rebound.strengthPct || 0) * 5 +
+        (dec.score || 0);
+
+      evals.push({
+        tf,
+        bars,
+        dec,
+        rebound,
+        srBuy,
+        srSell,
+        derived,
+        strictlyConfirmed,
+        volRatio,
+        rsiTf,
+        rsiSecondary,
+        plan,
+        direction,
+        support,
+        resistance,
+        rankScore,
+      });
+    }
+
+    if (evals.length === 0) {
+      return {
+        found: false,
+        text: `⚠️ تعذّر جلب شموع ${displaySym} حالياً من بينانس. حاول بعد لحظات.`,
+      };
+    }
+
+    evals.sort((a, b) => b.rankScore - a.rankScore);
+    const best = evals[0];
+    const isLong = best.direction === 'LONG';
+    const dirLabel = isLong ? 'صعودي (LONG 📈)' : 'هبوطي (SHORT 📉)';
+    const confirmTag = best.strictlyConfirmed
+      ? '✅ مؤكد وقوي'
+      : best.rebound.isFakeoutWarning
+        ? '⚠️ ضعيف / محتمل كاذب'
+        : '⏳ قيد التشكّل (يُفضّل انتظار تأكيد)';
+    const confidence = best.strictlyConfirmed
+      ? Math.max(72, Math.min(96, best.rebound.strengthPct))
+      : Math.max(45, Math.min(82, Math.round(((best.rebound.strengthPct || 0) * 0.4) + (best.dec.score * 0.6))));
+    const changeSign = change24h >= 0 ? '+' : '';
+    const tfSummary = targetTfs.length > 1 ? ` (تم فحص: ${targetTfs.join(' / ')})` : '';
+    const otherTfNotes = evals.length > 1
+      ? '\n📊 ملخص باقي الفريمات: ' + evals.map((e) => `${e.tf}:${e.strictlyConfirmed ? '✅' : ''}${e.rebound.strengthPct || e.dec.score}%`).join(' | ')
+      : '';
+    const rsiLine = best.tf === secondaryTf
+      ? `📈 RSI(${best.tf}): ${best.rsiTf.toFixed(1)} | الفوليوم: ${best.volRatio.toFixed(2)}x | BTC: ${btcTrend}`
+      : `📈 RSI(${best.tf}): ${best.rsiTf.toFixed(1)} | RSI(${secondaryTf}): ${best.rsiSecondary.toFixed(1)} | الفوليوم: ${best.volRatio.toFixed(2)}x | BTC: ${btcTrend}`;
+
+    const text =
+      `🔍 [تحليل ${horizonAr}] ${displaySym} — ${dirLabel}\n` +
+      `💵 السعر: $${formatPriceForTg(price)} (${changeSign}${change24h.toFixed(2)}% / 24h)\n` +
+      `⏳ المدى: ${horizonAr} • الفريم الأقوى: ${best.tf}${tfSummary}\n` +
+      `🧭 التوقع: ${isLong ? 'صعودي 📈' : 'هبوطي 📉'} (${confidence}%) • الحالة: ${confirmTag}\n` +
+      `🛡️ قوة الارتداد: ${best.rebound.strengthPct}% | تقييم المحرك: ${best.dec.score}/100\n` +
+      `📌 النوع: ${best.rebound.directionLabelAr}\n` +
+      `📖 الشرح: ${best.rebound.verdictAr}\n` +
+      `💡 النصيحة: ${best.rebound.adviceAr}\n` +
+      `${rsiLine}\n` +
+      `🧱 الدعم: $${formatPriceForTg(best.support)} | المقاومة: $${formatPriceForTg(best.resistance)}\n` +
+      `🎯 الدخول: $${formatPriceForTg(best.plan.entryMin)} – $${formatPriceForTg(best.plan.entryMax)}\n` +
+      `✅ TP1: $${formatPriceForTg(best.plan.targets[0].price)} (+${best.plan.targets[0].pct}%) | TP2: $${formatPriceForTg(best.plan.targets[1].price)} (+${best.plan.targets[1].pct}%) | TP3: $${formatPriceForTg(best.plan.targets[2].price)} (+${best.plan.targets[2].pct}%)\n` +
+      `🛑 SL: $${formatPriceForTg(best.plan.stopLoss.price)} (${best.plan.stopLoss.pct}%) | R:R ${best.plan.riskRewardTp2.toFixed(2)}` +
+      otherTfNotes;
+
+    const chartSpec: Omit<CandlestickChartOptions, 'candles'> = {
+      symbol: displaySym,
+      timeframe: best.tf,
+      horizon: activeHorizon,
+      direction: isLong ? 'LONG' : 'SHORT',
+      strengthPct: best.rebound.strengthPct || best.dec.score,
+      entryPrice: price,
+      tp1: best.plan.targets[0].price,
+      tp2: best.plan.targets[1].price,
+      stopLoss: best.plan.stopLoss.price,
+      support: best.support,
+      resistance: best.resistance,
+    };
+
+    return { found: true, text, chartSpec };
+  };
+
+  let telegramPollerStopped = false;
+  let telegramPollerActive = false;
+  let telegramUpdateOffset = 0;
+  let telegramPollerAbort: AbortController | null = null;
+  let telegramPollerTimer: NodeJS.Timeout | null = null;
+  const telegramLastCommandAt = new Map<string, number>();
+
+  const sendTelegramTypingAction = async (botToken: string, chatId: string, action: 'typing' | 'upload_photo' = 'typing') => {
+    try {
+      await fetch(`https://api.telegram.org/bot${encodeURIComponent(sanitizeTelegramCredential(botToken))}/sendChatAction`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: sanitizeTelegramCredential(chatId), action }),
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch { /* non-critical */ }
+  };
+
+  const handleIncomingTelegramMessage = async (msg: any, botToken: string, authorizedChatId: string) => {
+    const incomingChatId = String(msg?.chat?.id ?? '').trim();
+    if (!incomingChatId || incomingChatId !== sanitizeTelegramCredential(authorizedChatId)) {
+      return; // Strictly ignore unauthorized chats
+    }
+    const msgDateMs = Number(msg?.date || 0) * 1000;
+    if (msgDateMs > 0 && Date.now() - msgDateMs > 120000) {
+      return; // Ignore stale queued messages older than 2 minutes
+    }
+    const text = String(msg?.text || msg?.caption || '').trim();
+    if (!text) return;
+
+    const parsed = parseTelegramCommand(text);
+    if (parsed.kind === 'IGNORE') return;
+
+    const dedupKey = `${incomingChatId}:${text.toLowerCase()}`;
+    const lastAt = telegramLastCommandAt.get(dedupKey) || 0;
+    if (Date.now() - lastAt < 2000) return;
+    telegramLastCommandAt.set(dedupKey, Date.now());
+    if (telegramLastCommandAt.size > 100) {
+      const oldestKey = telegramLastCommandAt.keys().next().value;
+      if (oldestKey) telegramLastCommandAt.delete(oldestKey);
+    }
+
+    if (parsed.kind === 'HELP') {
+      const activeHz = normalizeTradingHorizon(getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const tfs = getTimeframesForHorizon(activeHz).join(' / ');
+      const helpText =
+        `🤖 مرحباً! أرسل اسم أي عملة وسأرسل لك تحليلها الفوري مع صورة الشموع:\n\n` +
+        `• مثال: BTC أو SOL أو بيتكوين\n` +
+        `• مع فريم محدد: ETH 4h أو XRP 1d\n` +
+        `• مع مدى محدد: SOL متوسط أو ADA طويل\n` +
+        `• حالة السيرفر: الحالة أو /status\n\n` +
+        `⏳ المدى النشط حالياً: ${formatHorizonLabel(activeHz, 'ar')} (${tfs})`;
+      await sendTelegramRequestWithRetry(botToken, authorizedChatId, helpText, null);
+      return;
+    }
+
+    if (parsed.kind === 'STATUS') {
+      const effective = getEffectiveTelegramConfig();
+      const activeHz = normalizeTradingHorizon(effective?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const tfs = getTimeframesForHorizon(activeHz).join(' / ');
+      const btcTrend = await resolveBtcMacroTrend(autopilotSession?.useTestnet === true).catch(() => 'SIDEWAYS');
+      const statusText =
+        `📡 حالة السيرفر 24/7:\n` +
+        `• البوت الآلي: ${autopilotSession?.enabled ? 'يعمل ✅' : 'متوقف ⏸️'}\n` +
+        `• رادار الفرص: ${effective?.opportunityAlertsEnabled !== false ? 'مفعّل ✅' : 'متوقف ⏸️'}\n` +
+        `• المدى النشط: ${formatHorizonLabel(activeHz, 'ar')} (${tfs})\n` +
+        `• اتجاه البيتكوين: ${btcTrend}\n` +
+        `• الصفقات المفتوحة: ${autopilotState.activePositionsCount}\n` +
+        `• اتصال السوق الحي: ${serverMarketWs && serverMarketWs.readyState === WebSocket.OPEN ? 'متصل ✅' : 'إعادة اتصال...'}`;
+      await sendTelegramRequestWithRetry(botToken, authorizedChatId, statusText, null);
+      return;
+    }
+
+    await sendTelegramTypingAction(botToken, authorizedChatId, 'typing');
+    const result = await analyzeCoinForTelegram(parsed.coinBase, {
+      explicitTf: parsed.explicitTf,
+      explicitHorizon: parsed.explicitHorizon,
+    });
+
+    if (result.found && result.chartSpec) {
+      await sendTelegramTypingAction(botToken, authorizedChatId, 'upload_photo');
+      const pngBuf = await buildChartPngForSpec(result.chartSpec);
+      if (pngBuf) {
+        const photoRes = await sendTelegramPhotoWithRetry(botToken, authorizedChatId, pngBuf, result.text, null);
+        if (photoRes.ok) {
+          lastTelegramSentAt = Date.now();
+          return;
+        }
+      }
+    }
+    const textRes = await sendTelegramRequestWithRetry(botToken, authorizedChatId, result.text, null);
+    if (textRes.ok) {
+      lastTelegramSentAt = Date.now();
+    }
+  };
+
+  const scheduleNextTelegramPoll = (delayMs: number) => {
+    if (telegramPollerStopped) return;
+    if (telegramPollerTimer) clearTimeout(telegramPollerTimer);
+    telegramPollerTimer = setTimeout(() => {
+      void runTelegramCommandPollLoop();
+    }, delayMs);
+    telegramPollerTimer.unref?.();
+  };
+
+  const runTelegramCommandPollLoop = async () => {
+    if (telegramPollerStopped) return;
+    if (process.env.TELEGRAM_COMMAND_POLLING === 'false') {
+      telegramPollerActive = false;
+      return;
+    }
+    const effective = getEffectiveTelegramConfig();
+    if (!effective?.botToken || !effective?.chatId) {
+      telegramPollerActive = false;
+      scheduleNextTelegramPoll(10000);
+      return;
+    }
+
+    telegramPollerActive = true;
+    const cleanToken = sanitizeTelegramCredential(effective.botToken);
+    const controller = new AbortController();
+    telegramPollerAbort = controller;
+    const timeoutId = setTimeout(() => controller.abort(), 32000);
+
+    try {
+      const url = `https://api.telegram.org/bot${encodeURIComponent(cleanToken)}/getUpdates?timeout=20&allowed_updates=${encodeURIComponent('["message"]')}&offset=${telegramUpdateOffset}`;
+      const resp = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
+      if (telegramPollerStopped) return;
+
+      if (resp.status === 409) {
+        telegramPollerActive = false;
+        console.warn('[Telegram Bot] HTTP 409 Conflict — another server instance is polling this bot token. Backing off 45s.');
+        scheduleNextTelegramPoll(45000);
+        return;
+      }
+      if (!resp.ok) {
+        scheduleNextTelegramPoll(10000);
+        return;
+      }
+      const data: any = await resp.json().catch(() => null);
+      if (data?.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          const updId = Number(upd?.update_id);
+          if (Number.isFinite(updId) && updId >= telegramUpdateOffset) {
+            telegramUpdateOffset = updId + 1;
+          }
+          if (upd?.message) {
+            try {
+              await handleIncomingTelegramMessage(upd.message, effective.botToken, effective.chatId);
+            } catch (msgErr: any) {
+              const reason = msgErr?.cause?.code || msgErr?.name || msgErr?.message || 'handler error';
+              console.warn('[Telegram Bot] Failed to reply to message:', reason);
+            }
+          }
+        }
+      }
+      scheduleNextTelegramPoll(500);
+    } catch (err: any) {
+      clearTimeout(timeoutId);
+      if (telegramPollerStopped) return;
+      const errCode = err?.cause?.code || err?.name || err?.message || 'poll error';
+      if (errCode !== 'AbortError') {
+        console.warn('[Telegram Bot] Poll error:', errCode);
+      }
+      scheduleNextTelegramPoll(5000);
+    } finally {
+      if (telegramPollerAbort === controller) telegramPollerAbort = null;
+    }
+  };
+
+  setTimeout(() => {
+    void runTelegramCommandPollLoop();
+  }, 4000).unref?.();
+
   // Sync 24/7 Server Background Autopilot Config & Encrypted Session
   app.post('/api/autopilot/sync', (req, res) => {
     try {
@@ -4262,15 +4898,22 @@ BALANCED REALISTIC RULES:
           ? body.symbols
           : (autopilotSession?.symbols?.length ? autopilotSession.symbols : DEFAULT_WATCHLIST),
         managedSymbols: mergedManaged,
-        tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || autopilotSession?.tradingHorizon),
+        tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession?.tradingHorizon),
         horizonOverrides: body.horizonOverrides && typeof body.horizonOverrides === 'object' ? body.horizonOverrides : (autopilotSession?.horizonOverrides || {}),
         fullBinanceReboundScan: typeof body.fullBinanceReboundScan === 'boolean' ? body.fullBinanceReboundScan : (autopilotSession?.fullBinanceReboundScan ?? true),
         reboundMinStrength: Number.isFinite(Number(body.reboundMinStrength))
-          ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
+          ? Math.max(60, Math.min(95, Number(body.reboundMinStrength)))
           : (autopilotSession?.reboundMinStrength ?? 78),
-        reboundTimeframe: typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
-          ? body.reboundTimeframe.trim()
-          : (autopilotSession?.reboundTimeframe ?? '5m'),
+        reboundTimeframe: (() => {
+          const syncedHz = normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession?.tradingHorizon);
+          const allowedSyncTfs = getTimeframesForHorizon(syncedHz);
+          const candidate = resolveChartTimeframe(
+            typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
+              ? body.reboundTimeframe.trim()
+              : (autopilotSession?.reboundTimeframe ?? allowedSyncTfs[0])
+          );
+          return allowedSyncTfs.includes(candidate) ? candidate : allowedSyncTfs[0];
+        })(),
         telegramBotToken:
           typeof body.telegramBotToken === 'string' && sanitizeTelegramCredential(body.telegramBotToken)
             ? sanitizeTelegramCredential(body.telegramBotToken)
@@ -4284,6 +4927,13 @@ BALANCED REALISTIC RULES:
 
       // Also persist non-empty Telegram credentials independently so alerts stay active 24/7
       if (autopilotSession.telegramBotToken && autopilotSession.telegramChatId) {
+        const nextTgHorizon = normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession.tradingHorizon);
+        const nextTgAllowedTfs = getTimeframesForHorizon(nextTgHorizon);
+        const rawTgTf = resolveChartTimeframe(
+          typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
+            ? body.reboundTimeframe.trim()
+            : (serverTelegramConfig?.reboundTimeframe ?? autopilotSession.reboundTimeframe ?? nextTgAllowedTfs[0])
+        );
         serverTelegramConfig = {
           botToken: autopilotSession.telegramBotToken,
           chatId: autopilotSession.telegramChatId,
@@ -4303,15 +4953,12 @@ BALANCED REALISTIC RULES:
             typeof body.opportunityAlertsEnabled === 'boolean'
               ? body.opportunityAlertsEnabled
               : (serverTelegramConfig?.opportunityAlertsEnabled ?? true),
-          reboundTimeframe:
-            typeof body.reboundTimeframe === 'string' && body.reboundTimeframe.trim()
-              ? body.reboundTimeframe.trim()
-              : (serverTelegramConfig?.reboundTimeframe ?? autopilotSession.reboundTimeframe ?? '5m'),
+          reboundTimeframe: nextTgAllowedTfs.includes(rawTgTf) ? rawTgTf : nextTgAllowedTfs[0],
           reboundMinStrength:
             Number.isFinite(Number(body.reboundMinStrength))
-              ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
+              ? Math.max(60, Math.min(95, Number(body.reboundMinStrength)))
               : (serverTelegramConfig?.reboundMinStrength ?? autopilotSession.reboundMinStrength ?? 78),
-          tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || autopilotSession.tradingHorizon || serverTelegramConfig?.tradingHorizon),
+          tradingHorizon: nextTgHorizon,
           lang: body.lang === 'en' ? 'en' : (serverTelegramConfig?.lang ?? 'ar'),
           updatedAt: Date.now(),
         };
@@ -4509,8 +5156,10 @@ BALANCED REALISTIC RULES:
       autopilotActive: !!(autopilotSession?.enabled && autopilotSession?.apiKey),
       telegramConfigured: Boolean(effectiveTg),
       telegramSource: effectiveTg?.source || null,
+      telegramCommandBotActive: telegramPollerActive,
       whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
+      opportunityAlertMinStrength: 96,
       tradingHorizon: normalizeTradingHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       opportunityTimeframes: getTimeframesForHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       lastOpportunityAlertAt,
@@ -5747,9 +6396,11 @@ BALANCED REALISTIC RULES:
         // UNIFIED CANONICAL ANALYSIS: Use the EXACT same futures bars, timeframe, completed-candle volRatio,
         // horizon, and S/R guard as scanAllBinanceForBestRebound & evaluateTradeWithSmartAdvisor!
         const canonicalFuturesSym = formatFuturesSymbol(displaySym);
-        const advisorTf = resolveCanonicalReboundTf(
-          currentSettings?.reboundRadarTimeframe || autopilotSession?.reboundTimeframe || '5m'
+        const allowedAdvisorTfs = getTimeframesForHorizon(activeHorizonProfile.id);
+        const rawCandidateTf = resolveCanonicalReboundTf(
+          currentSettings?.reboundRadarTimeframe || autopilotSession?.reboundTimeframe || allowedAdvisorTfs[0]
         );
+        const advisorTf = allowedAdvisorTfs.includes(rawCandidateTf) ? rawCandidateTf : allowedAdvisorTfs[0];
         const [, histTf, hist15mRaw, hist1hRaw, hist4h, hist1d, liveBtcMacroTrend] = await Promise.all([
           price <= 0
             ? tryTicker(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(canonicalFuturesSym)}`)
@@ -5927,18 +6578,9 @@ BALANCED REALISTIC RULES:
           reasonEn: `[${advisorTf} Check] ${reboundVerdictEn} | ${reboundAdviceEn}`,
         });
 
-        let reboundHorizonLabelAr = `${activeHorizonProfile.shortLabelAr} (${activeHorizonProfile.timeframes.scannerLabel})`;
-        let reboundHorizonLabelEn = `${activeHorizonProfile.labelEn} (${activeHorizonProfile.timeframes.scannerLabel})`;
-        if (bullish1d && bullish4h && (rsi1d ?? 50) >= 42 && (rsi1d ?? 50) <= 68) {
-          reboundHorizonLabelAr = 'طويل المدى (1D/1W) — اتجاه صاعد هيكلي';
-          reboundHorizonLabelEn = 'Long-Term (1D/1W) — structural uptrend';
-        } else if (bullish4h && (rsi4h ?? rsi1h) < 65) {
-          reboundHorizonLabelAr = 'متوسط المدى (4H/1D) — موجة متأرجحة';
-          reboundHorizonLabelEn = 'Medium-Term (4H/1D) — swing wave';
-        } else if (activeHorizonProfile.id === 'SHORT_TERM') {
-          reboundHorizonLabelAr = 'قصير المدى (15m–1H) — ارتداد سريع';
-          reboundHorizonLabelEn = 'Short-Term (15m–1H) — quick rebound';
-        }
+        const exactHorizonTfsLabel = getTimeframesForHorizon(activeHorizonProfile.id).join('/');
+        const reboundHorizonLabelAr = `${formatHorizonLabel(activeHorizonProfile.id, 'ar')} (${exactHorizonTfsLabel})`;
+        const reboundHorizonLabelEn = `${formatHorizonLabel(activeHorizonProfile.id, 'en')} (${exactHorizonTfsLabel})`;
 
         const priceForecastLabelAr = priceForecastDirection === 'BULLISH'
           ? (strictlyConfirmed ? `📈 صعودي مؤكد (Bullish — ثقة ${priceForecastConfidence}%)` : `📈 مرجّح صعودي (Bullish Bias — ثقة ${priceForecastConfidence}%)`)
@@ -8961,6 +9603,9 @@ Communication Guidelines:
     isShuttingDown = true;
     console.log(`[VPS/PM2] Received ${signal}. Flushing bot state and shutting down gracefully...`);
     serverWsStopped = true;
+    telegramPollerStopped = true;
+    if (telegramPollerTimer) clearTimeout(telegramPollerTimer);
+    try { telegramPollerAbort?.abort(); } catch { /* ignore */ }
     clearInterval(autopilotInterval);
     clearInterval(opportunityRadarInterval);
     clearInterval(wsWatchdogInterval);
