@@ -19,17 +19,17 @@ export function checkTradeEntry(
   const isFirstCandleMatch =
     inputs.horizon !== 'LONG_TERM' && rebound.isFirstCandle && rebound.signal === direction;
 
-  if (direction === 'BUY' && inputs.btcTrend === 'DOWN' && !(isFirstCandleMatch && rsi <= 36 && inputs.horizon === 'SHORT_TERM')) {
+  if (direction === 'BUY' && inputs.btcTrend === 'DOWN' && !(isFirstCandleMatch && rsi <= 42)) {
     return {
       passed: false,
-      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking LONG entries while BTC trend is bearish`,
+      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking LONG entries while BTC trend is bearish without rebound`,
       ema200: pCurrent
     };
   }
-  if (direction === 'SELL' && inputs.btcTrend === 'UP' && !(isFirstCandleMatch && rsi >= 64 && inputs.horizon === 'SHORT_TERM')) {
+  if (direction === 'SELL' && inputs.btcTrend === 'UP' && !(isFirstCandleMatch && rsi >= 58)) {
     return {
       passed: false,
-      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking SHORT entries while BTC trend is bullish`,
+      reason: `BTC Regime Guard (${horizonProfile.id}): Blocking SHORT entries while BTC trend is bullish without rejection`,
       ema200: pCurrent
     };
   }
@@ -56,7 +56,7 @@ export function checkTradeEntry(
       };
     }
 
-    if (!isFirstCandleMatch && ema9_15m !== undefined && pCurrent < ema9_15m * 0.999) {
+    if (!isFirstCandleMatch && ema9_15m !== undefined && pCurrent < ema9_15m * 0.996) {
       return {
         passed: false,
         reason: `Trend Filter (15m): Price ($${pCurrent.toFixed(4)}) still below 15m EMA9 ($${ema9_15m.toFixed(4)})`,
@@ -65,12 +65,12 @@ export function checkTradeEntry(
     }
 
     if (!isFirstCandleMatch && ema9_1h !== undefined && ema21_1h !== undefined) {
-      const belowBoth1h = pCurrent < ema9_1h * 0.998 && pCurrent < ema21_1h * 0.998;
+      const belowBoth1h = pCurrent < ema9_1h * 0.993 && pCurrent < ema21_1h * 0.993;
       const flipped15mBullish =
         ema9_15m !== undefined &&
         ema21_15m !== undefined &&
-        pCurrent > ema9_15m * 1.0005 &&
-        ema9_15m > ema21_15m;
+        pCurrent > ema9_15m * 0.999 &&
+        ema9_15m >= ema21_15m;
       if (belowBoth1h && (!flipped15mBullish || inputs.horizon === 'LONG_TERM')) {
         return {
           passed: false,
@@ -90,7 +90,7 @@ export function checkTradeEntry(
       };
     }
 
-    if (!isFirstCandleMatch && ema9_15m !== undefined && pCurrent > ema9_15m * 1.001) {
+    if (!isFirstCandleMatch && ema9_15m !== undefined && pCurrent > ema9_15m * 1.004) {
       return {
         passed: false,
         reason: `Trend Filter (15m): Price ($${pCurrent.toFixed(4)}) still above 15m EMA9 ($${ema9_15m.toFixed(4)})`,
@@ -99,12 +99,12 @@ export function checkTradeEntry(
     }
 
     if (!isFirstCandleMatch && ema9_1h !== undefined && ema21_1h !== undefined) {
-      const aboveBoth1h = pCurrent > ema9_1h * 1.002 && pCurrent > ema21_1h * 1.002;
+      const aboveBoth1h = pCurrent > ema9_1h * 1.007 && pCurrent > ema21_1h * 1.007;
       const flipped15mBearish =
         ema9_15m !== undefined &&
         ema21_15m !== undefined &&
-        pCurrent < ema9_15m * 0.9995 &&
-        ema9_15m < ema21_15m;
+        pCurrent < ema9_15m * 1.001 &&
+        ema9_15m <= ema21_15m;
       if (aboveBoth1h && !flipped15mBearish) {
         return {
           passed: false,

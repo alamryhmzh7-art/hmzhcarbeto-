@@ -2821,12 +2821,14 @@ async function startServer() {
         updatedAt: Date.now(),
       };
 
-      // 3. Hard Quantitative Capital-Protection Gate
+      // 3. Balanced Quantitative Capital-Protection Gate (horizon-aware & realistic)
+      const isHigherHorizon = gateHorizonId === 'MEDIUM_TERM' || gateHorizonId === 'LONG_TERM';
       const lastLossAt = autopilotState.lastLossTime[cleanSymbol] || 0;
-      if (isAutomated && Date.now() - lastLossAt < 1800000) {
+      const lossCooldownMs = gateHorizonProfile.filters.cooldownMinutesAfterLoss * 60 * 1000;
+      if (isAutomated && Date.now() - lastLossAt < Math.min(lossCooldownMs, 20 * 60 * 1000)) {
         return makeVerdict({
           approved: false,
-          confidence: 18,
+          confidence: 20,
           riskLevel: 'HIGH',
           engineMode: 'QUANT_GUARD',
           decisionScore: decision.score,
@@ -2834,15 +2836,15 @@ async function startServer() {
           rsi15m,
           rsi5m,
           btcTrend,
-          reasonAr: `رفض المستشار الذكي: العملة ${displaySymbol} مسجلة في فترة تبريد (30 دقيقة) بعد خسارة سابقة لحماية الرصيد.`,
-          reasonEn: `Smart Advisor blocked: ${displaySymbol} is in a 30-minute post-loss cooldown.`,
+          reasonAr: `رفض المستشار الذكي: العملة ${displaySymbol} في فترة تبريد مؤقتة بعد خسارة سابقة لحماية الرصيد.`,
+          reasonEn: `Smart Advisor blocked: ${displaySymbol} is in a post-loss cooldown.`,
         });
       }
 
-      if (bandwidth15m < 0.40) {
+      if (!isHigherHorizon && bandwidth15m < 0.25) {
         return makeVerdict({
           approved: false,
-          confidence: 22,
+          confidence: 24,
           riskLevel: 'HIGH',
           engineMode: 'QUANT_GUARD',
           decisionScore: decision.score,
@@ -2850,8 +2852,8 @@ async function startServer() {
           rsi15m,
           rsi5m,
           btcTrend,
-          reasonAr: `رفض المستشار الذكي: السوق عرضي ضيق وميت (نطاق التقلب ${bandwidth15m.toFixed(2)}% < 0.40%) مما يرفع خطر ضرب الوقف وتآكل الرسوم.`,
-          reasonEn: `Smart Advisor blocked: Dead sideways chop (Bandwidth ${bandwidth15m.toFixed(2)}% < 0.40%).`,
+          reasonAr: `رفض المستشار الذكي: السوق عرضي ضيق جداً (نطاق التقلب ${bandwidth15m.toFixed(2)}% < 0.25%) مما يرفع خطر تآكل الرسوم.`,
+          reasonEn: `Smart Advisor blocked: Extremely flat sideways chop (Bandwidth ${bandwidth15m.toFixed(2)}% < 0.25%).`,
         });
       }
 
@@ -2859,10 +2861,10 @@ async function startServer() {
         { ...preInputs, rsi: rsi15m, whaleActivity: derived.whaleActivity },
         side
       );
-      if (!srGuard.passed) {
+      if (!srGuard.passed && !isConfirmedReboundMatch) {
         return makeVerdict({
           approved: false,
-          confidence: 21,
+          confidence: 24,
           riskLevel: 'HIGH',
           engineMode: 'QUANT_GUARD',
           decisionScore: decision.score,
@@ -2875,11 +2877,18 @@ async function startServer() {
         });
       }
 
+      const buyRsiCeil = Math.max(66, gateHorizonProfile.filters.buyRsiMax + 2);
+      const sellRsiFloor = Math.min(34, gateHorizonProfile.filters.sellRsiMin - 2);
+      const antiChaseMultUp = 1 + Math.max(1.8, gateHorizonProfile.filters.antiChaseMaxPct) / 100;
+      const antiChaseMultDown = 1 - Math.max(1.8, gateHorizonProfile.filters.antiChaseMaxPct) / 100;
+
       if (side === 'BUY') {
-        if (rsi15m > 59 || rsi5m > 60 || (ema21_15m && currentPrice > ema21_15m * 1.01) || (rebound.isLateMultiCandle && rebound.lateDirection === 'BUY')) {
+        const microRsiOverbought = !isHigherHorizon && rsi5m > 72;
+        const lateBlocked = rebound.isLateMultiCandle && rebound.lateDirection === 'BUY' && !isConfirmedReboundMatch;
+        if (rsi15m > buyRsiCeil || microRsiOverbought || (ema21_15m && !isHigherHorizon && currentPrice > ema21_15m * antiChaseMultUp) || lateBlocked) {
           return makeVerdict({
             approved: false,
-            confidence: 20,
+            confidence: 26,
             riskLevel: 'HIGH',
             engineMode: 'QUANT_GUARD',
             decisionScore: decision.score,
@@ -2887,33 +2896,11 @@ async function startServer() {
             rsi15m,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي: الدخول شراء الآن يُعد مخاطرة في منطقة تشبع شرائي أو قمة ممتدة (RSI 15m: ${rsi15m.toFixed(1)}, RSI 5m: ${rsi5m.toFixed(1)}). ننتظر تصحيحاً أو ارتداداً من دعم قوي.`,
-            reasonEn: `Smart Advisor blocked BUY: Overbought / extended high (RSI 15m: ${rsi15m.toFixed(1)}, 5m: ${rsi5m.toFixed(1)}).`,
+            reasonAr: `رفض المستشار الذكي: الدخول شراء الآن في تشبع شرائي أو حركة ممتدة جداً (RSI 15m: ${rsi15m.toFixed(1)}, RSI 5m: ${rsi5m.toFixed(1)}). ننتظر تهدئة أو إعادة اختبار.`,
+            reasonEn: `Smart Advisor blocked BUY: Overbought / heavily extended high (RSI 15m: ${rsi15m.toFixed(1)}, 5m: ${rsi5m.toFixed(1)}).`,
           });
         }
-        if (btcTrend === 'DOWN' && !(isFirstCandleMatch && rsi15m <= 34)) {
-          return makeVerdict({
-            approved: false,
-            confidence: 24,
-            riskLevel: 'HIGH',
-            engineMode: 'QUANT_GUARD',
-            decisionScore: decision.score,
-            price: currentPrice,
-            rsi15m,
-            rsi5m,
-            btcTrend,
-            reasonAr: `رفض المستشار الذكي: اتجاه البيتكوين العام هابط حالياً، وفتح صفقة شراء للعملة ${displaySymbol} عكس اتجاه السوق يعرض الحساب للخسارة.`,
-            reasonEn: `Smart Advisor blocked BUY: BTC macro trend is DOWN; counter-trend LONG rejected.`,
-          });
-        }
-        if (
-          !isFirstCandleMatch &&
-          ema9_1h !== undefined &&
-          ema21_1h !== undefined &&
-          currentPrice < ema9_1h * 0.997 &&
-          currentPrice < ema21_1h * 0.997 &&
-          !(ema9_15m && ema21_15m && currentPrice > ema9_15m && ema9_15m > ema21_15m)
-        ) {
+        if (btcTrend === 'DOWN' && !isFirstCandleMatch && rsi15m > 42) {
           return makeVerdict({
             approved: false,
             confidence: 28,
@@ -2924,15 +2911,40 @@ async function startServer() {
             rsi15m,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي: الاتجاه على فريم الساعة هابط والسعر تحت متوسطات EMA9/EMA21 دون تأكيد انعكاس حقيقي.`,
-            reasonEn: `Smart Advisor blocked BUY: 1H trend bearish below EMA9/EMA21 without confirmed 15m reversal.`,
+            reasonAr: `رفض المستشار الذكي: اتجاه البيتكوين العام هابط ولا يوجد ارتداد صعودي مؤكد على ${displaySymbol} لتبرير الشراء عكس الاتجاه.`,
+            reasonEn: `Smart Advisor blocked BUY: BTC macro trend is DOWN without a confirmed rebound or oversold zone.`,
+          });
+        }
+        if (
+          !isFirstCandleMatch &&
+          !isHigherHorizon &&
+          ema9_1h !== undefined &&
+          ema21_1h !== undefined &&
+          currentPrice < ema9_1h * 0.992 &&
+          currentPrice < ema21_1h * 0.992 &&
+          !(ema9_15m && ema21_15m && currentPrice > ema9_15m && ema9_15m >= ema21_15m)
+        ) {
+          return makeVerdict({
+            approved: false,
+            confidence: 30,
+            riskLevel: 'HIGH',
+            engineMode: 'QUANT_GUARD',
+            decisionScore: decision.score,
+            price: currentPrice,
+            rsi15m,
+            rsi5m,
+            btcTrend,
+            reasonAr: `رفض المستشار الذكي: الاتجاه على فريم الساعة هابط بشكل واضح والسعر دون EMA9/EMA21 دون إشارة انعكاس.`,
+            reasonEn: `Smart Advisor blocked BUY: 1H trend bearish well below EMA9/EMA21 without reversal signal.`,
           });
         }
       } else {
-        if (rsi15m < 41 || rsi5m < 40 || (ema21_15m && currentPrice < ema21_15m * 0.99) || (rebound.isLateMultiCandle && rebound.lateDirection === 'SELL')) {
+        const microRsiOversold = !isHigherHorizon && rsi5m < 28;
+        const lateBlocked = rebound.isLateMultiCandle && rebound.lateDirection === 'SELL' && !isConfirmedReboundMatch;
+        if (rsi15m < sellRsiFloor || microRsiOversold || (ema21_15m && !isHigherHorizon && currentPrice < ema21_15m * antiChaseMultDown) || lateBlocked) {
           return makeVerdict({
             approved: false,
-            confidence: 20,
+            confidence: 26,
             riskLevel: 'HIGH',
             engineMode: 'QUANT_GUARD',
             decisionScore: decision.score,
@@ -2940,33 +2952,11 @@ async function startServer() {
             rsi15m,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي: البيع الآن متأخر عند قاع متشبع بالهبوط (RSI 15m: ${rsi15m.toFixed(1)}, RSI 5m: ${rsi5m.toFixed(1)}) وفرصة الارتداد للأعلى مرتفعة.`,
-            reasonEn: `Smart Advisor blocked SELL: Oversold/chasing bottom (RSI 15m: ${rsi15m.toFixed(1)}, 5m: ${rsi5m.toFixed(1)}).`,
+            reasonAr: `رفض المستشار الذكي: البيع الآن متأخر عند تشبع بيعي أو هبوط ممتد جداً (RSI 15m: ${rsi15m.toFixed(1)}, RSI 5m: ${rsi5m.toFixed(1)}).`,
+            reasonEn: `Smart Advisor blocked SELL: Oversold / heavily extended bottom (RSI 15m: ${rsi15m.toFixed(1)}, 5m: ${rsi5m.toFixed(1)}).`,
           });
         }
-        if (btcTrend === 'UP' && !(isFirstCandleMatch && rsi15m >= 66)) {
-          return makeVerdict({
-            approved: false,
-            confidence: 24,
-            riskLevel: 'HIGH',
-            engineMode: 'QUANT_GUARD',
-            decisionScore: decision.score,
-            price: currentPrice,
-            rsi15m,
-            rsi5m,
-            btcTrend,
-            reasonAr: `رفض المستشار الذكي: اتجاه البيتكوين العام صاعد حالياً، وفتح صفقة بيع (Short) عكس الموجة الصاعدة يعرض الرصيد للخسارة.`,
-            reasonEn: `Smart Advisor blocked SELL: BTC macro trend is UP; counter-trend SHORT rejected.`,
-          });
-        }
-        if (
-          !isFirstCandleMatch &&
-          ema9_1h !== undefined &&
-          ema21_1h !== undefined &&
-          currentPrice > ema9_1h * 1.003 &&
-          currentPrice > ema21_1h * 1.003 &&
-          !(ema9_15m && ema21_15m && currentPrice < ema9_15m && ema9_15m < ema21_15m)
-        ) {
+        if (btcTrend === 'UP' && !isFirstCandleMatch && rsi15m < 58) {
           return makeVerdict({
             approved: false,
             confidence: 28,
@@ -2977,21 +2967,49 @@ async function startServer() {
             rsi15m,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي: الاتجاه على فريم الساعة صاعد والسعر فوق EMA9/EMA21 دون تأكيد كسر هابط.`,
-            reasonEn: `Smart Advisor blocked SELL: 1H trend bullish above EMA9/EMA21 without confirmed 15m breakdown.`,
+            reasonAr: `رفض المستشار الذكي: اتجاه البيتكوين العام صاعد ولا يوجد رفض هبوطي مؤكد على ${displaySymbol} لتبرير البيع عكس الاتجاه.`,
+            reasonEn: `Smart Advisor blocked SELL: BTC macro trend is UP without a confirmed bearish rejection or overbought zone.`,
+          });
+        }
+        if (
+          !isFirstCandleMatch &&
+          !isHigherHorizon &&
+          ema9_1h !== undefined &&
+          ema21_1h !== undefined &&
+          currentPrice > ema9_1h * 1.008 &&
+          currentPrice > ema21_1h * 1.008 &&
+          !(ema9_15m && ema21_15m && currentPrice < ema9_15m && ema9_15m <= ema21_15m)
+        ) {
+          return makeVerdict({
+            approved: false,
+            confidence: 30,
+            riskLevel: 'HIGH',
+            engineMode: 'QUANT_GUARD',
+            decisionScore: decision.score,
+            price: currentPrice,
+            rsi15m,
+            rsi5m,
+            btcTrend,
+            reasonAr: `رفض المستشار الذكي: الاتجاه على فريم الساعة صاعد بشكل واضح والسعر فوق EMA9/EMA21 دون إشارة كسر هابط.`,
+            reasonEn: `Smart Advisor blocked SELL: 1H trend bullish well above EMA9/EMA21 without breakdown signal.`,
           });
         }
       }
 
-      // Hard anti-fakeout rebound strength gate for automated rebound/autopilot entries
+      // Realistic rebound strength gate (allows small live-tick drift if scanner just confirmed it)
       const enforcedMinRebound =
         Number.isFinite(Number(req.minReboundStrength)) && Number(req.minReboundStrength) > 0
-          ? Math.max(68, Math.min(95, Number(req.minReboundStrength)))
+          ? Math.max(60, Math.min(95, Number(req.minReboundStrength)))
           : 0;
+      const liveDriftTolerance =
+        Number.isFinite(Number(req.confirmedReboundStrength)) && Number(req.confirmedReboundStrength) >= enforcedMinRebound
+          ? 6
+          : 0;
+      const effectiveMinGate = Math.max(60, enforcedMinRebound - liveDriftTolerance);
       if (isAutomated && enforcedMinRebound > 0) {
         const dirMatch = rebound.direction === (side === 'BUY' ? 'BULLISH' : 'BEARISH');
         const effectiveStrength = rebound.isStrongConfirmed && dirMatch ? rebound.strengthPct : 0;
-        if (!rebound.isStrongConfirmed || !dirMatch || rebound.isFakeoutWarning || effectiveStrength < enforcedMinRebound) {
+        if (!rebound.isStrongConfirmed || !dirMatch || rebound.isFakeoutWarning || effectiveStrength < effectiveMinGate) {
           return makeVerdict({
             approved: false,
             confidence: Math.min(45, rebound.strengthPct || 20),
@@ -3002,17 +3020,18 @@ async function startServer() {
             rsi15m,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي (فلتر الارتداد الصارم على ${advisorTf}): قوة الارتداد الحية (${rebound.strengthPct}%) أقل من الحد المطلوب (${enforcedMinRebound}%) أو غير مؤكدة (${rebound.directionLabelAr}). تم منع الدخول لحمايتك من الارتدادات الكاذبة.`,
-            reasonEn: `Smart Advisor blocked (Strict Rebound Gate on ${advisorTf}): live strength ${rebound.strengthPct}% < required ${enforcedMinRebound}% (${rebound.directionLabelEn}).`,
+            reasonAr: `رفض المستشار الذكي (فلتر الارتداد على ${advisorTf}): قوة الارتداد الحية (${rebound.strengthPct}%) أقل من الحد الواقعي (${effectiveMinGate}%) أو غير مؤكدة (${rebound.directionLabelAr}).`,
+            reasonEn: `Smart Advisor blocked (Rebound Gate on ${advisorTf}): live strength ${rebound.strengthPct}% < required ${effectiveMinGate}% (${rebound.directionLabelEn}).`,
           });
         }
       }
 
-      // Automated bots/scanners MUST pass DecisionEngine >= 80 alignment UNLESS a strictly confirmed Candle #1 rebound matches
+      // Automated bots/scanners require realistic DecisionEngine alignment (>= 68 & R:R >= 1.25) unless confirmed rebound matches
+      const autoMinScore = Math.max(64, gateHorizonProfile.filters.minScore - 2);
       if (
         isAutomated &&
         !isConfirmedReboundMatch &&
-        (decision.action !== side || decision.score < 80 || decision.riskRewardRatio < 1.5)
+        (decision.action !== side || decision.score < autoMinScore || decision.riskRewardRatio < 1.25)
       ) {
         return makeVerdict({
           approved: false,
@@ -3024,12 +3043,12 @@ async function startServer() {
           rsi15m,
           rsi5m,
           btcTrend,
-          reasonAr: `رفض المستشار الذكي (محرك القرار): التقييم الفني (${decision.score}/100 | اتجاه المحرك: ${decision.action}) لا يكفي لفتح ${side === 'BUY' ? 'شراء' : 'بيع'}. السبب: ${decision.reasons.slice(0, 2).join(' | ') || 'ضعف الزخم'}.`,
-          reasonEn: `Smart Advisor blocked automated ${side}: DecisionEngine (${decision.action}, score ${decision.score}/100) rejected entry.`,
+          reasonAr: `رفض المستشار الذكي (محرك القرار): التقييم الفني (${decision.score}/100 | المطلوب ${autoMinScore}+ | اتجاه المحرك: ${decision.action}) غير كافٍ حالياً لفتح ${side === 'BUY' ? 'شراء' : 'بيع'}.`,
+          reasonEn: `Smart Advisor blocked automated ${side}: DecisionEngine (${decision.action}, score ${decision.score}/100, need ${autoMinScore}+) rejected entry.`,
         });
       }
 
-      // 4. Gemini AI Advisor Pre-Trade Evaluation ('gemini-4-hydrogen' via Interactions API with 4s timeout)
+      // 4. Balanced Gemini AI Advisor Pre-Trade Evaluation
       const recentLossesCount = botTrades.slice(0, 10).filter((t) => Number(t?.realizedPnl) < 0).length;
       const recentWinsCount = botTrades.slice(0, 10).filter((t) => Number(t?.realizedPnl) > 0).length;
       const isGeminiAvailable =
@@ -3039,9 +3058,10 @@ async function startServer() {
 
       if (isGeminiAvailable) {
         try {
-          const snapshotPrompt = `You are a strict institutional crypto risk manager and Smart Trade Advisor protecting an account that recently experienced losses (${recentLossesCount} losses vs ${recentWinsCount} wins in last 10 recorded trades).
+          const snapshotPrompt = `You are a balanced, realistic professional crypto risk manager and Smart Trade Advisor (recent record: ${recentWinsCount} wins / ${recentLossesCount} losses in last 10 trades).
 Evaluate whether this proposed trade should be APPROVED or REJECTED BEFORE execution:
 - Symbol: ${displaySymbol} (${marketType})
+- Horizon: ${gateHorizonProfile.labelEn} (scanned TF: ${advisorTf})
 - Proposed Action: ${side} (Source: ${source}, Leverage: ${leverage}x)
 - Current Price: $${currentPrice}
 - 24h Change: ${change24h.toFixed(2)}% | 24h Quote Volume: $${Math.round(volume24h).toLocaleString()}
@@ -3050,18 +3070,19 @@ Evaluate whether this proposed trade should be APPROVED or REJECTED BEFORE execu
 - 15m EMA9: ${ema9_15m?.toFixed(5) ?? 'N/A'} | 15m EMA21: ${ema21_15m?.toFixed(5) ?? 'N/A'}
 - 1H EMA9: ${ema9_1h?.toFixed(5) ?? 'N/A'} | 1H EMA21: ${ema21_1h?.toFixed(5) ?? 'N/A'}
 - 15m Bollinger Bandwidth: ${bandwidth15m.toFixed(2)}%
-- Rebound Detector (Strict Anti-Fakeout): signal=${rebound.signal}, direction=${rebound.direction}, quality=${rebound.quality}, strengthPct=${rebound.strengthPct}%, isStrongConfirmed=${rebound.isStrongConfirmed}, isFakeoutWarning=${rebound.isFakeoutWarning}, reason=${rebound.reason || 'none'}
+- Rebound Detector: signal=${rebound.signal}, direction=${rebound.direction}, quality=${rebound.quality}, strengthPct=${rebound.strengthPct}%, isStrongConfirmed=${rebound.isStrongConfirmed}, isFakeoutWarning=${rebound.isFakeoutWarning}, reason=${rebound.reason || 'none'}
 - Quantitative Engine: action=${decision.action}, score=${decision.score}/100, R:R=${decision.riskRewardRatio.toFixed(2)}, reasons=[${decision.reasons.join('; ')}]
 
-STRICT RULES:
-1. REJECT any trade that looks choppy, weakly aligned, counter-trend without an unmistakable Candle #1 reversal, overextended, or low quality. Capital preservation comes first.
-2. APPROVE only if structure, momentum, BTC regime, and risk/reward clearly support ${side}.
-3. Provide concise, clear reasons in both Arabic (reasonAr) and English (reasonEn).`;
+BALANCED REALISTIC RULES:
+1. Do NOT be overly paranoid or reject every imperfect setup. In real trading, solid setups often have minor noise while still offering positive expectancy with a stop loss.
+2. APPROVE when direction, momentum/rebound confirmation, liquidity, and risk/reward give a reasonable edge for ${side}.
+3. REJECT only genuinely risky setups: clear fakeout warnings, extreme exhaustion/chasing, severe contradiction with market structure/BTC without reversal confirmation, or poor R:R.
+4. Provide concise, practical reasons in both Arabic (reasonAr) and English (reasonEn).`;
 
           const geminiPromise = runGeminiInteraction({
             model: 'gemini-3.5-flash-lite',
             input: snapshotPrompt,
-            systemInstruction: 'Return strict JSON verdict. Prioritize avoiding losing trades over trade frequency.',
+            systemInstruction: 'Return JSON verdict. Balance risk protection with realistic trade opportunity capture — avoid blocking good setups out of excessive caution.',
             responseFormat: {
               type: 'text',
               mime_type: 'application/json',
@@ -3092,18 +3113,18 @@ STRICT RULES:
           const riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' =
             rawRisk === 'LOW' ? 'LOW' : rawRisk === 'HIGH' ? 'HIGH' : 'MEDIUM';
 
-          const minConf = isAutomated ? 72 : 65;
+          const minConf = isAutomated ? 60 : 52;
           const finalApproved =
             aiApproved &&
             aiConfidence >= minConf &&
-            (riskLevel !== 'HIGH' || aiConfidence >= 88);
+            (riskLevel !== 'HIGH' || aiConfidence >= 74);
 
           const fallbackReasonAr = finalApproved
-            ? `موافقة المستشار الذكي (ثقة ${aiConfidence}%): نقطة دخول متوافقة مع الاتجاه العام وإدارة المخاطر.`
-            : `رفض المستشار الذكي (ثقة ${aiConfidence}% | مخاطر ${riskLevel}): الظروف الفنية الحالية غير مناسبة لفتح صفقة آمنة.`;
+            ? `موافقة المستشار الذكي (ثقة ${aiConfidence}%): نقطة دخول واقعية ومتوازنة مع إدارة المخاطر.`
+            : `رفض المستشار الذكي (ثقة ${aiConfidence}% | مخاطر ${riskLevel}): نسبة العائد للمخاطرة أو التأكيد الفني غير مناسبة حالياً.`;
           const fallbackReasonEn = finalApproved
-            ? `Smart Advisor approved (${aiConfidence}% confidence): Setup aligned with trend and risk profile.`
-            : `Smart Advisor rejected (${aiConfidence}% confidence | Risk ${riskLevel}): Unfavorable setup.`;
+            ? `Smart Advisor approved (${aiConfidence}% confidence): Balanced setup with acceptable risk/reward.`
+            : `Smart Advisor rejected (${aiConfidence}% confidence | Risk ${riskLevel}): Unfavorable risk/reward right now.`;
 
           return makeVerdict({
             approved: finalApproved,
@@ -3124,18 +3145,19 @@ STRICT RULES:
           if (errStr.includes('429') || errStr.includes('quota') || errStr.includes('resource_exhausted')) {
             geminiRateLimitActiveUntil = Date.now() + 5 * 60 * 1000;
           }
-          // Fall through to strict deterministic quantitative guard below
+          // Fall through to balanced deterministic quantitative guard below
         }
       }
 
-      // 5. Strict Deterministic Quantitative Fallback (when Gemini is unavailable/rate-limited/timed out)
+      // 5. Balanced Deterministic Quantitative Fallback (when Gemini is unavailable/rate-limited/timed out)
       const quantPassed = isAutomated
-        ? decision.action === side && decision.score >= 82 && decision.riskRewardRatio >= 1.5
-        : (decision.action === side && decision.score >= 68) ||
-          (isFirstCandleMatch && decision.score >= 62) ||
+        ? (isConfirmedReboundMatch && decision.score >= 56) ||
+          (decision.action === side && decision.score >= 66 && decision.riskRewardRatio >= 1.2)
+        : (decision.action === side && decision.score >= 58) ||
+          (isFirstCandleMatch && decision.score >= 54) ||
           ((side === 'BUY'
-            ? (ema9_15m && ema21_15m && currentPrice > ema9_15m && ema9_15m >= ema21_15m && rsi15m >= 42 && rsi15m <= 61)
-            : (ema9_15m && ema21_15m && currentPrice < ema9_15m && ema9_15m <= ema21_15m && rsi15m >= 39 && rsi15m <= 58)) &&
+            ? (ema9_15m && ema21_15m && currentPrice >= ema9_15m * 0.996 && ema9_15m >= ema21_15m * 0.996 && rsi15m >= 38 && rsi15m <= 66)
+            : (ema9_15m && ema21_15m && currentPrice <= ema9_15m * 1.004 && ema9_15m <= ema21_15m * 1.004 && rsi15m >= 34 && rsi15m <= 62)) &&
             btcTrend !== (side === 'BUY' ? 'DOWN' : 'UP'));
 
       const quantConfidence = Math.max(
@@ -3518,12 +3540,12 @@ STRICT RULES:
       // (SHORT: 5m/15m/30m, MEDIUM: 1h/2h/4h, LONG: 6h/1d/1w/1M) and picks the #1 verified setup.
       if (sess.algoAutoSearchPair && sess.fullBinanceReboundScan !== false) {
         try {
-          const minHuntStr = Math.max(68, Math.min(95, Number(sess.reboundMinStrength) || 78));
+          const minHuntStr = Math.max(60, Math.min(95, Number(sess.reboundMinStrength) || 72));
           const excludedList = [
             ...Array.from(openRawSet),
             ...Object.keys(autopilotState.lastCloseTime).filter((s) => nowMs - (autopilotState.lastCloseTime[s] || 0) < 300000),
-            ...Object.keys(autopilotState.lastLossTime).filter((s) => nowMs - (autopilotState.lastLossTime[s] || 0) < 1800000),
-            ...Object.keys(autopilotState.advisorRejectCooldown).filter((s) => nowMs - (autopilotState.advisorRejectCooldown[s] || 0) < 300000),
+            ...Object.keys(autopilotState.lastLossTime).filter((s) => nowMs - (autopilotState.lastLossTime[s] || 0) < 1200000),
+            ...Object.keys(autopilotState.advisorRejectCooldown).filter((s) => nowMs - (autopilotState.advisorRejectCooldown[s] || 0) < 180000),
           ];
 
           let bestHuntOverall: { candidate: ReboundScanCandidate; tf: SupportedScanTimeframe; scannedTotal: number } | null = null;
@@ -3645,15 +3667,15 @@ STRICT RULES:
         }
       }
 
-      const minEnforcedStrength = Math.max(68, Math.min(95, Number(sess.reboundMinStrength) || 78));
+      const minEnforcedStrength = Math.max(60, Math.min(95, Number(sess.reboundMinStrength) || 72));
       // Only enter the watchlist fallback loop when Full-Binance scan is explicitly disabled.
       // When Full-Binance mode is ON, NEVER fall back to weak/unconfirmed watchlist coins (like 54% bounces)!
       if (sess.fullBinanceReboundScan === false && (!bestDecision || !bestPairSym)) for (const displaySym of candidateSymbols) {
         const cleanSym = formatFuturesSymbol(displaySym);
         if (openRawSet.has(cleanSym)) continue;
         if (nowMs - (autopilotState.lastCloseTime[cleanSym] || 0) < 300000) continue;
-        if (nowMs - (autopilotState.lastLossTime[cleanSym] || 0) < 1800000) continue; // 30m cooldown after a loss
-        if (nowMs - (autopilotState.advisorRejectCooldown[cleanSym] || 0) < 300000) continue; // 5m cooldown after Smart Advisor rejection
+        if (nowMs - (autopilotState.lastLossTime[cleanSym] || 0) < 1200000) continue; // 20m cooldown after a loss
+        if (nowMs - (autopilotState.advisorRejectCooldown[cleanSym] || 0) < 180000) continue; // 3m cooldown after Smart Advisor rejection
 
         const ticker = autopilotState.tickersCache.data[cleanSym];
         if (!ticker || ticker.price <= 0) continue;

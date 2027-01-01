@@ -103,14 +103,14 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
     const rsi5m = calculateWilderRsi(p5m, 14);
 
     if (direction === 'BUY') {
-      // Never chase if already jumped > 1.05% from 5m low or 5m RSI is already heated
-      if (low5m > 0 && ((pCurrent - low5m) / low5m) * 100 > 1.05) {
+      // Avoid chasing only if already jumped > 1.8% from 5m low or 5m RSI is truly heated
+      if (low5m > 0 && ((pCurrent - low5m) / low5m) * 100 > 1.8) {
         return {
           passed: false,
           reason: `Late Entry Blocked: Already bounced +${(((pCurrent - low5m) / low5m) * 100).toFixed(2)}% off 5m low`
         };
       }
-      if (rsi5m !== undefined && rsi5m > 58) {
+      if (rsi5m !== undefined && rsi5m > 68) {
         return {
           passed: false,
           reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already overbought after bounce`
@@ -124,16 +124,16 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
         };
       }
     } else if (direction === 'SELL') {
-      if (high5m > 0 && ((high5m - pCurrent) / high5m) * 100 > 1.05) {
+      if (high5m > 0 && ((high5m - pCurrent) / high5m) * 100 > 1.8) {
         return {
           passed: false,
           reason: `Late Entry Blocked: Already dropped -${(((high5m - pCurrent) / high5m) * 100).toFixed(2)}% off 5m high`
         };
       }
-      if (rsi5m !== undefined && rsi5m < 42) {
+      if (rsi5m !== undefined && rsi5m < 32) {
         return {
           passed: false,
-          reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already oversold (< 42)`
+          reason: `5m Exhaustion Guard: 5m RSI (${rsi5m.toFixed(1)}) already oversold (< 32)`
         };
       }
       if (!isFirstCandleMatch && pCurrent >= prev5m) {
@@ -166,16 +166,16 @@ export function validateSignal(inputs: EngineInputs, score: number, direction: s
   }
 
   // 5. Whale Radar Filter (block only when whale flow strongly contradicts direction)
-  if (direction === 'BUY' && whaleAct < 42) {
+  if (direction === 'BUY' && whaleAct < 35) {
     return {
       passed: false,
-      reason: `Whale Radar: Strong distribution contradicting BUY (${whaleAct}% < 42%)`
+      reason: `Whale Radar: Strong distribution contradicting BUY (${whaleAct}% < 35%)`
     };
   }
-  if (direction === 'SELL' && whaleAct > 58) {
+  if (direction === 'SELL' && whaleAct > 65) {
     return {
       passed: false,
-      reason: `Whale Radar: Strong accumulation contradicting SELL (${whaleAct}% > 58%)`
+      reason: `Whale Radar: Strong accumulation contradicting SELL (${whaleAct}% > 65%)`
     };
   }
 
