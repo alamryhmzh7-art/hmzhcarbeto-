@@ -2661,8 +2661,14 @@ async function startServer() {
 
     const isAutomated = ['AUTOPILOT', 'ALGO_BOT', 'SMART_BOT', 'WATCHLIST_SCANNER', 'REBOUND_RADAR', 'WHALE_BOT'].includes(source);
     const modeBucket = isAutomated ? 'AUTO' : 'MANUAL';
-    const horizonBucket = normalizeTradingHorizon(req.tradingHorizon);
-    const cacheTfBucket = resolveCanonicalReboundTf(req.reboundTimeframe || autopilotSession?.reboundTimeframe || '5m');
+    const horizonBucket = normalizeTradingHorizon(
+      req.tradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+    );
+    const cacheAllowedTfs = getTimeframesForHorizon(horizonBucket);
+    const rawCacheTf = resolveCanonicalReboundTf(
+      req.reboundTimeframe || autopilotSession?.reboundTimeframe || cacheAllowedTfs[0]
+    );
+    const cacheTfBucket = cacheAllowedTfs.includes(rawCacheTf) ? rawCacheTf : cacheAllowedTfs[0];
     const cacheKey = `${cleanSymbol}:${side}:${marketType}:${modeBucket}:${horizonBucket}:${cacheTfBucket}`;
     const now = Date.now();
     const cached = advisorVerdictCache.get(cacheKey);
@@ -2695,16 +2701,27 @@ async function startServer() {
         return verdict;
       };
 
-      // 1. Hydrate ticker + multi-timeframe bars matching the EXACT canonical scanner timeframe
-      const advisorTf = resolveCanonicalReboundTf(req.reboundTimeframe || autopilotSession?.reboundTimeframe || '5m');
-      const [histTf, hist15mRaw, hist1hRaw, btcTrend] = await Promise.all([
+      // 1. Hydrate ticker + STRICT horizon-locked multi-timeframe bars (ZERO 5m/15m leak on MEDIUM/LONG)
+      const gateHorizonId = normalizeTradingHorizon(
+        req.tradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+      );
+      const gateAllowedTfs = getTimeframesForHorizon(gateHorizonId);
+      const rawAdvisorTf = resolveCanonicalReboundTf(
+        req.reboundTimeframe || autopilotSession?.reboundTimeframe || gateAllowedTfs[0]
+      );
+      const advisorTf = gateAllowedTfs.includes(rawAdvisorTf) ? rawAdvisorTf : gateAllowedTfs[0];
+      const advisorAnchorTf: SupportedScanTimeframe =
+        gateHorizonId === 'LONG_TERM' ? '1d' : gateHorizonId === 'MEDIUM_TERM' ? '2h' : '15m';
+      const advisorMacroTf: SupportedScanTimeframe =
+        gateHorizonId === 'LONG_TERM' ? '1w' : gateHorizonId === 'MEDIUM_TERM' ? '4h' : '1h';
+      const [histTf, histAnchorRaw, histMacroRaw, btcTrend] = await Promise.all([
         fetchAdvisorBars(cleanSymbol, advisorTf, advisorTf === '5m' ? 30 : 28, isTestnet),
-        advisorTf === '15m' ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, '15m', 48, isTestnet),
-        advisorTf === '1h' ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, '1h', 30, isTestnet),
+        advisorTf === advisorAnchorTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, advisorAnchorTf, 48, isTestnet),
+        advisorTf === advisorMacroTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, advisorMacroTf, 30, isTestnet),
         resolveBtcMacroTrend(isTestnet),
       ]);
-      const hist15m = advisorTf === '15m' ? histTf : hist15mRaw;
-      const hist1h = advisorTf === '1h' ? histTf : hist1hRaw;
+      const hist15m = advisorTf === advisorAnchorTf ? histTf : histAnchorRaw;
+      const hist1h = advisorTf === advisorMacroTf ? histTf : histMacroRaw;
       const hist5m = histTf.length >= 8 ? histTf : hist15m;
 
       let ticker = autopilotState.tickersCache.data[cleanSymbol];
@@ -2754,7 +2771,6 @@ async function startServer() {
       }
 
       // 2. Quantitative indicators & DecisionEngine (EXACT parity with scanAllBinanceForBestRebound)
-      const gateHorizonId = normalizeTradingHorizon(req.tradingHorizon);
       const preInputs: EngineInputs = {
         symbol: displaySymbol,
         currentPrice,
@@ -3376,7 +3392,9 @@ BALANCED REALISTIC RULES:
             const signedProfitStr = `${netRealizedPnl >= 0 ? '+' : ''}${netRealizedPnl.toFixed(2)}`;
             const exitHorizonAr = formatHorizonLabel(hProfile.id, 'ar');
             const exitHorizonEn = formatHorizonLabel(hProfile.id, 'en');
-            const exitTf = sess.reboundTimeframe || (hProfile.id === 'LONG_TERM' ? '1h' : hProfile.id === 'MEDIUM_TERM' ? '15m' : '5m');
+            const allowedExitTfs = getTimeframesForHorizon(hProfile.id);
+            const rawExitTf = resolveCanonicalReboundTf(sess.reboundTimeframe || allowedExitTfs[0]);
+            const exitTf = allowedExitTfs.includes(rawExitTf) ? rawExitTf : allowedExitTfs[0];
             pushAutopilotEvent({
               id: `srv-exit-${Date.now()}-${pos.rawSymbol}`,
               symbol: pos.symbol,
@@ -3739,43 +3757,52 @@ BALANCED REALISTIC RULES:
           return [];
         };
 
+        // STRICT horizon-locked bar fetches for watchlist fallback (zero 5m/15m leak on MEDIUM_TERM/LONG_TERM)
+        const wlEntryTf: SupportedScanTimeframe =
+          hProfile.id === 'LONG_TERM' ? '6h' : hProfile.id === 'MEDIUM_TERM' ? '1h' : '5m';
+        const wlAnchorTf: SupportedScanTimeframe =
+          hProfile.id === 'LONG_TERM' ? '1d' : hProfile.id === 'MEDIUM_TERM' ? '2h' : '15m';
+        const wlMacroTf: SupportedScanTimeframe =
+          hProfile.id === 'LONG_TERM' ? '1w' : hProfile.id === 'MEDIUM_TERM' ? '4h' : '1h';
+        const isShortWl = hProfile.id === 'SHORT_TERM';
+
         let hist15m: EngineKlineBar[] = [];
-        const kCache = autopilotState.klinesCache[cleanSym];
+        const kCache = isShortWl ? autopilotState.klinesCache[cleanSym] : undefined;
         if (kCache && nowMs - kCache.fetchedAt < 45000) {
           hist15m = kCache.data;
         } else {
-          const bars15m = await fetchBarsWithMirror(cleanSym, '15m', 60);
-          if (bars15m.length > 0) {
-            hist15m = bars15m;
-            autopilotState.klinesCache[cleanSym] = { data: hist15m, fetchedAt: nowMs };
+          const barsAnchor = await fetchBarsWithMirror(cleanSym, wlAnchorTf, 60);
+          if (barsAnchor.length > 0) {
+            hist15m = barsAnchor;
+            if (isShortWl) autopilotState.klinesCache[cleanSym] = { data: hist15m, fetchedAt: nowMs };
           } else if (kCache) {
             hist15m = kCache.data;
           }
         }
 
         let hist5m: EngineKlineBar[] = [];
-        const k5Cache = autopilotState.klines5mCache[cleanSym];
+        const k5Cache = isShortWl ? autopilotState.klines5mCache[cleanSym] : undefined;
         if (k5Cache && nowMs - k5Cache.fetchedAt < 12000) {
           hist5m = k5Cache.data;
         } else {
-          const bars5m = await fetchBarsWithMirror(cleanSym, '5m', 25);
-          if (bars5m.length > 0) {
-            hist5m = bars5m;
-            autopilotState.klines5mCache[cleanSym] = { data: hist5m, fetchedAt: nowMs };
+          const barsEntry = await fetchBarsWithMirror(cleanSym, wlEntryTf, 25);
+          if (barsEntry.length > 0) {
+            hist5m = barsEntry;
+            if (isShortWl) autopilotState.klines5mCache[cleanSym] = { data: hist5m, fetchedAt: nowMs };
           } else if (k5Cache) {
             hist5m = k5Cache.data;
           }
         }
 
         let hist1h: EngineKlineBar[] = [];
-        const k1hCache = autopilotState.klines1hCache[cleanSym];
+        const k1hCache = isShortWl ? autopilotState.klines1hCache[cleanSym] : undefined;
         if (k1hCache && nowMs - k1hCache.fetchedAt < 180000) {
           hist1h = k1hCache.data;
         } else {
-          const bars1h = await fetchBarsWithMirror(cleanSym, '1h', 30);
-          if (bars1h.length > 0) {
-            hist1h = bars1h;
-            autopilotState.klines1hCache[cleanSym] = { data: hist1h, fetchedAt: nowMs };
+          const barsMacro = await fetchBarsWithMirror(cleanSym, wlMacroTf, 30);
+          if (barsMacro.length > 0) {
+            hist1h = barsMacro;
+            if (isShortWl) autopilotState.klines1hCache[cleanSym] = { data: hist1h, fetchedAt: nowMs };
           } else if (k1hCache) {
             hist1h = k1hCache.data;
           }
@@ -5606,10 +5633,13 @@ BALANCED REALISTIC RULES:
   // Full-Binance Strong Confirmed Rebound Scanner (filters ALL USDT Perpetual Futures, up to 98% strength)
   app.post('/api/scanner/best-rebound', async (req, res) => {
     try {
+      const configuredDefaultHz = normalizeTradingHorizon(
+        getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+      );
       const {
-        timeframe = '5m',
+        timeframe,
         minStrength = 75,
-        horizon = 'SHORT_TERM',
+        horizon,
         sideBias = 'NEUTRAL',
         excludeSymbols = [],
         leverage = 8,
@@ -5617,10 +5647,15 @@ BALANCED REALISTIC RULES:
         force = false,
       } = req.body || {};
 
+      const resolvedHz = normalizeTradingHorizon(horizon || configuredDefaultHz);
+      const allowedHzTfs = getTimeframesForHorizon(resolvedHz);
+      const rawTf = resolveCanonicalReboundTf(String(timeframe || allowedHzTfs[0]));
+      const snappedTf = allowedHzTfs.includes(rawTf) ? rawTf : allowedHzTfs[0];
+
       const result = await scanAllBinanceForBestRebound({
-        timeframe: String(timeframe || '5m'),
+        timeframe: snappedTf,
         minStrength: Number(minStrength) || 75,
-        horizon: normalizeTradingHorizon(horizon),
+        horizon: resolvedHz,
         sideBias: sideBias === 'LONG' || sideBias === 'SHORT' ? sideBias : 'NEUTRAL',
         excludeSymbols: Array.isArray(excludeSymbols) ? excludeSymbols.map(String) : [],
         leverage: Number(leverage) || 8,
@@ -5638,10 +5673,18 @@ BALANCED REALISTIC RULES:
 
   app.get('/api/scanner/best-rebound', async (req, res) => {
     try {
+      const configuredDefaultHz = normalizeTradingHorizon(
+        getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+      );
+      const resolvedHz = normalizeTradingHorizon(String(req.query.horizon || configuredDefaultHz));
+      const allowedHzTfs = getTimeframesForHorizon(resolvedHz);
+      const rawTf = resolveCanonicalReboundTf(String(req.query.timeframe || allowedHzTfs[0]));
+      const snappedTf = allowedHzTfs.includes(rawTf) ? rawTf : allowedHzTfs[0];
+
       const result = await scanAllBinanceForBestRebound({
-        timeframe: String(req.query.timeframe || '5m'),
+        timeframe: snappedTf,
         minStrength: Number(req.query.minStrength) || 75,
-        horizon: normalizeTradingHorizon(String(req.query.horizon || 'SHORT_TERM')),
+        horizon: resolvedHz,
         sideBias: req.query.sideBias === 'LONG' || req.query.sideBias === 'SHORT' ? req.query.sideBias : 'NEUTRAL',
         leverage: Number(req.query.leverage) || 8,
         force: req.query.force === '1',
@@ -6419,20 +6462,24 @@ BALANCED REALISTIC RULES:
           currentSettings?.reboundRadarTimeframe || autopilotSession?.reboundTimeframe || allowedAdvisorTfs[0]
         );
         const advisorTf = allowedAdvisorTfs.includes(rawCandidateTf) ? rawCandidateTf : allowedAdvisorTfs[0];
-        const [, histTf, hist15mRaw, hist1hRaw, hist4h, hist1d, liveBtcMacroTrend] = await Promise.all([
+        const snapAnchorTf: SupportedScanTimeframe =
+          activeHorizonProfile.id === 'LONG_TERM' ? '1d' : activeHorizonProfile.id === 'MEDIUM_TERM' ? '2h' : '15m';
+        const snapMacroTf: SupportedScanTimeframe =
+          activeHorizonProfile.id === 'LONG_TERM' ? '1w' : activeHorizonProfile.id === 'MEDIUM_TERM' ? '4h' : '1h';
+        const [, histTf, histAnchorRaw, histMacroRaw, hist4h, hist1d, liveBtcMacroTrend] = await Promise.all([
           price <= 0
             ? tryTicker(`https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(canonicalFuturesSym)}`)
                 .then((ok) => ok ? true : tryTicker(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanSym)}`))
             : Promise.resolve(true),
           fetchAdvisorBars(canonicalFuturesSym, advisorTf, advisorTf === '5m' ? 30 : 28, false),
-          advisorTf === '15m' ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(canonicalFuturesSym, '15m', 48, false),
-          advisorTf === '1h' ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(canonicalFuturesSym, '1h', 30, false),
+          advisorTf === snapAnchorTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(canonicalFuturesSym, snapAnchorTf, 48, false),
+          advisorTf === snapMacroTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(canonicalFuturesSym, snapMacroTf, 30, false),
           fetchKlines('4h', 30),
           fetchKlines('1d', 30),
           resolveBtcMacroTrend(false),
         ]);
-        const hist15m = advisorTf === '15m' ? histTf : hist15mRaw;
-        const hist1h = advisorTf === '1h' ? histTf : hist1hRaw;
+        const hist15m = advisorTf === snapAnchorTf ? histTf : histAnchorRaw;
+        const hist1h = advisorTf === snapMacroTf ? histTf : histMacroRaw;
         const effectivePrimary = histTf.length >= 8 ? histTf : hist15m;
 
         if (price <= 0 && effectivePrimary.length > 0) {
@@ -6682,7 +6729,7 @@ BALANCED REALISTIC RULES:
       let top5ContextBlock = '';
       if (isTopReboundPrompt) {
         try {
-          const tfsToScan = ['5m', '15m', '1h'] as const;
+          const tfsToScan = getTimeframesForHorizon(activeHorizonProfile.id);
           const scanResults = await Promise.all(
             tfsToScan.map((tf) =>
               scanAllBinanceForBestRebound({
@@ -9034,10 +9081,20 @@ Communication Guidelines:
       let result: { ok: boolean; error?: string; status?: number; usedPlainFallback?: boolean; attempts: number } | null = null;
       let sentPhoto = false;
       if (chartSymbol && typeof chartSymbol === 'string') {
+        const tgChartHz = normalizeTradingHorizon(
+          (typeof chartHorizon === 'string' && chartHorizon.trim())
+            ? chartHorizon
+            : (getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM')
+        );
+        const tgAllowedChartTfs = getTimeframesForHorizon(tgChartHz);
+        const rawChartTf = typeof chartTimeframe === 'string' && chartTimeframe.trim()
+          ? resolveCanonicalReboundTf(chartTimeframe.trim())
+          : tgAllowedChartTfs[0];
+        const safeChartTf = tgAllowedChartTfs.includes(rawChartTf) ? rawChartTf : tgAllowedChartTfs[0];
         const pngBuf = await buildChartPngForSpec({
           symbol: chartSymbol,
-          timeframe: typeof chartTimeframe === 'string' && chartTimeframe.trim() ? chartTimeframe.trim() : '5m',
-          horizon: typeof chartHorizon === 'string' ? chartHorizon : undefined,
+          timeframe: safeChartTf,
+          horizon: tgChartHz,
           direction: chartLevels?.direction,
           strengthPct: Number.isFinite(Number(chartLevels?.strengthPct)) ? Number(chartLevels.strengthPct) : undefined,
           entryPrice: Number.isFinite(Number(chartLevels?.entryPrice)) ? Number(chartLevels.entryPrice) : undefined,

@@ -2923,17 +2923,19 @@ export default function FuturesTrading({
               else if (btcPair.currentPrice < bEma9 && bEma9 <= bEma21) btcTrend = "DOWN";
             }
 
-            // Prefetch live 5m OHLCV bars in background (15s TTL) for accurate Candle #1 rebound detection
-            const targetListFor5m = algoAutoSearchPair && allPairs.length > 0 ? allPairs.slice(0, 8) : [activePair];
-            const now5m = Date.now();
-            targetListFor5m.forEach((pObj) => {
-              const cached5m = hist5mCacheRef.current[pObj.symbol];
-              if (!cached5m || now5m - cached5m.fetchedAt > 15000) {
-                nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(pObj.symbol)}&interval=5m&limit=25&market=futures`)
+            // Prefetch live entry OHLCV bars strictly matching the active Trading Horizon (5m / 1h / 4h)
+            const activeEntryTf = activeHorizonProfile.timeframes.entry;
+            const targetListForEntry = algoAutoSearchPair && allPairs.length > 0 ? allPairs.slice(0, 8) : [activePair];
+            const nowEntry = Date.now();
+            targetListForEntry.forEach((pObj) => {
+              const cacheKey = `${pObj.symbol}__${activeEntryTf}`;
+              const cachedEntry = hist5mCacheRef.current[cacheKey];
+              if (!cachedEntry || nowEntry - cachedEntry.fetchedAt > 15000) {
+                nativeApiFetch(`/api/gateway/klines?symbol=${encodeURIComponent(pObj.symbol)}&interval=${activeEntryTf}&limit=25&market=futures`)
                   .then((r) => (r.ok ? r.json() : null))
                   .then((rows) => {
                     if (Array.isArray(rows) && rows.length > 0) {
-                      hist5mCacheRef.current[pObj.symbol] = {
+                      hist5mCacheRef.current[cacheKey] = {
                         fetchedAt: Date.now(),
                         bars: rows.map((k: any) => ({
                           price: Number(k.close) || 0,
@@ -2950,12 +2952,12 @@ export default function FuturesTrading({
             });
 
             const evaluatePairWithDerived = (pairObj: MarketPair) => {
-              const cached5m = hist5mCacheRef.current[pairObj.symbol];
+              const cachedEntry = hist5mCacheRef.current[`${pairObj.symbol}__${activeEntryTf}`];
               const preInputs: EngineInputs = {
                 symbol: pairObj.symbol,
                 currentPrice: pairObj.currentPrice,
-                hist5m: cached5m ? cached5m.bars : [],
-                hist15m: priceHistory15m[pairObj.symbol] || [],
+                hist5m: cachedEntry ? cachedEntry.bars : [],
+                hist15m: activeHorizon === 'SHORT_TERM' ? (priceHistory15m[pairObj.symbol] || []) : (cachedEntry ? cachedEntry.bars : []),
                 volume24h: pairObj.volume24h || 0,
                 change24h: pairObj.change24h || 0,
                 rsi: pairObj.rsi,
@@ -3387,14 +3389,14 @@ export default function FuturesTrading({
                     const explanationAr = `🤖 **[ذكاء التداول المباشر - عقود بينانس الحقيقية]**
 📊 **الصفقة المنفذة:** ${buyOrSellTextAr} لزوج **${targetPair.symbol}**
 💵 **بيانات الدخول:** كمية منفذة ${quantity} | رافعة ${currentLev}x | بسعر فوري $${targetPair.currentPrice}
-⏱️ **فريم الارتداد السعري:** تم التقاط الارتداد بالتقاطع بين فريم 15 دقيقة مع 5 دقائق لضمان استباقية الدخول
+⏱️ **فريم الارتداد السعري:** ${activeHorizonProfile.timeframes.scannerLabel} (${activeHorizonProfile.labelAr})
 🎯 **السبب الفني الاستراتيجي:** ${decision.aiCommentaryAr} (RSI: ${calculatedRsi.toFixed(0)})
 🧠 **مبررات محرك القرار:** ${decision.reasons.join(" | ")}`;
 
                     const explanationEn = `🤖 **[LIVE AUTOMATED TRADING - Binance Real Futures]**
 📊 **Executed Order:** ${buyOrSellTextEn} on **${targetPair.symbol}**
 💵 **Entry Stats:** Qty ${quantity} | Leverage ${currentLev}x | Entry Price $${targetPair.currentPrice}
-⏱️ **Rebound Timeframe:** Bounce detected via 15m & 5m crossover for proactive entry
+⏱️ **Rebound Timeframe:** ${activeHorizonProfile.timeframes.scannerLabel} (${activeHorizonProfile.labelEn})
 🎯 **Technical Reason:** ${decision.aiCommentaryEn} (RSI: ${calculatedRsi.toFixed(0)})
 🧠 **Decision Engine:** ${decision.reasons.join(" | ")}`;
 
@@ -4695,7 +4697,7 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                     </p>
                     <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-400 leading-relaxed">
                       <li>{lang === "ar" ? `يتداول بثلث (1/3) رصيد محفظة العقود الآجلة لكل صفقة بحد أقصى 3 صفقات وبالرافعة التي تحددها يدوياً أدناه (${smartRiskPilot ? Math.max(1, Math.floor(algoLeverage / 2)) : algoLeverage}x).` : `Allocates 1/3 (33.3%) of Futures wallet balance per trade (max 3 concurrent) using your manually set leverage (${smartRiskPilot ? Math.max(1, Math.floor(algoLeverage / 2)) : algoLeverage}x).`}</li>
-                      <li>{lang === "ar" ? "لا يدخل عكس اتجاه البيتكوين (BTC)، ويشترط توافق فريم الساعة (1H) والـ 15 دقيقة وتأكيد شمعتي 5 دقائق (تقييم >= 80)." : "Blocks counter-BTC entries and requires 1H + 15M EMA alignment plus two-step 5M momentum confirmation (score >= 80)."}</li>
+                      <li>{lang === "ar" ? `لا يدخل عكس اتجاه البيتكوين (BTC)، ويشترط توافق فريمات المدى المحدد (${activeHorizonProfile.timeframes.scannerLabel}) وتأكيد الزخم.` : `Blocks counter-BTC entries and requires alignment across the selected horizon timeframes (${activeHorizonProfile.timeframes.scannerLabel}).`}</li>
                       <li>{lang === "ar" ? "نسبة ربح إلى خسارة 2.16:1 — وقف خسارة حقيقي على بينانس (Algo STOP_MARKET) عند -12% وهدف ربح عند +26% (مع فترة أمان دقيقتين)." : "2.16:1 R:R — Real Binance exchange Algo STOP_MARKET protection (-12% ROE) and Take Profit at +26% ROE with 2m wick grace."}</li>
                       <li>{lang === "ar" ? "حماية صافية بعد العمولات: يرفع الوقف إلى +3.5% عند وصول الربح إلى +10%، ويفعّل الوقف المتحرك (5%) فوق +15%." : "Fee-Safe Shield: Locks +3.5% net profit once +10% ROE is reached, with 5% trailing stop above +15% ROE."}</li>
                     </ul>

@@ -19,6 +19,18 @@ import {
 } from '../engine/index';
 import { resolveCoinIntentFromPrompt } from './coinResolver';
 
+const getHorizonScanTfs = (hz: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM'): string[] => {
+  if (hz === 'LONG_TERM') return ['6h', '1d', '1w', '1M'];
+  if (hz === 'MEDIUM_TERM') return ['1h', '2h', '4h'];
+  return ['5m', '15m', '30m'];
+};
+
+const getHorizonTriad = (hz: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM'): { entry: string; anchor: string; macro: string } => {
+  if (hz === 'LONG_TERM') return { entry: '6h', anchor: '1d', macro: '1w' };
+  if (hz === 'MEDIUM_TERM') return { entry: '1h', anchor: '2h', macro: '4h' };
+  return { entry: '5m', anchor: '15m', macro: '1h' };
+};
+
 const isNative = (): boolean => {
   try {
     if (Capacitor.isNativePlatform()) return true;
@@ -1789,13 +1801,16 @@ export async function handleNativeApiRequest(
           }))
           .filter((b) => Number.isFinite(b.price) && b.price > 0);
 
+      const storedHz = typeof window !== 'undefined' ? window.localStorage?.getItem('almoharif_trading_horizon_v1') : undefined;
+      const horizonId = normalizeTradingHorizon(body.tradingHorizon || storedHz);
+      const hTriad = getHorizonTriad(horizonId);
       try {
         const marketKind = marketType === 'FUTURES' ? 'futures' : 'spot';
         const [k15, k5, k1h, btc15, tickResp] = await Promise.all([
-          fetchPublicKlines(cleanSymbol, '15m', 60, marketKind),
-          fetchPublicKlines(cleanSymbol, '5m', 25, marketKind),
-          fetchPublicKlines(cleanSymbol, '1h', 30, marketKind),
-          cleanSymbol === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTCUSDT', '15m', 35, 'futures'),
+          fetchPublicKlines(cleanSymbol, hTriad.anchor, 60, marketKind),
+          fetchPublicKlines(cleanSymbol, hTriad.entry, 25, marketKind),
+          fetchPublicKlines(cleanSymbol, hTriad.macro, 30, marketKind),
+          cleanSymbol === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTCUSDT', hTriad.anchor, 35, 'futures'),
           nativeHttp(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanSymbol)}`, {
             method: 'GET',
           }).catch(() => ({ ok: false, status: 0, data: null })),
@@ -1831,7 +1846,6 @@ export async function handleNativeApiRequest(
         // fallback neutral
       }
 
-      const horizonId = normalizeTradingHorizon(body.tradingHorizon);
       const preInputs: EngineInputs = {
         symbol: displaySymbol,
         currentPrice: latestPrice || 1,
@@ -1863,8 +1877,8 @@ export async function handleNativeApiRequest(
       const isConfirmedRebound = rebound.isStrongConfirmed && !rebound.isFakeoutWarning && dirMatch;
 
       let approved = true;
-      let reasonAr = `فحص كمي متقدم: مؤشر RSI (${rsi15m}) وهيكل الدعم متوافق مع دخول ${normalizedSide === 'BUY' ? 'شراء' : 'بيع'}.`;
-      let reasonEn = `Quant Guard passed (RSI15m: ${rsi15m}, 5m: ${rsi5m}, BTC: ${btcTrend}).`;
+      let reasonAr = `فحص كمي متقدم: مؤشر RSI ${hTriad.anchor} (${rsi15m}) وهيكل الدعم متوافق مع دخول ${normalizedSide === 'BUY' ? 'شراء' : 'بيع'}.`;
+      let reasonEn = `Quant Guard passed (RSI ${hTriad.anchor}: ${rsi15m}, ${hTriad.entry}: ${rsi5m}, BTC: ${btcTrend}).`;
 
       if (!srGuard.passed) {
         approved = false;
@@ -1879,12 +1893,12 @@ export async function handleNativeApiRequest(
         reasonEn = `Smart Advisor blocked late entry: ${rebound.reason || 'Multi-candle extension'}`;
       } else if (normalizedSide === 'BUY' && (rsi15m > 60 || rsi5m > 61)) {
         approved = false;
-        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في منطقة تشبع شرائي (RSI 15m: ${rsi15m}, 5m: ${rsi5m}) لتفادي الشراء من القمة.`;
-        reasonEn = `Blocked defensively: Overbought RSI (15m: ${rsi15m}, 5m: ${rsi5m}) for BUY.`;
+        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في منطقة تشبع شرائي (RSI ${hTriad.anchor}: ${rsi15m}, ${hTriad.entry}: ${rsi5m}) لتفادي الشراء من القمة.`;
+        reasonEn = `Blocked defensively: Overbought RSI (${hTriad.anchor}: ${rsi15m}, ${hTriad.entry}: ${rsi5m}) for BUY.`;
       } else if (normalizedSide === 'SELL' && (rsi15m < 40 || rsi5m < 39)) {
         approved = false;
-        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في تشبع بيعي (RSI 15m: ${rsi15m}, 5m: ${rsi5m}) وخطر الارتداد مرتفع.`;
-        reasonEn = `Blocked defensively: Oversold RSI (15m: ${rsi15m}, 5m: ${rsi5m}) for SELL.`;
+        reasonAr = `تم الحظر وقائياً: مؤشر القوة النسبية في تشبع بيعي (RSI ${hTriad.anchor}: ${rsi15m}, ${hTriad.entry}: ${rsi5m}) وخطر الارتداد مرتفع.`;
+        reasonEn = `Blocked defensively: Oversold RSI (${hTriad.anchor}: ${rsi15m}, ${hTriad.entry}: ${rsi5m}) for SELL.`;
       } else if (isAutomatedSrc && enforcedMinRebound > 0 && (!isConfirmedRebound || rebound.strengthPct < enforcedMinRebound)) {
         approved = false;
         reasonAr = `رفض المستشار الذكي (فلتر الارتداد الصارم): قوة الارتداد الحية (${rebound.strengthPct}%) أقل من الحد (${enforcedMinRebound}%) أو غير مؤكدة (${rebound.directionLabelAr}).`;
@@ -2061,7 +2075,7 @@ export async function handleNativeApiRequest(
 
         interface NativeScanItem {
           sym: string;
-          tf: '5m' | '15m';
+          tf: string;
           direction: 'BULLISH' | 'BEARISH';
           confirmed: boolean;
           strengthPct: number;
@@ -2082,13 +2096,16 @@ export async function handleNativeApiRequest(
           plan: ReturnType<typeof computeHorizonTradePlan>;
         }
 
+        const scanTfs = getHorizonScanTfs(horizonId);
+        const scanTriad = getHorizonTriad(horizonId);
+
         const evalPair = async (item: { symbol: string; price: number; change24h: number; volume24h: number }): Promise<NativeScanItem | null> => {
           const sym = item.symbol;
           try {
-            const [k5Raw, k15Raw, k1hRaw] = await Promise.all([
-              fetchPublicKlines(sym, '5m', 30, 'futures'),
-              fetchPublicKlines(sym, '15m', 48, 'futures'),
-              fetchPublicKlines(sym, '1h', 30, 'futures'),
+            const [kEntryRaw, kAnchorRaw, kMacroRaw] = await Promise.all([
+              fetchPublicKlines(sym, scanTriad.entry, 30, 'futures'),
+              fetchPublicKlines(sym, scanTriad.anchor, 48, 'futures'),
+              fetchPublicKlines(sym, scanTriad.macro, 30, 'futures'),
             ]);
             const toBars = (arr: any[]) =>
               (Array.isArray(arr) ? arr : [])
@@ -2100,25 +2117,25 @@ export async function handleNativeApiRequest(
                   volume: parseFloat(k[5]) || 0,
                 }))
                 .filter((b: any) => b.price > 0);
-            const bars5m = toBars(k5Raw);
-            const bars15m = toBars(k15Raw);
-            const bars1h = toBars(k1hRaw);
-            const primary = bars5m.length >= 6 ? bars5m : bars15m;
+            const barsEntry = toBars(kEntryRaw);
+            const barsAnchor = toBars(kAnchorRaw);
+            const barsMacro = toBars(kMacroRaw);
+            const primary = barsEntry.length >= 6 ? barsEntry : barsAnchor;
             if (primary.length < 6) return null;
             const lastP = primary[primary.length - 1].price || item.price || 0;
             if (lastP <= 0) return null;
 
-            const closes1h = bars1h.map((b: any) => b.price);
-            const rsi1h = closes1h.length >= 15 ? Number((calculateWilderRsi(closes1h, 14) ?? 50).toFixed(1)) : 50;
+            const closesMacro = barsMacro.map((b: any) => b.price);
+            const rsi1h = closesMacro.length >= 15 ? Number((calculateWilderRsi(closesMacro, 14) ?? 50).toFixed(1)) : 50;
 
-            const evalTf = (tf: '5m' | '15m', activeBars: any[]): NativeScanItem | null => {
+            const evalTf = (tf: string, activeBars: any[]): NativeScanItem | null => {
               if (activeBars.length < 6) return null;
               const preIn: EngineInputs = {
                 symbol: sym,
                 currentPrice: lastP,
                 hist5m: activeBars,
-                hist15m: bars15m.length >= 6 ? bars15m : activeBars,
-                hist1h: bars1h,
+                hist15m: barsAnchor.length >= 6 ? barsAnchor : activeBars,
+                hist1h: barsMacro,
                 volume24h: item.volume24h,
                 change24h: item.change24h,
                 btcTrend: 'SIDEWAYS',
@@ -2137,7 +2154,7 @@ export async function handleNativeApiRequest(
                 horizon: horizonId,
                 direction: dir,
                 currentPrice: lastP,
-                bars: bars15m.length >= 8 ? bars15m : activeBars,
+                bars: barsAnchor.length >= 8 ? barsAnchor : activeBars,
                 leverage: hProfile.risk.recommendedLeverage,
                 overrides: body.horizonOverrides,
                 confirmationStatus: confirmed ? 'CONFIRMED' : 'PRELIMINARY',
@@ -2174,13 +2191,13 @@ export async function handleNativeApiRequest(
               };
             };
 
-            const c5 = evalTf('5m', bars5m);
-            const c15 = evalTf('15m', bars15m);
-            if (!c5) return c15;
-            if (!c15) return c5;
-            if (c15.confirmed && !c5.confirmed) return c15;
-            if (c5.confirmed && !c15.confirmed) return c5;
-            return c15.strengthPct >= c5.strengthPct ? c15 : c5;
+            const cEntry = evalTf(scanTfs[0] || scanTriad.entry, barsEntry);
+            const cAnchor = evalTf(scanTriad.anchor, barsAnchor);
+            if (!cEntry) return cAnchor;
+            if (!cAnchor) return cEntry;
+            if (cAnchor.confirmed && !cEntry.confirmed) return cAnchor;
+            if (cEntry.confirmed && !cAnchor.confirmed) return cEntry;
+            return cAnchor.strengthPct >= cEntry.strengthPct ? cAnchor : cEntry;
           } catch {
             return null;
           }
@@ -2332,18 +2349,20 @@ export async function handleNativeApiRequest(
           }))
           .filter((b) => b.price > 0);
 
+      const coinHorizonId = normalizeTradingHorizon(body.tradingHorizon);
+      const coinTriad = getHorizonTriad(coinHorizonId);
       let btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
       try {
         const [k5, k15, k1h, tickResp, btcK15] = await Promise.all([
-          fetchPublicKlines(targetSymbol, '5m', 25, 'futures'),
-          fetchPublicKlines(targetSymbol, '15m', 60, 'futures'),
-          fetchPublicKlines(targetSymbol, '1h', 40, 'futures'),
+          fetchPublicKlines(targetSymbol, coinTriad.entry, 25, 'futures'),
+          fetchPublicKlines(targetSymbol, coinTriad.anchor, 60, 'futures'),
+          fetchPublicKlines(targetSymbol, coinTriad.macro, 40, 'futures'),
           nativeHttp(`https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(cleanPair)}`, { method: 'GET' }).catch(() => ({
             ok: false,
             status: 0,
             data: null,
           })),
-          cleanPair === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTC/USDT', '15m', 30, 'futures').catch(() => []),
+          cleanPair === 'BTCUSDT' ? Promise.resolve([]) : fetchPublicKlines('BTC/USDT', coinTriad.anchor, 30, 'futures').catch(() => []),
         ]);
 
         bars5m = mapK(k5);
@@ -2411,6 +2430,7 @@ export async function handleNativeApiRequest(
         change24h: change24,
         rsi: rsi15,
         btcTrend,
+        horizon: coinHorizonId,
       };
       const derived = deriveMarketMetrics(engineInputs);
       const decision = evaluateTradeDecision({ ...engineInputs, rsi: rsi15, whaleActivity: derived.whaleActivity });
@@ -2828,7 +2848,11 @@ export async function handleNativeApiRequest(
 
       if (detectedCoin.symbol) {
         try {
-          const klines = await fetchPublicKlines(detectedCoin.symbol, '15m', 60, 'spot');
+          const visionHz = normalizeTradingHorizon(
+            typeof window !== 'undefined' ? window.localStorage?.getItem('almoharif_trading_horizon_v1') : undefined
+          );
+          const visionTf = getHorizonTriad(visionHz).anchor;
+          const klines = await fetchPublicKlines(detectedCoin.symbol, visionTf, 60, 'spot');
           const closes = klines.map((k: any) => parseFloat(k[4]) || 0).filter((n: number) => n > 0);
           const highs = klines.map((k: any) => parseFloat(k[2]) || 0).filter((n: number) => n > 0);
           const lows = klines.map((k: any) => parseFloat(k[3]) || 0).filter((n: number) => n > 0);
@@ -3165,9 +3189,12 @@ export async function handleNativeApiRequest(
     }
 
     if (pathname === '/api/scanner/best-rebound') {
-      const timeframe = String(body.timeframe || urlObj.searchParams.get('timeframe') || '5m');
-      const minStrength = Math.max(68, Math.min(98, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 75)));
       const horizonId = normalizeTradingHorizon(body.horizon || urlObj.searchParams.get('horizon'));
+      const allowedNativeTfs = getHorizonScanTfs(horizonId);
+      const nativeTriad = getHorizonTriad(horizonId);
+      const rawNativeTf = String(body.timeframe || urlObj.searchParams.get('timeframe') || allowedNativeTfs[0]);
+      const timeframe = allowedNativeTfs.includes(rawNativeTf) ? rawNativeTf : allowedNativeTfs[0];
+      const minStrength = Math.max(68, Math.min(98, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 75)));
       const hProfile = resolveEffectiveHorizonProfile(horizonId);
       const normExSym = (s: string) =>
         String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, '');
@@ -3224,7 +3251,7 @@ export async function handleNativeApiRequest(
 
       let btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
       try {
-        const btcK = await fetchPublicKlines('BTC/USDT', '15m', 30, 'spot');
+        const btcK = await fetchPublicKlines('BTC/USDT', nativeTriad.anchor, 30, 'spot');
         const bp = mapBars(btcK).map((b) => b.price);
         if (bp.length >= 21) {
           const b9 = calculateEma(bp.slice(-30), 9);
@@ -3243,14 +3270,14 @@ export async function handleNativeApiRequest(
       const evaluated: any[] = [];
       for (const coin of shortlist) {
         try {
-          const [kTf, k15, k1h] = await Promise.all([
+          const [kTf, kAnchor, kMacro] = await Promise.all([
             fetchPublicKlines(coin.symbol, timeframe, 30, 'futures'),
-            timeframe === '15m' ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, '15m', 48, 'futures'),
-            fetchPublicKlines(coin.symbol, '1h', 30, 'futures'),
+            timeframe === nativeTriad.anchor ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, nativeTriad.anchor, 48, 'futures'),
+            timeframe === nativeTriad.macro ? Promise.resolve([]) : fetchPublicKlines(coin.symbol, nativeTriad.macro, 30, 'futures'),
           ]);
           const barsTf = mapBars(kTf);
-          const bars15 = timeframe === '15m' ? barsTf : mapBars(k15);
-          const bars1h = mapBars(k1h);
+          const bars15 = timeframe === nativeTriad.anchor ? barsTf : mapBars(kAnchor);
+          const bars1h = timeframe === nativeTriad.macro ? barsTf : mapBars(kMacro);
           const primary = barsTf.length >= 6 ? barsTf : bars15;
           if (primary.length < 6) continue;
           const preInputs: EngineInputs = {

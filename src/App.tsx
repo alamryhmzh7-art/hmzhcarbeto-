@@ -2387,7 +2387,7 @@ export default function App() {
           ...(shouldAttachChart
             ? {
                 chartSymbol: toast.symbol,
-                chartTimeframe: toast.timeframe || (effectiveHorizonKey === "LONG_TERM" ? "1h" : effectiveHorizonKey === "MEDIUM_TERM" ? "15m" : "5m"),
+                chartTimeframe: toast.timeframe || (effectiveHorizonKey === "LONG_TERM" ? "1d" : effectiveHorizonKey === "MEDIUM_TERM" ? "2h" : "5m"),
                 chartHorizon: effectiveHorizonKey || "SHORT_TERM",
                 chartLevels: inferredDirection ? { direction: inferredDirection } : undefined,
               }
@@ -8582,7 +8582,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
           };
         }
         case "SET_REBOUND_TIMEFRAME": {
-          const tf = action.timeframe || "5m";
+          const hzDefaultTf = tradingHorizon === "LONG_TERM" ? "1d" : tradingHorizon === "MEDIUM_TERM" ? "1h" : "5m";
+          const tf = action.timeframe || hzDefaultTf;
           setReboundRadarTimeframe(tf);
           return {
             ok: true,
@@ -10235,9 +10236,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                 <div className="max-h-[240px] overflow-y-auto bg-slate-950 border border-slate-850 rounded-lg p-2 font-mono text-[10px] flex flex-col gap-2 no-scrollbar scroll-smooth">
                   {quickScalpScannerLog.length === 0 ? (
                     <div className="text-slate-600 text-center py-4 italic">
-                      {lang === "ar" 
-                        ? "[سجل العمليات فارغ. قم بتشغيل الرادار للبدء في مسح فريم الـ 5 والـ 15 دقيقة]" 
-                        : "[Radar log is empty. Turn on the radar scanner to begin 5m & 15m analysis]"}
+                      {lang === "ar"
+                        ? `[سجل العمليات فارغ. قم بتشغيل الرادار للبدء في مسح فريمات ${tradingHorizon === "LONG_TERM" ? "6h / 1d / 1w / 1M" : tradingHorizon === "MEDIUM_TERM" ? "1h / 2h / 4h" : "5m / 15m / 30m"}]`
+                        : `[Radar log is empty. Turn on the radar scanner to begin ${tradingHorizon === "LONG_TERM" ? "6h / 1d / 1w / 1M" : tradingHorizon === "MEDIUM_TERM" ? "1h / 2h / 4h" : "5m / 15m / 30m"} analysis]`}
                     </div>
                   ) : (
                     quickScalpScannerLog.map((log) => {
