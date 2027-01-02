@@ -7,3 +7,4 @@ export * from './DecisionEngine';
 export * from './SelfLearning';
 export * from './TradeExecution';
 export * from './horizonProfiles';
+export * from './smartExitEngine';

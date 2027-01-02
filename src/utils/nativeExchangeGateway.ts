@@ -18,6 +18,7 @@ import {
   normalizeTradingHorizon,
 } from '../engine/index';
 import { resolveCoinIntentFromPrompt } from './coinResolver';
+import { recordPositionTimeframe, removePositionTimeframe } from './positionTimeframes';
 
 const getHorizonScanTfs = (hz: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM'): string[] => {
   if (hz === 'LONG_TERM') return ['6h', '1d', '1w', '1M'];
@@ -1485,7 +1486,7 @@ export async function handleNativeApiRequest(
 
     // 10. Execute Futures Order with MarginType + Leverage
     if (pathname === '/api/gateway/futures/execute' && method === 'POST') {
-      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, leverage, marginType, reduceOnly, positionSide } = body;
+      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, leverage, marginType, reduceOnly, isClosing, positionSide, entryTimeframe, reboundTimeframe, entryHorizon, tradingHorizon, source } = body;
       const cleanKey = cleanCred(apiKey);
       const cleanSec = cleanCred(apiSecret);
       const cleanSymbol = formatFuturesSymbol(symbol);
@@ -1561,6 +1562,20 @@ export async function handleNativeApiRequest(
 
       if (orderRes.ok) {
         const d = orderRes.data || {};
+        const isExitNative = reduceOnly === true || isClosing === true;
+        let recordedTf: string | undefined;
+        let recordedHz: string | undefined;
+        if (isExitNative) {
+          removePositionTimeframe(cleanSymbol);
+        } else {
+          const tfRaw = String(entryTimeframe || reboundTimeframe || '').trim();
+          const hzRaw = String(entryHorizon || tradingHorizon || '').trim();
+          if (tfRaw) {
+            const rec = recordPositionTimeframe(cleanSymbol, tfRaw, hzRaw || undefined, source ? String(source) : undefined);
+            recordedTf = rec?.timeframe;
+            recordedHz = rec?.horizon;
+          }
+        }
         return jsonResponse({
           success: true,
           orderId: d.orderId || Math.floor(Math.random() * 100000000),
@@ -1570,6 +1585,8 @@ export async function handleNativeApiRequest(
           price: d.avgPrice || d.price || price || 0,
           executedQty: d.executedQty || amount,
           transactTime: d.updateTime || Date.now(),
+          recordedTimeframe: recordedTf,
+          recordedHorizon: recordedHz,
         });
       }
       return jsonResponse(

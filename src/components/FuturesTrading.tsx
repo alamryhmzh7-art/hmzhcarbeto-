@@ -30,7 +30,7 @@ import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTic
 import ActivePositionsList from "./ActivePositionsList";
 import InteractiveChart from "./InteractiveChart";
 import { MarketPair, ApiConnection, FuturesPosition, TradingBot, AdvisorTargetPlan } from "../types";
-import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides } from "../engine";
+import { evaluateTradeDecision, EngineInputs, deriveMarketMetrics, calculateEma, evaluateSupportResistanceGuard, detectFirstCandleRebound, TradingHorizon, HorizonOverridesMap, resolveEffectiveHorizonProfile, computeHorizonTradePlan, getHorizonBadgeClasses, loadStoredTradingHorizon, saveStoredTradingHorizon, loadStoredHorizonOverrides, saveStoredHorizonOverrides, evaluateSmartExitDecision, getHorizonExitTimings, SmartExitBreachState } from "../engine";
 import { consultSmartTradeAdvisor } from "../utils/smartAdvisor";
 import { nativeApiFetch } from "../utils/nativeExchangeGateway";
 import {
@@ -43,6 +43,13 @@ import {
   saveAdvisorTarget,
   saveFuturesPositionTargets,
 } from "../utils/advisorTargets";
+import {
+  loadAllPositionTimeframes,
+  recordPositionTimeframe,
+  removePositionTimeframe,
+  mergePositionTimeframes,
+  POSITION_TIMEFRAME_UPDATED_EVENT,
+} from "../utils/positionTimeframes";
 import TradingHorizonControl from "./TradingHorizonControl";
 
 interface FuturesTradingProps {
@@ -118,6 +125,9 @@ export default function FuturesTrading({
   const activeHorizon = propTradingHorizon ?? localHorizon;
   const activeHorizonOverrides = propHorizonOverrides ?? localHorizonOverrides;
   const activeHorizonProfile = resolveEffectiveHorizonProfile(activeHorizon, activeHorizonOverrides);
+  const smartExitBreachRef = useRef<Record<string, SmartExitBreachState>>({});
+  const explicitSlBreachRef = useRef<Record<string, number>>({});
+  const exitBarsCacheRef = useRef<Record<string, { bars: { open?: number; high?: number; low?: number; price: number; volume?: number }[]; fetchedAt: number }>>({});
 
   const handleSetTradingHorizon = (next: TradingHorizon) => {
     if (onChangeTradingHorizon) onChangeTradingHorizon(next);
@@ -162,7 +172,34 @@ export default function FuturesTrading({
   const [serverAutopilotActive, setServerAutopilotActive] = useState<boolean>(false);
   const serverAutopilotActiveRef = useRef<boolean>(false);
   const seenServerEventIdsRef = useRef<Set<string>>(new Set());
-  const symbolTimeframesRef = useRef<Record<string, { timeframe: string; horizon?: string; openedAt?: number }>>({});
+  const symbolTimeframesRef = useRef<Record<string, { timeframe: string; horizon?: string; openedAt?: number }>>(
+    loadAllPositionTimeframes()
+  );
+  useEffect(() => {
+    const applyLocalTfMap = () => {
+      const latest = loadAllPositionTimeframes();
+      symbolTimeframesRef.current = latest;
+      if (Object.keys(latest).length === 0) return;
+      setPositions((prev) => {
+        let changed = false;
+        const updated = prev.map((pos) => {
+          const nk = pos.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+          const meta = latest[nk];
+          if (!meta) return pos;
+          const nextHz =
+            meta.horizon === 'SHORT_TERM' || meta.horizon === 'MEDIUM_TERM' || meta.horizon === 'LONG_TERM'
+              ? meta.horizon
+              : pos.entryHorizon;
+          if (pos.entryTimeframe === meta.timeframe && pos.entryHorizon === nextHz) return pos;
+          changed = true;
+          return { ...pos, entryTimeframe: meta.timeframe, entryHorizon: nextHz };
+        });
+        return changed ? updated : prev;
+      });
+    };
+    window.addEventListener(POSITION_TIMEFRAME_UPDATED_EVENT, applyLocalTfMap);
+    return () => window.removeEventListener(POSITION_TIMEFRAME_UPDATED_EVENT, applyLocalTfMap);
+  }, []);
   serverAutopilotActiveRef.current = serverAutopilotActive;
   const chartSectionRef = useRef<HTMLDivElement>(null);
   const hist5mCacheRef = useRef<Record<string, { bars: { price: number; open?: number; high?: number; low?: number; volume?: number }[]; fetchedAt: number }>>({});
@@ -439,6 +476,7 @@ export default function FuturesTrading({
         const result = await response.json();
         if (result.success) {
           removeFuturesPositionTargets(target.symbol, target.side);
+          removePositionTimeframe(target.symbol);
           lastCloseTimeRef.current[target.symbol.toUpperCase()] = Date.now();
           const estFee = target.amount * (target.entryPrice + (target.currentPrice || target.entryPrice)) * 0.0005;
           const netProfit = parseFloat(((target.unrealizedPnl || 0) - estFee).toFixed(2));
@@ -544,6 +582,7 @@ export default function FuturesTrading({
         }).catch(() => {});
       }
       removeFuturesPositionTargets(target.symbol, target.side);
+      removePositionTimeframe(target.symbol);
       setPositions((prev) => prev.filter((p) => p.id !== id));
       if (target.id.startsWith("algo-pos-") || target.id.startsWith("pos-auto-")) {
         const normSym = target.symbol.toUpperCase();
@@ -1164,15 +1203,28 @@ export default function FuturesTrading({
         const advTarget = getFuturesPositionTargets(p.symbol, p.side);
         if (advTarget && p.currentPrice > 0) {
           const isLongPos = p.side === "LONG";
+          const posHz = p.entryHorizon || activeHorizonProfile.id;
+          const posTimings = getHorizonExitTimings(posHz);
           const hitAdvSl = advTarget.stopLoss > 0 && (
             (isLongPos && p.currentPrice <= advTarget.stopLoss) ||
             (!isLongPos && p.currentPrice >= advTarget.stopLoss)
           );
           if (hitAdvSl) {
             if (closingLockRef.current[p.id]) return;
+            // Anti-wick guard: require sustained breach before closing unless price plunges steeply past SL
+            const slDistPct = Math.abs(p.currentPrice - advTarget.stopLoss) / advTarget.stopLoss;
+            const steepBreak = slDistPct >= 0.015;
+            const keyAdv = `adv_${p.id}`;
+            if (!explicitSlBreachRef.current[keyAdv]) explicitSlBreachRef.current[keyAdv] = Date.now();
+            if (!steepBreak && Date.now() - explicitSlBreachRef.current[keyAdv] < posTimings.explicitSlConfirmMs) {
+              return;
+            }
+            delete explicitSlBreachRef.current[keyAdv];
             removeFuturesPositionTargets(p.symbol, p.side);
             handleClosePositionRef.current(p.id);
             return;
+          } else {
+            delete explicitSlBreachRef.current[`adv_${p.id}`];
           }
 
           if (advTarget.step === 1 && advTarget.tp1 > 0 && (
@@ -1234,17 +1286,29 @@ export default function FuturesTrading({
           }
         }
 
-        // 0b) Explicit Stop Loss / Take Profit price triggers (execute immediately without delay)
+        // 0b) Explicit Stop Loss / Take Profit price triggers (anti-wick confirmation protects against flash dips)
         if (typeof p.stopLoss === "number" && Number.isFinite(p.stopLoss) && p.stopLoss > 0 && p.currentPrice > 0) {
+          const posHz = p.entryHorizon || activeHorizonProfile.id;
+          const posTimings = getHorizonExitTimings(posHz);
           const hitExplicitSl =
             (p.side === "LONG" && p.currentPrice <= p.stopLoss) ||
             (p.side === "SHORT" && p.currentPrice >= p.stopLoss);
           if (hitExplicitSl) {
             if (closingLockRef.current[p.id]) return;
+            const slDistPct = Math.abs(p.currentPrice - p.stopLoss) / p.stopLoss;
+            const steepBreak = slDistPct >= 0.015;
+            const keyExp = `exp_${p.id}`;
+            if (!explicitSlBreachRef.current[keyExp]) explicitSlBreachRef.current[keyExp] = Date.now();
+            if (!steepBreak && Date.now() - explicitSlBreachRef.current[keyExp] < posTimings.explicitSlConfirmMs) {
+              return;
+            }
+            delete explicitSlBreachRef.current[keyExp];
             removeFuturesPositionTargets(p.symbol, p.side);
-            console.log(`[Explicit SL Trigger] ${p.symbol} hit SL $${p.stopLoss} (Current: $${p.currentPrice})`);
+            console.log(`[Smart Confirmed SL Trigger] ${p.symbol} confirmed below SL $${p.stopLoss} (Current: $${p.currentPrice})`);
             handleClosePositionRef.current(p.id);
             return;
+          } else {
+            delete explicitSlBreachRef.current[`exp_${p.id}`];
           }
         }
         if (!advTarget && typeof p.takeProfit === "number" && Number.isFinite(p.takeProfit) && p.takeProfit > 0 && p.currentPrice > 0) {
@@ -1592,6 +1656,10 @@ export default function FuturesTrading({
             source: "MANUAL",
             stopLoss: effectiveSlPrice,
             autoStopLoss: autoStopLoss5Percent || Boolean(resolvedManualAdvisorPlan),
+            entryTimeframe: activeHorizonProfile.timeframes.entry,
+            reboundTimeframe: activeHorizonProfile.timeframes.entry,
+            entryHorizon: activeHorizonProfile.id,
+            tradingHorizon: activeHorizonProfile.id,
           }),
         });
 
@@ -1607,6 +1675,12 @@ export default function FuturesTrading({
 
         const result = await response.json();
         if (result.success) {
+          recordPositionTimeframe(
+            activePair.symbol,
+            result.recordedTimeframe || activeHorizonProfile.timeframes.entry,
+            result.recordedHorizon || activeHorizonProfile.id,
+            "MANUAL"
+          );
           if (resolvedManualAdvisorPlan) {
             saveFuturesPositionTargets({
               symbol: activePair.symbol,
@@ -2082,6 +2156,10 @@ export default function FuturesTrading({
               source: "ALGO_BOT",
               stopLoss: plan.stopLoss.price,
               autoStopLoss: true,
+              entryTimeframe: activeHorizonProfile.timeframes.entry,
+              reboundTimeframe: activeHorizonProfile.timeframes.entry,
+              entryHorizon: activeHorizonProfile.id,
+              tradingHorizon: activeHorizonProfile.id,
             }),
           });
           const resData = await response.json().catch(() => ({}));
@@ -2271,7 +2349,9 @@ export default function FuturesTrading({
             }),
           });
 
-          if (!r.ok) {
+          if (r.ok) {
+            removePositionTimeframe(target.symbol);
+          } else {
             const rData = await r.json().catch(() => ({}));
             errors.push(`${target.symbol}: ${rData.error || "Fetch Error"}`);
           }
@@ -2546,23 +2626,14 @@ export default function FuturesTrading({
         }
 
         if (data.symbolTimeframes && typeof data.symbolTimeframes === 'object') {
-          const nextMap: Record<string, { timeframe: string; horizon?: string; openedAt?: number }> = {};
-          Object.entries(data.symbolTimeframes).forEach(([k, v]: [string, any]) => {
-            if (v && typeof v.timeframe === 'string' && v.timeframe.trim()) {
-              nextMap[k.toUpperCase().replace(/[^A-Z0-9]/g, '')] = {
-                timeframe: v.timeframe.trim(),
-                horizon: typeof v.horizon === 'string' ? v.horizon : undefined,
-                openedAt: typeof v.openedAt === 'number' ? v.openedAt : undefined,
-              };
-            }
-          });
-          symbolTimeframesRef.current = nextMap;
-          if (Object.keys(nextMap).length > 0) {
+          const mergedMap = mergePositionTimeframes(data.symbolTimeframes as Record<string, any>);
+          symbolTimeframesRef.current = mergedMap;
+          if (Object.keys(mergedMap).length > 0) {
             setPositions((prev) => {
               let changed = false;
               const updated = prev.map((pos) => {
                 const nk = pos.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
-                const meta = nextMap[nk];
+                const meta = mergedMap[nk];
                 if (!meta) return pos;
                 const nextHz =
                   meta.horizon === 'SHORT_TERM' || meta.horizon === 'MEDIUM_TERM' || meta.horizon === 'LONG_TERM'
@@ -2654,8 +2725,10 @@ export default function FuturesTrading({
               if (!isTradedByBot) continue;
 
               const ageMin = (Date.now() - (pos.timestamp || Date.now())) / 60000;
-              const hRisk = activeHorizonProfile.risk;
-              const baseSL = algoExecutionMode === "SMART_AUTO" ? -hRisk.stopLossRoe : -Math.min(45, Math.abs(algoStopLoss || hRisk.stopLossRoe));
+              const posHorizonId = pos.entryHorizon || activeHorizonProfile.id;
+              const posProfile = resolveEffectiveHorizonProfile(posHorizonId, activeHorizonOverrides);
+              const hRisk = posProfile.risk;
+              const softSlMag = algoExecutionMode === "SMART_AUTO" ? hRisk.stopLossRoe : Math.min(45, Math.abs(algoStopLoss || hRisk.stopLossRoe));
               const targetTP = algoExecutionMode === "SMART_AUTO" ? hRisk.tp3Roe : Math.abs(algoTakeProfit || hRisk.tp2Roe);
               const tp1Trigger = algoExecutionMode === "SMART_AUTO" ? hRisk.tp1Roe : targetTP * 0.5;
 
@@ -2665,15 +2738,85 @@ export default function FuturesTrading({
               const hasDonePartialTp = pos.partialTpExecuted === true;
               const isPartialTpTriggered = !hasDonePartialTp && uPnl >= tp1Trigger;
 
-              const isProfit = uPnl >= targetTP;
-              const isLoss = uPnl <= baseSL;
+              // Fetch real horizon-matched OHLCV bars ONLY when position is near/inside an exit zone (90s cache)
+              const posTfForExit = pos.entryTimeframe || posProfile.timeframes.primary;
+              const inExitZone =
+                uPnl <= -softSlMag ||
+                (peakPnl >= hRisk.breakevenTriggerRoe && uPnl <= hRisk.breakevenLockRoe) ||
+                (peakPnl >= hRisk.trailingTriggerRoe && uPnl <= peakPnl - hRisk.trailingCallbackRoe);
+              let posBarsSource: { open?: number; high?: number; low?: number; price: number; volume?: number }[] =
+                posHorizonId === "SHORT_TERM" ? (priceHistory15m[pos.symbol] || []) : [];
+              if (inExitZone) {
+                const cacheKey = `${pos.symbol}__${posTfForExit}`;
+                const cachedExitBars = exitBarsCacheRef.current[cacheKey];
+                if (cachedExitBars && Date.now() - cachedExitBars.fetchedAt < 90_000) {
+                  posBarsSource = cachedExitBars.bars;
+                } else {
+                  try {
+                    const kResp = await nativeApiFetch(
+                      `/api/gateway/klines?symbol=${encodeURIComponent(pos.symbol)}&interval=${encodeURIComponent(posTfForExit)}&limit=40&market=futures`
+                    );
+                    if (kResp.ok) {
+                      const rawK: any = await kResp.json().catch(() => []);
+                      const arr = Array.isArray(rawK) ? rawK : Array.isArray(rawK?.klines) ? rawK.klines : [];
+                      const parsed = arr
+                        .map((k: any) => ({
+                          open: parseFloat(k[1] ?? k.open) || 0,
+                          high: parseFloat(k[2] ?? k.high) || 0,
+                          low: parseFloat(k[3] ?? k.low) || 0,
+                          price: parseFloat(k[4] ?? k.close ?? k.price) || 0,
+                          volume: parseFloat(k[5] ?? k.volume) || 0,
+                        }))
+                        .filter((b: { price: number }) => b.price > 0);
+                      if (parsed.length >= 8) {
+                        posBarsSource = parsed;
+                        exitBarsCacheRef.current[cacheKey] = { bars: parsed, fetchedAt: Date.now() };
+                      }
+                    }
+                  } catch {
+                    // keep fallback bars or persistence confirmation guard
+                  }
+                }
+              }
+              const btcExitHist = (priceHistory15m["BTC/USDT"] || []).map((pt) => pt.price).filter((pr) => pr > 0);
+              let btcExitTrend: "UP" | "DOWN" | "SIDEWAYS" = "SIDEWAYS";
+              if (btcExitHist.length >= 21) {
+                const be9 = calculateEma(btcExitHist.slice(-30), 9);
+                const be21 = calculateEma(btcExitHist.slice(-40), 21);
+                const blast = btcExitHist[btcExitHist.length - 1];
+                if (be9 && be21) {
+                  if (blast > be9 && be9 >= be21) btcExitTrend = "UP";
+                  else if (blast < be9 && be9 <= be21) btcExitTrend = "DOWN";
+                }
+              }
 
-              const isBreakevenExit = peakPnl >= hRisk.breakevenTriggerRoe && uPnl <= hRisk.breakevenLockRoe;
-              const isTrailingStopTriggered = peakPnl >= hRisk.trailingTriggerRoe && uPnl <= peakPnl - hRisk.trailingCallbackRoe;
+              const smartExit = evaluateSmartExitDecision({
+                side: pos.side === "SHORT" ? "SHORT" : "LONG",
+                entryPrice: pos.entryPrice,
+                currentPrice: pos.currentPrice || pos.entryPrice,
+                roePct: uPnl,
+                peakRoePct: peakPnl,
+                ageMinutes: ageMin,
+                leverage: pos.leverage,
+                horizon: posHorizonId,
+                targetTpRoe: targetTP,
+                targetSlRoe: softSlMag,
+                breakevenTriggerRoe: hRisk.breakevenTriggerRoe,
+                breakevenLockRoe: hRisk.breakevenLockRoe,
+                trailingTriggerRoe: hRisk.trailingTriggerRoe,
+                trailingCallbackRoe: hRisk.trailingCallbackRoe,
+                catastrophicSlRoe: hRisk.catastrophicSlRoe,
+                lossGraceMinutes: hRisk.lossGraceMinutes,
+                profitGraceMinutes: hRisk.profitGraceMinutes,
+                bars: posBarsSource,
+                btcTrend: btcExitTrend,
+                breachState: smartExitBreachRef.current[pos.id],
+                nowMs: Date.now(),
+              });
+              smartExitBreachRef.current[pos.id] = smartExit.nextBreachState;
 
-              const isLossGraceOver = ageMin >= hRisk.lossGraceMinutes;
-              const isProfitGraceOver = ageMin >= hRisk.profitGraceMinutes;
-              const isCatastrophicLoss = uPnl <= -hRisk.catastrophicSlRoe;
+              const isTrailingStopTriggered = smartExit.action === "TRAILING_PROFIT";
+              const isBreakevenExit = smartExit.action === "BREAKEVEN_SHIELD";
 
               let shouldExit = false;
               let isPartial = false;
@@ -2681,17 +2824,23 @@ export default function FuturesTrading({
               if (isPartialTpTriggered) {
                 isPartial = true;
                 shouldExit = true;
-              } else if (isLoss && (isLossGraceOver || isCatastrophicLoss)) {
+              } else if (smartExit.shouldExit) {
                 shouldExit = true;
-              } else if (isProfit && isProfitGraceOver) {
-                shouldExit = true;
-              } else if (isBreakevenExit) {
-                shouldExit = true;
-              } else if (isTrailingStopTriggered) {
-                shouldExit = true;
+              } else if (smartExit.action === "HOLD_HEALTHY_PULLBACK" && smartExit.shouldNotifyHold && onTriggerToast) {
+                onTriggerToast({
+                  id: `smart-hold-${Date.now()}-${pos.symbol}`,
+                  symbol: pos.symbol,
+                  timestamp: Date.now(),
+                  milestonePercentage: parseFloat(uPnl.toFixed(1)),
+                  isMilestone: false,
+                  isVolatilityWarning: false,
+                  aiExplanationAr: `🛡️ [حماية ذكية ضد الخروج المبكر] ${pos.symbol} (${uPnl.toFixed(1)}% ROE) — ${smartExit.reasonAr}`,
+                  aiExplanationEn: `🛡️ [Smart Anti-Whipsaw Hold] ${pos.symbol} (${uPnl.toFixed(1)}% ROE) — ${smartExit.reasonEn}`,
+                });
               }
 
               if (!shouldExit) continue;
+              delete smartExitBreachRef.current[pos.id];
 
               const estFee = pos.amount * (pos.entryPrice + (pos.currentPrice || pos.entryPrice)) * 0.0005;
               const fullNetProfit = parseFloat(((pos.unrealizedPnl || 0) - estFee).toFixed(2));
@@ -2743,8 +2892,8 @@ export default function FuturesTrading({
                           milestonePercentage: fullRoePct,
                           isMilestone: fullNetProfit > 0,
                           isVolatilityWarning: fullNetProfit < 0,
-                          aiExplanationAr: `🤖 [صفقة حقيقية آلية - إغلاق بينانس] تم الخروج من ${pos.symbol} (${isTrailingStopTriggered ? `الوقف المتحرك` : isTP ? `جني الربح ✅` : `وقف الخسارة 🛡️`} | العائد: ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% | الصافي: ${signedFullNet} USDT).`,
-                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Exited ${pos.symbol} (${isTrailingStopTriggered ? `Trailing SL` : isTP ? `Take Profit ✅` : `Stop Loss 🛡️`} | ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% ROE | Net: ${signedFullNet} USDT).`
+                          aiExplanationAr: `🤖 [صفقة حقيقية آلية - إغلاق بينانس] تم الخروج من ${pos.symbol} (${smartExit.reasonAr} | العائد: ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% | الصافي: ${signedFullNet} USDT).`,
+                          aiExplanationEn: `🤖 [AI Autopilot - Binance Auto Close] Exited ${pos.symbol} (${smartExit.reasonEn} | ${fullRoePct >= 0 ? '+' : ''}${fullRoePct}% ROE | Net: ${signedFullNet} USDT).`
                         });
                       }
                     }
@@ -2819,6 +2968,7 @@ export default function FuturesTrading({
                   const fullRefund = Math.max(0, (pos.margin || 0) + fullNetProfit);
                   lastCloseTimeRef.current[normSymbol] = Date.now();
                   removeFuturesPositionTargets(pos.symbol, pos.side);
+                  removePositionTimeframe(pos.symbol);
                   if (onUpdatePortfolioRef.current) {
                     onUpdatePortfolioRef.current(fullRefund, 0);
                   }
@@ -3257,6 +3407,7 @@ export default function FuturesTrading({
                   entryHorizon: activeHorizonProfile.id,
                 };
 
+                recordPositionTimeframe(targetPair.symbol, activeEntryTf, activeHorizonProfile.id, "ALGO_BOT");
                 setPositions((prev) => [demoPos, ...prev]);
 
                 if (algoResolvedPlan) {
@@ -3351,6 +3502,10 @@ export default function FuturesTrading({
                   source: "ALGO_BOT",
                   stopLoss: algoEffectiveSl,
                   autoStopLoss: true,
+                  entryTimeframe: activeEntryTf,
+                  reboundTimeframe: activeEntryTf,
+                  entryHorizon: activeHorizonProfile.id,
+                  tradingHorizon: activeHorizonProfile.id,
                 }),
               });
 
@@ -3358,6 +3513,12 @@ export default function FuturesTrading({
                 const resData = await response.json();
                 if (resData.success) {
                   lastTradeOpenTimeRef.current = Date.now();
+                  recordPositionTimeframe(
+                    targetPair.symbol,
+                    resData.recordedTimeframe || activeEntryTf,
+                    resData.recordedHorizon || activeHorizonProfile.id,
+                    "ALGO_BOT"
+                  );
                   if (algoResolvedPlan) {
                     saveFuturesPositionTargets({
                       symbol: targetPair.symbol,
@@ -4698,8 +4859,8 @@ The bot is active and scanning markets every 2.5s for instant reaction.
                     <ul className="list-disc list-inside space-y-1 text-[11px] text-slate-400 leading-relaxed">
                       <li>{lang === "ar" ? `يتداول بثلث (1/3) رصيد محفظة العقود الآجلة لكل صفقة بحد أقصى 3 صفقات وبالرافعة التي تحددها يدوياً أدناه (${smartRiskPilot ? Math.max(1, Math.floor(algoLeverage / 2)) : algoLeverage}x).` : `Allocates 1/3 (33.3%) of Futures wallet balance per trade (max 3 concurrent) using your manually set leverage (${smartRiskPilot ? Math.max(1, Math.floor(algoLeverage / 2)) : algoLeverage}x).`}</li>
                       <li>{lang === "ar" ? `لا يدخل عكس اتجاه البيتكوين (BTC)، ويشترط توافق فريمات المدى المحدد (${activeHorizonProfile.timeframes.scannerLabel}) وتأكيد الزخم.` : `Blocks counter-BTC entries and requires alignment across the selected horizon timeframes (${activeHorizonProfile.timeframes.scannerLabel}).`}</li>
-                      <li>{lang === "ar" ? "نسبة ربح إلى خسارة 2.16:1 — وقف خسارة حقيقي على بينانس (Algo STOP_MARKET) عند -12% وهدف ربح عند +26% (مع فترة أمان دقيقتين)." : "2.16:1 R:R — Real Binance exchange Algo STOP_MARKET protection (-12% ROE) and Take Profit at +26% ROE with 2m wick grace."}</li>
-                      <li>{lang === "ar" ? "حماية صافية بعد العمولات: يرفع الوقف إلى +3.5% عند وصول الربح إلى +10%، ويفعّل الوقف المتحرك (5%) فوق +15%." : "Fee-Safe Shield: Locks +3.5% net profit once +10% ROE is reached, with 5% trailing stop above +15% ROE."}</li>
+                      <li>{lang === "ar" ? `وقف خسارة ذكي مضاد للذيول والتراجعات الوهمية: لا يخرج من صفقة مؤكدة بسبب تراجع بسيط، ويستخدم تأكيد إغلاق الشمعة + الحجم + الهيكل (أرضية أمان قصوى على بينانس عند -${Math.max(activeHorizonProfile.risk.catastrophicSlRoe, activeHorizonProfile.risk.stopLossRoe + 8)}% ROE).` : `Smart anti-whipsaw Stop-Loss: holds confirmed trades through healthy low-volume pullbacks, requiring closed-candle structure break + volume confirmation (hard exchange safety floor at -${Math.max(activeHorizonProfile.risk.catastrophicSlRoe, activeHorizonProfile.risk.stopLossRoe + 8)}% ROE).`}</li>
+                      <li>{lang === "ar" ? `حماية أرباح ذكية ووقف متحرك تكيفي: يؤمّن +${activeHorizonProfile.risk.breakevenLockRoe}% بعد +${activeHorizonProfile.risk.breakevenTriggerRoe}% ROE، ويوسّع الوقف المتحرك تلقائياً عند قوة الاتجاه.` : `Smart Breakeven & Adaptive Trailing: locks +${activeHorizonProfile.risk.breakevenLockRoe}% after +${activeHorizonProfile.risk.breakevenTriggerRoe}% ROE and widens trailing buffer while trend stays strong.`}</li>
                     </ul>
                   </div>
                 ) : (

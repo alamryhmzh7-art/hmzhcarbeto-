@@ -63,6 +63,8 @@ export interface TradeOrder {
   advisorTpStep?: 1 | 2 | 3;
   advisorTargetSource?: 'GEMINI_ANALYSIS' | 'SMART_ADVISOR_GATE';
   advisorHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
+  entryTimeframe?: string;
+  entryHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM';
 }
 
 export interface AdvisorTargetPlan {

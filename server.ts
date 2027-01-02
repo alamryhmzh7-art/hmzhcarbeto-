@@ -14,7 +14,7 @@ import crypto from 'crypto';
 import dns from 'dns';
 import https from 'https';
 import net from 'net';
-import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap } from './src/engine/index.ts';
+import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap, evaluateSmartExitDecision, computeHardwareStopLossRoe, SmartExitBreachState } from './src/engine/index.ts';
 import { resolveCoinIntentFromPrompt } from './src/utils/coinResolver.ts';
 import { renderCandlestickPng, CandlestickChartOptions } from './server/candlestickPng.ts';
 
@@ -554,6 +554,80 @@ async function startServer() {
   if (autopilotSession?.enabled) {
     console.log(`[24/7 Autopilot] Restored active background session for ${autopilotSession.exchange} (${autopilotSession.symbols.length} pairs).`);
   }
+
+  // Dedicated persisted registry for EVERY Futures position's real rebound entry timeframe & horizon
+  // (works even when 24/7 autopilot is OFF and survives server restarts/refreshes).
+  const positionTimeframesFile = path.join(process.cwd(), 'position_timeframes.json');
+  type ServerPosTfEntry = { timeframe: string; horizon: string; openedAt: number; source?: string };
+  const loadPositionTimeframesFile = (): Record<string, ServerPosTfEntry> => {
+    try {
+      if (!fs.existsSync(positionTimeframesFile)) return {};
+      const parsed = JSON.parse(fs.readFileSync(positionTimeframesFile, 'utf8'));
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    } catch {
+      return {};
+    }
+  };
+  let positionTimeframesMap: Record<string, ServerPosTfEntry> = loadPositionTimeframesFile();
+  const persistPositionTimeframes = () => {
+    try {
+      fs.writeFileSync(positionTimeframesFile, JSON.stringify(positionTimeframesMap, null, 2));
+    } catch { /* non-fatal */ }
+  };
+  const inferServerHorizonFromTf = (tf?: string): TradingHorizon | undefined => {
+    const raw = String(tf || '').trim();
+    if (/^(1s|1m|3m|5m|15m|30m)$/i.test(raw)) return 'SHORT_TERM';
+    if (/^(1h|2h|4h|8h|12h)$/i.test(raw)) return 'MEDIUM_TERM';
+    if (raw === '1M' || /^(6h|1d|3d|1w|1mo)$/i.test(raw)) return 'LONG_TERM';
+    return undefined;
+  };
+  const recordServerPositionTimeframe = (
+    rawSym: string,
+    tf?: string | null,
+    horizon?: string | null,
+    source?: string
+  ): ServerPosTfEntry | null => {
+    const key = formatFuturesSymbol(rawSym);
+    const cleanTf = String(tf || '').trim();
+    if (!key || !cleanTf) return null;
+    const validHz =
+      horizon === 'SHORT_TERM' || horizon === 'MEDIUM_TERM' || horizon === 'LONG_TERM'
+        ? horizon
+        : (inferServerHorizonFromTf(cleanTf) || 'SHORT_TERM');
+    const entry: ServerPosTfEntry = {
+      timeframe: cleanTf,
+      horizon: validHz,
+      openedAt: Date.now(),
+      source: source || undefined,
+    };
+    positionTimeframesMap[key] = entry;
+    persistPositionTimeframes();
+    if (autopilotSession) {
+      autopilotSession.symbolTimeframes = autopilotSession.symbolTimeframes || {};
+      autopilotSession.symbolTimeframes[key] = {
+        timeframe: entry.timeframe,
+        horizon: entry.horizon,
+        openedAt: entry.openedAt,
+      };
+      saveEncryptedAutopilotSession(autopilotSession);
+    }
+    return entry;
+  };
+  const deleteServerPositionTimeframe = (rawSym: string) => {
+    const key = formatFuturesSymbol(rawSym);
+    if (positionTimeframesMap[key]) {
+      delete positionTimeframesMap[key];
+      persistPositionTimeframes();
+    }
+    if (autopilotSession?.symbolTimeframes?.[key]) {
+      delete autopilotSession.symbolTimeframes[key];
+      saveEncryptedAutopilotSession(autopilotSession);
+    }
+  };
+  const getMergedSymbolTimeframes = (): Record<string, ServerPosTfEntry> => ({
+    ...(autopilotSession?.symbolTimeframes || {}),
+    ...positionTimeframesMap,
+  });
 
   interface ServerTelegramConfig {
     botToken: string;
@@ -1100,6 +1174,7 @@ async function startServer() {
     lastError: null as string | null,
     events: [] as ServerAutopilotEvent[],
     positionPeaks: {} as Record<string, { maxPnlPercent: number; timestamp: number }>,
+    exitBreachState: {} as Record<string, SmartExitBreachState>,
     lastCloseTime: persistedCooldowns.lastCloseTime as Record<string, number>,
     lastLossTime: persistedCooldowns.lastLossTime as Record<string, number>,
     lastTradeOpenAt: persistedCooldowns.lastTradeOpenAt,
@@ -3290,35 +3365,92 @@ BALANCED REALISTIC RULES:
         // default one-way
       }
 
-      // 2. Manage exits for bot-managed positions (driven by active Trading Horizon profile)
+      // 2. Manage exits for bot-managed positions using Smart Anti-Whipsaw & Structure-Aware Exit Engine
+      // Each position is locked to its OWN entryHorizon & entryTimeframe so switching horizons never prematurely exits an open trade.
       const hProfile = resolveEffectiveHorizonProfile(sess.tradingHorizon || 'SHORT_TERM', sess.horizonOverrides);
       const hRisk = hProfile.risk;
       const managedNorm = new Set((sess.managedSymbols || []).map((s) => formatFuturesSymbol(s)));
       for (const pos of activePositions) {
         if (!managedNorm.has(pos.rawSymbol)) continue;
 
+        const posMeta = sess.symbolTimeframes?.[pos.rawSymbol];
+        const posHorizonId = normalizeTradingHorizon(posMeta?.horizon || sess.tradingHorizon || 'SHORT_TERM');
+        const posProfile = resolveEffectiveHorizonProfile(posHorizonId, sess.horizonOverrides);
+        const posRisk = posProfile.risk;
+        const posAllowedTfs = getTimeframesForHorizon(posHorizonId);
+        const rawPosTf = resolveCanonicalReboundTf(posMeta?.timeframe || sess.reboundTimeframe || posAllowedTfs[0]);
+        const posTf: SupportedScanTimeframe = posAllowedTfs.includes(rawPosTf) ? rawPosTf : posAllowedTfs[0];
+
         const ageMin = (Date.now() - pos.timestamp) / 60000;
-        const targetTP = sess.algoExecutionMode === 'SMART_AUTO' ? hRisk.tp3Roe : Math.abs(sess.takeProfit || hRisk.tp2Roe);
-        const targetSL = sess.algoExecutionMode === 'SMART_AUTO' ? -hRisk.stopLossRoe : -Math.min(45, Math.abs(sess.stopLoss || hRisk.stopLossRoe));
-        const isProfit = pos.unrealizedPnlPercent >= targetTP;
-        const isLoss = pos.unrealizedPnlPercent <= targetSL;
+        const targetTP = sess.algoExecutionMode === 'SMART_AUTO' ? posRisk.tp3Roe : Math.abs(sess.takeProfit || posRisk.tp2Roe);
+        const targetSL = sess.algoExecutionMode === 'SMART_AUTO' ? posRisk.stopLossRoe : Math.min(45, Math.abs(sess.stopLoss || posRisk.stopLossRoe));
 
-        // Horizon-specific Fee-Safe Breakeven Shield
-        const isBreakevenExit = pos.maxPnlPercent >= hRisk.breakevenTriggerRoe && pos.unrealizedPnlPercent <= hRisk.breakevenLockRoe;
+        // Only fetch closed klines when position is near/inside an exit decision zone (saves Binance API weight)
+        const needsMarketCheck =
+          pos.unrealizedPnlPercent <= -targetSL ||
+          (pos.maxPnlPercent >= posRisk.breakevenTriggerRoe && pos.unrealizedPnlPercent <= posRisk.breakevenLockRoe) ||
+          (pos.maxPnlPercent >= posRisk.trailingTriggerRoe && pos.unrealizedPnlPercent <= pos.maxPnlPercent - posRisk.trailingCallbackRoe);
 
-        // Horizon-specific Trailing Profit Stop
-        const isTrailingTriggered = pos.maxPnlPercent >= hRisk.trailingTriggerRoe && pos.unrealizedPnlPercent <= pos.maxPnlPercent - hRisk.trailingCallbackRoe;
+        let posBars: EngineKlineBar[] | undefined;
+        let posBtcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
+        if (needsMarketCheck) {
+          try {
+            const [barsFetched, btcFetched] = await Promise.all([
+              fetchAdvisorBars(pos.rawSymbol, posTf, 40, isTestnet),
+              resolveBtcMacroTrend(isTestnet),
+            ]);
+            if (barsFetched.length >= 8) posBars = barsFetched;
+            posBtcTrend = btcFetched;
+          } catch {
+            // graceful fallback to persistence confirmation guard
+          }
+        }
 
-        const isLossGraceOver = ageMin >= hRisk.lossGraceMinutes;
-        const isProfitGraceOver = ageMin >= hRisk.profitGraceMinutes;
-        const isCatastrophic = pos.unrealizedPnlPercent <= -hRisk.catastrophicSlRoe;
-        const shouldExit =
-          (isLoss && (isLossGraceOver || isCatastrophic)) ||
-          (isProfit && isProfitGraceOver) ||
-          isBreakevenExit ||
-          isTrailingTriggered;
+        const exitDecision = evaluateSmartExitDecision({
+          side: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
+          entryPrice: pos.entryPrice,
+          currentPrice: pos.markPrice,
+          roePct: pos.unrealizedPnlPercent,
+          peakRoePct: pos.maxPnlPercent,
+          ageMinutes: ageMin,
+          leverage: pos.leverage,
+          horizon: posHorizonId,
+          targetTpRoe: targetTP,
+          targetSlRoe: targetSL,
+          breakevenTriggerRoe: posRisk.breakevenTriggerRoe,
+          breakevenLockRoe: posRisk.breakevenLockRoe,
+          trailingTriggerRoe: posRisk.trailingTriggerRoe,
+          trailingCallbackRoe: posRisk.trailingCallbackRoe,
+          catastrophicSlRoe: posRisk.catastrophicSlRoe,
+          lossGraceMinutes: posRisk.lossGraceMinutes,
+          profitGraceMinutes: posRisk.profitGraceMinutes,
+          bars: posBars,
+          btcTrend: posBtcTrend,
+          breachState: autopilotState.exitBreachState[pos.rawSymbol],
+          nowMs: Date.now(),
+        });
 
-        if (shouldExit) {
+        autopilotState.exitBreachState[pos.rawSymbol] = exitDecision.nextBreachState;
+
+        if (!exitDecision.shouldExit) {
+          if (exitDecision.action === 'HOLD_HEALTHY_PULLBACK' && exitDecision.shouldNotifyHold) {
+            const holdHorizonAr = formatHorizonLabel(posHorizonId, 'ar');
+            const holdHorizonEn = formatHorizonLabel(posHorizonId, 'en');
+            pushAutopilotEvent({
+              id: `srv-hold-${Date.now()}-${pos.rawSymbol}`,
+              symbol: pos.symbol,
+              timestamp: Date.now(),
+              milestonePercentage: parseFloat(pos.unrealizedPnlPercent.toFixed(1)),
+              isMilestone: false,
+              isVolatilityWarning: false,
+              aiExplanationAr: `🛡️ [حماية ذكية ضد الخروج المبكر] ${pos.symbol} (${pos.unrealizedPnlPercent.toFixed(1)}% ROE)\n${exitDecision.reasonAr}\n⏳ الفريم: ${posTf} • ${holdHorizonAr} (الحد الأقصى للوقف: -${exitDecision.hardSlRoe.toFixed(0)}%)`,
+              aiExplanationEn: `🛡️ [Smart Anti-Whipsaw Hold] ${pos.symbol} (${pos.unrealizedPnlPercent.toFixed(1)}% ROE)\n${exitDecision.reasonEn}\n⏳ Frame: ${posTf} • ${holdHorizonEn} (Hard Floor: -${exitDecision.hardSlRoe.toFixed(0)}%)`,
+            });
+          }
+          continue;
+        }
+
+        if (exitDecision.shouldExit) {
           const closeSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
           const cTs = await getBinanceTimestamp();
           let cQuery = `symbol=${pos.rawSymbol}&side=${closeSide}&type=MARKET&quantity=${pos.amount}&timestamp=${cTs}&recvWindow=60000`;
@@ -3353,6 +3485,7 @@ BALANCED REALISTIC RULES:
               ]);
             } catch { /* non-fatal */ }
 
+            delete autopilotState.exitBreachState[pos.rawSymbol];
             autopilotState.lastCloseTime[pos.rawSymbol] = Date.now();
             if (pos.unrealizedPnl < 0) {
               autopilotState.lastLossTime[pos.rawSymbol] = Date.now();
@@ -3360,9 +3493,7 @@ BALANCED REALISTIC RULES:
             persistCooldowns();
             invalidateFuturesAccountCache(cleanKey, isTestnet);
             sess.managedSymbols = (sess.managedSymbols || []).filter((s) => formatFuturesSymbol(s) !== pos.rawSymbol);
-            if (sess.symbolTimeframes && sess.symbolTimeframes[pos.rawSymbol]) {
-              delete sess.symbolTimeframes[pos.rawSymbol];
-            }
+            deleteServerPositionTimeframe(pos.rawSymbol);
             saveEncryptedAutopilotSession(sess);
 
             const estFees = (pos.amount * pos.entryPrice + pos.amount * pos.markPrice) * 0.0005;
@@ -3382,19 +3513,11 @@ BALANCED REALISTIC RULES:
             if (botTrades.length > 50) botTrades.pop();
             try { fs.writeFileSync(botTradesFile, JSON.stringify(botTrades)); } catch { /* safe */ }
 
-            const exitReasonAr = isBreakevenExit
-              ? 'حماية نقطة الدخول'
-              : isTrailingTriggered
-                ? 'وقف متحرك للأرباح'
-                : netRealizedPnl >= 0
-                  ? 'جني ربح'
-                  : 'وقف خسارة سريع';
+            const exitReasonAr = exitDecision.reasonAr;
+            const exitReasonEn = exitDecision.reasonEn;
             const signedProfitStr = `${netRealizedPnl >= 0 ? '+' : ''}${netRealizedPnl.toFixed(2)}`;
-            const exitHorizonAr = formatHorizonLabel(hProfile.id, 'ar');
-            const exitHorizonEn = formatHorizonLabel(hProfile.id, 'en');
-            const allowedExitTfs = getTimeframesForHorizon(hProfile.id);
-            const rawExitTf = resolveCanonicalReboundTf(sess.reboundTimeframe || allowedExitTfs[0]);
-            const exitTf = allowedExitTfs.includes(rawExitTf) ? rawExitTf : allowedExitTfs[0];
+            const exitHorizonAr = formatHorizonLabel(posHorizonId, 'ar');
+            const exitHorizonEn = formatHorizonLabel(posHorizonId, 'en');
             pushAutopilotEvent({
               id: `srv-exit-${Date.now()}-${pos.rawSymbol}`,
               symbol: pos.symbol,
@@ -3403,12 +3526,12 @@ BALANCED REALISTIC RULES:
               milestonePercentage: parseFloat(netRoePct.toFixed(1)),
               isMilestone: netRealizedPnl > 0,
               isVolatilityWarning: netRealizedPnl < 0,
-              aiExplanationAr: `🤖 [تداول خلفي 24/7] تم إغلاق صفقة ${pos.symbol} (${exitReasonAr}: ${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% | الصافي: ${signedProfitStr} USDT)\n⏳ المدى: ${exitHorizonAr}`,
-              aiExplanationEn: `🤖 [24/7 Background Autopilot] Auto-closed ${pos.symbol} (${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% ROE | Net: ${signedProfitStr} USDT)\n⏳ Horizon: ${exitHorizonEn}`,
+              aiExplanationAr: `🤖 [تداول خلفي 24/7] تم إغلاق صفقة ${pos.symbol} (${exitReasonAr}: ${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% | الصافي: ${signedProfitStr} USDT)\n⏳ الفريم: ${posTf} • ${exitHorizonAr}`,
+              aiExplanationEn: `🤖 [24/7 Background Autopilot] Auto-closed ${pos.symbol} (${exitReasonEn}: ${netRoePct >= 0 ? '+' : ''}${netRoePct.toFixed(1)}% ROE | Net: ${signedProfitStr} USDT)\n⏳ Frame: ${posTf} • ${exitHorizonEn}`,
               chartSpec: {
                 symbol: pos.symbol,
-                timeframe: exitTf,
-                horizon: hProfile.id,
+                timeframe: posTf,
+                horizon: posHorizonId,
                 direction: pos.side === 'SHORT' ? 'SHORT' : 'LONG',
                 entryPrice: pos.markPrice,
               },
@@ -3988,17 +4111,15 @@ BALANCED REALISTIC RULES:
         if (!sess.managedSymbols.includes(bestPairSym)) {
           sess.managedSymbols.push(bestPairSym);
         }
-        sess.symbolTimeframes = sess.symbolTimeframes || {};
-        sess.symbolTimeframes[cleanTarget] = {
-          timeframe: bestReboundTimeframe,
-          horizon: hProfile.id,
-          openedAt: Date.now(),
-        };
+        recordServerPositionTimeframe(cleanTarget, bestReboundTimeframe, hProfile.id, 'AUTOPILOT');
         saveEncryptedAutopilotSession(sess);
 
-        // Place hardware STOP_MARKET protection order via Binance Futures Algo Order API (~13% ROE safety net while server handles -12% ROE)
+        // Place hardware STOP_MARKET safety net via Binance Futures Algo Order API at the horizon's smart catastrophic floor
+        // so brief wicks/pullbacks NEVER prematurely clip strong trades while flash crashes remain fully protected.
         try {
-          const slPriceOffset = 0.13 / Math.max(1, currentLev); // 13% ROE / lev = exact % price move
+          const effSoftSl = sess.algoExecutionMode === 'SMART_AUTO' ? hRisk.stopLossRoe : Math.min(45, Math.abs(sess.stopLoss || hRisk.stopLossRoe));
+          const hardwareSlRoe = computeHardwareStopLossRoe(hProfile.id, effSoftSl, hRisk.catastrophicSlRoe);
+          const slPriceOffset = Math.min(0.18, (hardwareSlRoe / 100) / Math.max(1, currentLev));
           const rawSlPrice = tradeSide === 'LONG'
             ? bestPrice * (1 - slPriceOffset)
             : bestPrice * (1 + slPriceOffset);
@@ -4017,7 +4138,7 @@ BALANCED REALISTIC RULES:
             const slErrText = await slRes.text().catch(() => '');
             console.warn(`[Autopilot Algo SL] Failed on ${cleanTarget}:`, slErrText);
           }
-        } catch { /* server loop still enforces -12% SL */ }
+        } catch { /* server Smart Exit Engine enforces structure-aware SL */ }
 
         const openTf = bestReboundTimeframe;
         const openHorizonAr = formatHorizonLabel(hProfile.id, 'ar');
@@ -4935,7 +5056,7 @@ BALANCED REALISTIC RULES:
           ? body.symbols
           : (autopilotSession?.symbols?.length ? autopilotSession.symbols : DEFAULT_WATCHLIST),
         managedSymbols: mergedManaged,
-        symbolTimeframes: autopilotSession?.symbolTimeframes || {},
+        symbolTimeframes: getMergedSymbolTimeframes(),
         tradingHorizon: normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession?.tradingHorizon),
         horizonOverrides: body.horizonOverrides && typeof body.horizonOverrides === 'object' ? body.horizonOverrides : (autopilotSession?.horizonOverrides || {}),
         fullBinanceReboundScan: typeof body.fullBinanceReboundScan === 'boolean' ? body.fullBinanceReboundScan : (autopilotSession?.fullBinanceReboundScan ?? true),
@@ -5160,7 +5281,7 @@ BALANCED REALISTIC RULES:
       walletBalance: autopilotState.walletBalance,
       availableBalance: autopilotState.availableBalance,
       managedSymbols: autopilotSession?.managedSymbols || [],
-      symbolTimeframes: autopilotSession?.symbolTimeframes || {},
+      symbolTimeframes: getMergedSymbolTimeframes(),
       recentEvents: autopilotState.events,
       lastError: autopilotState.lastError
     });
@@ -9277,7 +9398,7 @@ Communication Guidelines:
   // API Route: Secure Binance Futures Order Dispatch Proxy (updates marginType + leverage first, then places order)
   app.post('/api/gateway/futures/execute', async (req, res) => {
     try {
-      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, leverage, marginType, reduceOnly, positionSide, isClosing, source, stopLoss, autoStopLoss } = req.body;
+      const { apiKey, apiSecret, useTestnet, symbol, side, type, amount, price, leverage, marginType, reduceOnly, positionSide, isClosing, source, stopLoss, autoStopLoss, entryTimeframe, reboundTimeframe, entryHorizon, tradingHorizon } = req.body;
       console.log('--- Incoming order request (raw body) ---', req.body);
       const missingParams = [];
       if (!apiKey) missingParams.push('apiKey');
@@ -9465,7 +9586,9 @@ Communication Guidelines:
               const effLev = Math.max(1, Number(leverage) || 1);
               const limits = await getFuturesSymbolLimits(baseUrl, !!useTestnet, cleanSymbol, entryRef);
               const explicitSl = Number(stopLoss);
-              const defaultSlOffset = Math.min(0.04, 0.12 / effLev);
+              // Give default hardware STOP_MARKET smart breathing room (~24% ROE floor, capped at 8% price move)
+              // so brief wicks don't clip manual/bot trades prematurely.
+              const defaultSlOffset = Math.min(0.08, 0.24 / effLev);
               const rawSl = Number.isFinite(explicitSl) && explicitSl > 0
                 ? explicitSl
                 : (upperSide === 'BUY' ? entryRef * (1 - defaultSlOffset) : entryRef * (1 + defaultSlOffset));
@@ -9493,6 +9616,19 @@ Communication Guidelines:
             }
           } catch { /* protective hardware SL best-effort */ }
         }
+        let recordedTf: string | undefined;
+        let recordedHz: string | undefined;
+        if (reduceOnly === true || isExitOrder) {
+          deleteServerPositionTimeframe(cleanSymbol);
+        } else {
+          const tfRaw = String(entryTimeframe || reboundTimeframe || '').trim();
+          const hzRaw = String(entryHorizon || tradingHorizon || '').trim();
+          if (tfRaw) {
+            const savedMeta = recordServerPositionTimeframe(cleanSymbol, tfRaw, hzRaw || undefined, source ? String(source) : undefined);
+            recordedTf = savedMeta?.timeframe;
+            recordedHz = savedMeta?.horizon;
+          }
+        }
         res.json({
           success: true,
           orderId: responseData.orderId,
@@ -9502,6 +9638,8 @@ Communication Guidelines:
           executedQty: responseData.executedQty || amount,
           updateTime: responseData.updateTime,
           stopLossAppliedPrice: appliedStopLossPrice,
+          recordedTimeframe: recordedTf,
+          recordedHorizon: recordedHz,
         });
       } else {
         let errorMsg = responseData.msg || 'Binance Futures order failed.';

@@ -29,6 +29,7 @@ import { evaluateTradeDecision, EngineInputs, recordTrade, TradeRecord, calculat
 import { consultSmartTradeAdvisor } from "./utils/smartAdvisor";
 import { resolveCoinIntentFromPrompt } from "./utils/coinResolver";
 import { getAdvisorTarget, isPlanPriceValidForSide, formatAdvisorPrice, saveFuturesPositionTargets, ADVISOR_TARGET_UPDATED_EVENT } from "./utils/advisorTargets";
+import { recordPositionTimeframe, removePositionTimeframe } from "./utils/positionTimeframes";
 import { getDeviceId, beginApplyingCloudConfig, isApplyingCloudConfig, emitCloudConfigApplied, SETTINGS_DIRTY_EVENT } from "./utils/cloudSyncBus";
 import TradingHorizonControl from "./components/TradingHorizonControl";
 import SpotTrading from "./components/SpotTrading";
@@ -6055,6 +6056,10 @@ export default function App() {
             source: "SMART_BOT",
             stopLoss: botResolvedAdvisorPlan?.stopLoss ?? decision.stopLossRef,
             autoStopLoss: true,
+            entryTimeframe: reboundRadarTimeframeRef.current,
+            reboundTimeframe: reboundRadarTimeframeRef.current,
+            entryHorizon: tradingHorizonRef.current,
+            tradingHorizon: tradingHorizonRef.current,
           }),
         });
         const binData = await binResponse.json();
@@ -6570,8 +6575,10 @@ export default function App() {
                     stopLoss: effectiveStopLoss,
                     autoStopLoss: isOpeningTrade,
                     advisorAlreadyChecked: !isExitOrder,
-                    tradingHorizon: tradingHorizonRef.current,
-                    reboundTimeframe: reboundRadarTimeframeRef.current,
+                    tradingHorizon: newOrder.entryHorizon || tradingHorizonRef.current,
+                    entryHorizon: newOrder.entryHorizon || tradingHorizonRef.current,
+                    reboundTimeframe: newOrder.entryTimeframe || reboundRadarTimeframeRef.current,
+                    entryTimeframe: newOrder.entryTimeframe || reboundRadarTimeframeRef.current,
                   }
                 : {
                     apiKey: apiConnection.apiKey,
@@ -6615,6 +6622,17 @@ export default function App() {
               finalAmount = parseFloat(resData.executedQty);
             }
             orderStoredLive = true;
+            if (newOrder.isFutures) {
+              if (isExitOrder) {
+                removePositionTimeframe(newOrder.symbol);
+              } else {
+                const realEntryTf = resData.recordedTimeframe || newOrder.entryTimeframe || reboundRadarTimeframeRef.current;
+                const realEntryHz = resData.recordedHorizon || newOrder.entryHorizon || tradingHorizonRef.current;
+                if (realEntryTf) {
+                  recordPositionTimeframe(newOrder.symbol, realEntryTf, realEntryHz, sourceLabel);
+                }
+              }
+            }
 
             if (newOrder.originType !== "BOT") {
               alert(
@@ -7670,6 +7688,10 @@ export default function App() {
             leverage: defaultLeverage,
             marginType: "ISOLATED",
             source: "WHALE_BOT",
+            entryTimeframe: reboundRadarTimeframeRef.current,
+            reboundTimeframe: reboundRadarTimeframeRef.current,
+            entryHorizon: tradingHorizonRef.current,
+            tradingHorizon: tradingHorizonRef.current,
           }),
         });
         
@@ -7913,6 +7935,8 @@ export default function App() {
             isFutures: true,
             stopLoss: bestCandidate.decision.stopLossRef,
             takeProfit: bestCandidate.decision.takeProfitRef,
+            entryTimeframe: reboundRadarTimeframeRef.current,
+            entryHorizon: watchHorizon.id,
             aiReasonAr: `[${watchHorizon.labelAr}] ${reasonAr} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
             aiReasonEn: `[${watchHorizon.labelEn}] ${reasonEn} (RSI: ${bestCandidate.rsi.toFixed(1)} | SL: $${bestCandidate.decision.stopLossRef})`,
           });
@@ -8074,8 +8098,10 @@ export default function App() {
                   isFutures: true,
                   takeProfit: best.plan.tp2,
                   stopLoss: best.plan.stopLoss,
-                  aiReasonAr: `${best.directionLabelAr} (${best.strengthPct}%) — صيد بينانس كامل`,
-                  aiReasonEn: `${best.directionLabelEn} (${best.strengthPct}%) — Full-Binance Hunt`,
+                  entryTimeframe: tf,
+                  entryHorizon: scanHorizon.id,
+                  aiReasonAr: `${best.directionLabelAr} (${best.strengthPct}%) — صيد بينانس كامل [${tf}]`,
+                  aiReasonEn: `${best.directionLabelEn} (${best.strengthPct}%) — Full-Binance Hunt [${tf}]`,
                 });
                 autoEntered = true;
                 failedCoinsCooldownRef.current[best.symbol] = Date.now() + 600000; // 10m cooldown after smart entry
@@ -8446,6 +8472,8 @@ export default function App() {
             isFutures: true,
             takeProfit: decision.takeProfitRef,
             stopLoss: decision.stopLossRef,
+            entryTimeframe: currentTimeframe,
+            entryHorizon: tradingHorizonRef.current,
             aiReasonAr: decision.reasons.join(', '),
             aiReasonEn: decision.reasons.join(', ')
           });

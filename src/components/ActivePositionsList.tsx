@@ -84,8 +84,28 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                     {p.side} {p.leverage}x
                   </span>
                   {(() => {
-                    const tf = p.entryTimeframe;
-                    const hz = p.entryHorizon;
+                    let storedTf: string | undefined;
+                    let storedHz: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' | undefined;
+                    if (!p.entryTimeframe && typeof window !== 'undefined') {
+                      try {
+                        const raw = window.localStorage.getItem('almoharif_position_timeframes_v1');
+                        if (raw) {
+                          const parsed = JSON.parse(raw);
+                          const nk = p.symbol.toUpperCase().replace(/[^A-Z0-9]/g, '');
+                          const rec = parsed?.[nk];
+                          if (rec && typeof rec.timeframe === 'string' && rec.timeframe.trim()) {
+                            storedTf = rec.timeframe.trim();
+                            if (rec.horizon === 'SHORT_TERM' || rec.horizon === 'MEDIUM_TERM' || rec.horizon === 'LONG_TERM') {
+                              storedHz = rec.horizon;
+                            }
+                          }
+                        }
+                      } catch {
+                        // ignore storage errors
+                      }
+                    }
+                    const tf = p.entryTimeframe || storedTf;
+                    const hz = p.entryHorizon || storedHz;
                     const inferredHz =
                       hz ||
                       (tf && /^(5m|15m|30m|1m|1s)$/i.test(tf)
@@ -127,11 +147,11 @@ export default function ActivePositionsList({ positions, onClosePosition, onSele
                         : (lang === 'ar' ? 'فريم غير مسجّل' : 'TF N/A');
                     const titleText = tf
                       ? (lang === 'ar'
-                          ? `تم فتح هذه الصفقة بناءً على فريم ${tf}${hzLabelAr ? ` (${hzLabelAr})` : ''}`
-                          : `Opened from ${tf} timeframe${hzLabelEn ? ` (${hzLabelEn})` : ''}`)
+                          ? `فريم الارتداد الحقيقي المسجّل عند فتح الصفقة: ${tf}${hzLabelAr ? ` (${hzLabelAr})` : ''}`
+                          : `Actual rebound timeframe recorded at entry: ${tf}${hzLabelEn ? ` (${hzLabelEn})` : ''}`)
                       : (lang === 'ar'
-                          ? 'صفقة مفتوحة قبل تفعيل تسجيل الفريم أو من خارج البوت'
-                          : 'Opened before timeframe tracking or externally on Binance');
+                          ? 'صفقة مفتوحة قبل تفعيل تسجيل فريم الارتداد أو من خارج البوت'
+                          : 'Opened before rebound timeframe tracking or externally on Binance');
                     return (
                       <span
                         className={`inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded border font-mono font-bold ${colorCls}`}
