@@ -20,6 +20,8 @@ interface SpotTradingProps {
   onTriggerToast?: (toast: any) => void;
   onSelectPair?: (symbol: string, fallbackPrice?: number) => void;
   tradingHorizon?: TradingHorizon;
+  spotTradingHorizon?: TradingHorizon;
+  onChangeSpotHorizon?: (horizon: TradingHorizon) => void;
   reboundTimeframe?: string;
 }
 
@@ -138,7 +140,9 @@ export default function SpotTrading(props: SpotTradingProps) {
           onPositionsCountChange={handleAutoPosCountChange}
           onPositionsSync={handlePositionsSync}
           orders={props.orders}
-          tradingHorizon={props.tradingHorizon}
+          tradingHorizon={props.spotTradingHorizon || props.tradingHorizon}
+          spotTradingHorizon={props.spotTradingHorizon || props.tradingHorizon}
+          onChangeSpotHorizon={props.onChangeSpotHorizon}
           reboundTimeframe={props.reboundTimeframe}
           actionRef={spotAutoActionRef}
         />

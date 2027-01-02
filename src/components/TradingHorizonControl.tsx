@@ -39,6 +39,10 @@ interface TradingHorizonControlProps {
   activePair?: MarketPair;
   variant?: 'compact' | 'full';
   direction?: 'LONG' | 'SHORT';
+  scopeLabelAr?: string;
+  scopeLabelEn?: string;
+  companionBadgeAr?: string;
+  companionBadgeEn?: string;
   onApplyPlanToTrade?: (payload: {
     horizon: TradingHorizon;
     leverage: number;
@@ -118,6 +122,10 @@ export default function TradingHorizonControl({
   activePair,
   variant = 'full',
   direction = 'LONG',
+  scopeLabelAr,
+  scopeLabelEn,
+  companionBadgeAr,
+  companionBadgeEn,
   onApplyPlanToTrade,
 }: TradingHorizonControlProps) {
   const isAr = lang === 'ar';
@@ -197,11 +205,18 @@ export default function TradingHorizonControl({
           <div className="min-w-0">
             <div className="flex items-center gap-1.5 flex-wrap">
               <span className="text-[11px] font-black text-slate-100">
-                {isAr ? 'مدى التداول الذكي:' : 'Smart Horizon:'}
+                {isAr
+                  ? (scopeLabelAr || 'مدى التداول الذكي:')
+                  : (scopeLabelEn || 'Smart Horizon:')}
               </span>
               <span className={`text-[10px] font-mono font-bold px-1.5 py-0.5 rounded border ${style.badge}`}>
                 {profile.timeframes.scannerLabel}
               </span>
+              {(isAr ? companionBadgeAr : companionBadgeEn) && (
+                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border border-slate-700 bg-slate-800/80 text-slate-300">
+                  {isAr ? companionBadgeAr : companionBadgeEn}
+                </span>
+              )}
               <span className="text-[10px] text-slate-400 font-mono hidden sm:inline">
                 TP +{profile.risk.tp1Roe}%/+{profile.risk.tp2Roe}%/+{profile.risk.tp3Roe}% • SL -{profile.risk.stopLossRoe}% • {profile.risk.recommendedLeverage}x
               </span>

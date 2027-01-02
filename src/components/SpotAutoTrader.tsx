@@ -116,6 +116,8 @@ interface SpotAutoTraderProps {
   onPositionsSync?: (positions: SpotAutoPosition[]) => void;
   orders?: TradeOrder[];
   tradingHorizon?: TradingHorizon;
+  spotTradingHorizon?: TradingHorizon;
+  onChangeSpotHorizon?: (horizon: TradingHorizon) => void;
   reboundTimeframe?: string;
   actionRef?: React.MutableRefObject<SpotAutoActionRef | null>;
 }
@@ -141,7 +143,7 @@ const DEFAULT_CONFIG: SpotAutoConfig = {
   btcFilterEnabled: true,
   autoSellEnabled: true,
   reboundOnlyEnabled: true,
-  minScore: 68,
+  minScore: 95,
   cooldownSec: 45,
 };
 
@@ -149,9 +151,9 @@ const STRATEGY_DEFAULTS: Record<
   SpotStrategy,
   { tp: number; sl: number; trail: number; be: number; armTrail: number; minScore: number }
 > = {
-  SCALP: { tp: 2.2, sl: 1.5, trail: 0.55, be: 0.85, armTrail: 0.95, minScore: 66 },
-  DCA: { tp: 4.0, sl: 2.5, trail: 0.75, be: 1.15, armTrail: 1.25, minScore: 68 },
-  GRID: { tp: 2.8, sl: 1.9, trail: 0.65, be: 1.0, armTrail: 1.1, minScore: 64 },
+  SCALP: { tp: 2.2, sl: 1.5, trail: 0.55, be: 0.85, armTrail: 0.95, minScore: 95 },
+  DCA: { tp: 4.0, sl: 2.5, trail: 0.75, be: 1.15, armTrail: 1.25, minScore: 95 },
+  GRID: { tp: 2.8, sl: 1.9, trail: 0.65, be: 1.0, armTrail: 1.1, minScore: 95 },
 };
 
 function computeDynamicPullbackPct(peakGainPct: number, strategy: SpotStrategy, customOffsetPct: number): number {
@@ -338,9 +340,12 @@ export default function SpotAutoTrader({
   onPositionsSync,
   orders,
   tradingHorizon,
+  spotTradingHorizon,
+  onChangeSpotHorizon,
   reboundTimeframe,
   actionRef,
 }: SpotAutoTraderProps) {
+  const effectiveSpotHorizon: TradingHorizon = spotTradingHorizon || tradingHorizon || 'SHORT_TERM';
   const [config, setConfig] = useState<SpotAutoConfig>(() => {
     const saved = readStorage<Partial<SpotAutoConfig>>(CONFIG_KEY, {});
     return {
@@ -348,6 +353,7 @@ export default function SpotAutoTrader({
       ...saved,
       autoSellEnabled: saved.autoSellEnabled !== false,
       reboundOnlyEnabled: saved.reboundOnlyEnabled !== false,
+      minScore: Math.max(95, Math.min(99, Number(saved.minScore) || 95)),
     };
   });
   const [positions, setPositions] = useState<SpotAutoPosition[]>(() => {
@@ -427,8 +433,8 @@ export default function SpotAutoTrader({
   onToastRef.current = onTriggerToast;
   const ordersRef = useRef(orders);
   ordersRef.current = orders;
-  const tradingHorizonRef = useRef<TradingHorizon>(tradingHorizon || 'SHORT_TERM');
-  tradingHorizonRef.current = tradingHorizon || 'SHORT_TERM';
+  const tradingHorizonRef = useRef<TradingHorizon>(effectiveSpotHorizon);
+  tradingHorizonRef.current = effectiveSpotHorizon;
   const reboundTimeframeRef = useRef<string>(reboundTimeframe || '');
   reboundTimeframeRef.current = reboundTimeframe || '';
 
@@ -671,7 +677,7 @@ export default function SpotAutoTrader({
             }
 
             // 3.5) Smart Closed-Candle Rebound Completion & Direction-Reversal Auto-Sell
-            const posTf = pos.entryTimeframe || getDefaultTfForHorizon(tradingHorizonRef.current, reboundTimeframeRef.current);
+            const posTf = pos.entryTimeframe || getDefaultTfForHorizon(tradingHorizonRef.current);
             const posHz: TradingHorizon =
               pos.entryHorizon === 'LONG_TERM' || pos.entryHorizon === 'MEDIUM_TERM' || pos.entryHorizon === 'SHORT_TERM'
                 ? pos.entryHorizon
@@ -844,7 +850,7 @@ export default function SpotAutoTrader({
       const STABLE_BASES = new Set(['USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'EUR', 'AEUR', 'USTC', 'USD1', 'USDE', 'PYUSD', 'PAX', 'SUSD']);
       const openSymbols = new Set(openForMode.map((p) => p.symbol));
       const activeHz = tradingHorizonRef.current || 'SHORT_TERM';
-      const scanTf = getDefaultTfForHorizon(activeHz, reboundTimeframeRef.current);
+      const scanTf = getDefaultTfForHorizon(activeHz);
 
       let chosen: {
         symbol: string;
@@ -869,7 +875,7 @@ export default function SpotAutoTrader({
               timeframe: scanTf,
               horizon: activeHz,
               sideBias: 'LONG',
-              minStrength: Math.max(66, Math.min(90, cfg.minScore)),
+              minStrength: Math.max(95, Math.min(99, Number(cfg.minScore) || 95)),
               excludeSymbols: exclRaw,
               leverage: 1,
               useTestnet: Boolean(apiConnRef.current?.useTestnet),
@@ -883,6 +889,7 @@ export default function SpotAutoTrader({
             const realTf = String(rbData?.timeframe || scanTf);
             const realHz = String(rbData?.horizon || activeHz);
 
+            const requiredSpotMin = Math.max(95, Math.min(99, Number(cfg.minScore) || 95));
             const pick = confirmedPool.find((c: any) => {
               const sym = String(c?.symbol || '');
               const base = sym.split('/')[0]?.toUpperCase() || '';
@@ -890,7 +897,8 @@ export default function SpotAutoTrader({
               if (openSymbols.has(sym)) return false;
               const cd = cooldownSymbolRef.current[sym] || 0;
               if (cd > Date.now()) return false;
-              if (c?.signal !== 'BUY') return false;
+              if (!c?.isStrongConfirmed || c?.signal !== 'BUY') return false;
+              if ((Number(c?.strengthPct) || 0) < requiredSpotMin) return false;
               if (c?.isFakeoutWarning || c?.quality === 'LATE') return false;
               // Never buy overbought tops!
               const pairObj = allPairs.find((p) => p.symbol === sym);
@@ -1243,7 +1251,7 @@ export default function SpotAutoTrader({
       isLive: Boolean(isLiveRef.current),
       score: 70,
       adoptedFromManual: true,
-      entryTimeframe: reboundTimeframeRef.current || getDefaultTfForHorizon(tradingHorizonRef.current),
+      entryTimeframe: getDefaultTfForHorizon(tradingHorizonRef.current),
       entryHorizon: tradingHorizonRef.current,
     };
     setPositions((prev) => [newPos, ...prev]);
@@ -1448,8 +1456,45 @@ export default function SpotAutoTrader({
 
         {/* Core Strategy & Smart Multi-Coin Controls */}
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {/* Strategy Selector */}
+          {/* Strategy & Independent Spot Horizon Selector */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-4 space-y-3">
+            {onChangeSpotHorizon && (
+              <div className="space-y-1.5 pb-2.5 border-b border-slate-800/80">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="text-xs font-black text-emerald-300">
+                    {lang === 'ar' ? 'مدى الفوري المستقل (Spot Horizon)' : 'Independent Spot Horizon'}
+                  </label>
+                  <span className="text-[10px] text-slate-400">
+                    {lang === 'ar' ? 'لا يغيّر مدى العقود الآجلة' : 'Independent from Futures'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {([
+                    { id: 'SHORT_TERM' as TradingHorizon, ar: 'قصير المدى', en: 'Short-Term', tfs: '5m / 15m / 30m', activeCls: 'bg-amber-500/15 border-amber-500/60 text-amber-300' },
+                    { id: 'MEDIUM_TERM' as TradingHorizon, ar: 'متوسط المدى', en: 'Medium-Term', tfs: '1h / 2h / 4h', activeCls: 'bg-indigo-500/15 border-indigo-500/60 text-indigo-300' },
+                    { id: 'LONG_TERM' as TradingHorizon, ar: 'طويل المدى', en: 'Long-Term', tfs: '6h / 1d / 1w', activeCls: 'bg-emerald-500/15 border-emerald-500/60 text-emerald-300' },
+                  ]).map((hz) => {
+                    const isActive = effectiveSpotHorizon === hz.id;
+                    return (
+                      <button
+                        key={hz.id}
+                        type="button"
+                        onClick={() => onChangeSpotHorizon(hz.id)}
+                        className={`p-2 rounded-lg border text-center transition-all cursor-pointer ${
+                          isActive
+                            ? `${hz.activeCls} shadow-sm`
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <div className="text-[11px] font-black">{lang === 'ar' ? hz.ar : hz.en}</div>
+                        <div className="text-[9.5px] font-mono opacity-80 mt-0.5">{hz.tfs}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <label className="text-xs font-bold text-slate-300 block">
               {lang === 'ar' ? 'استراتيجية التداول الفوري' : 'Spot Bot Strategy'}
             </label>

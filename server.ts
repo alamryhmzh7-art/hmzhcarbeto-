@@ -14,7 +14,7 @@ import crypto from 'crypto';
 import dns from 'dns';
 import https from 'https';
 import net from 'net';
-import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap, evaluateSmartExitDecision, computeHardwareStopLossRoe, SmartExitBreachState } from './src/engine/index.ts';
+import { evaluateTradeDecision, deriveMarketMetrics, calculateEma, calculateWilderRsi, detectFirstCandleRebound, evaluateSupportResistanceGuard, evaluateConfirmedConfluence, STRICT_MIN_ENTRY_CONFIDENCE, EngineInputs, EngineKlineBar, resolveEffectiveHorizonProfile, normalizeTradingHorizon, computeHorizonTradePlan, TradingHorizon, HorizonOverridesMap, evaluateSmartExitDecision, computeHardwareStopLossRoe, SmartExitBreachState } from './src/engine/index.ts';
 import { resolveCoinIntentFromPrompt } from './src/utils/coinResolver.ts';
 import { renderCandlestickPng, CandlestickChartOptions } from './server/candlestickPng.ts';
 
@@ -782,6 +782,7 @@ async function startServer() {
     reboundTimeframe?: string;
     reboundMinStrength?: number;
     tradingHorizon?: string;
+    spotTradingHorizon?: string;
     lang?: 'ar' | 'en';
     updatedAt: number;
   }
@@ -841,11 +842,14 @@ async function startServer() {
             ? parsed.reboundTimeframe.trim()
             : '5m',
           reboundMinStrength: Number.isFinite(Number(parsed.reboundMinStrength))
-            ? Math.max(68, Math.min(95, Number(parsed.reboundMinStrength)))
-            : 78,
+            ? Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(parsed.reboundMinStrength)))
+            : STRICT_MIN_ENTRY_CONFIDENCE,
           tradingHorizon: typeof parsed.tradingHorizon === 'string' && parsed.tradingHorizon.trim()
             ? parsed.tradingHorizon.trim()
             : 'SHORT_TERM',
+          spotTradingHorizon: typeof parsed.spotTradingHorizon === 'string' && parsed.spotTradingHorizon.trim()
+            ? parsed.spotTradingHorizon.trim()
+            : (typeof parsed.tradingHorizon === 'string' && parsed.tradingHorizon.trim() ? parsed.tradingHorizon.trim() : 'SHORT_TERM'),
           lang: parsed.lang === 'en' ? 'en' : 'ar',
           updatedAt: Number(parsed.updatedAt) || Date.now(),
         };
@@ -882,9 +886,10 @@ async function startServer() {
       opportunityAlertsEnabled: !['false', '0'].includes(String(process.env.TELEGRAM_OPPORTUNITY_ALERTS_ENABLED || '').trim().toLowerCase()),
       reboundTimeframe: String(process.env.TELEGRAM_REBOUND_TIMEFRAME || '5m').trim() || '5m',
       reboundMinStrength: Number.isFinite(Number(process.env.TELEGRAM_REBOUND_MIN_STRENGTH))
-        ? Math.max(68, Math.min(95, Number(process.env.TELEGRAM_REBOUND_MIN_STRENGTH)))
-        : 78,
+        ? Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(process.env.TELEGRAM_REBOUND_MIN_STRENGTH)))
+        : STRICT_MIN_ENTRY_CONFIDENCE,
       tradingHorizon: String(process.env.TELEGRAM_TRADING_HORIZON || 'SHORT_TERM').trim() || 'SHORT_TERM',
+      spotTradingHorizon: String(process.env.TELEGRAM_SPOT_TRADING_HORIZON || process.env.TELEGRAM_TRADING_HORIZON || 'SHORT_TERM').trim() || 'SHORT_TERM',
       lang: String(process.env.TELEGRAM_LANG || '').trim().toLowerCase() === 'en' ? 'en' : 'ar',
       updatedAt: Date.now(),
     };
@@ -905,8 +910,9 @@ async function startServer() {
         whaleCooldownSec: 300,
         opportunityAlertsEnabled: true,
         tradingHorizon: autopilotSession?.tradingHorizon || 'SHORT_TERM',
+        spotTradingHorizon: autopilotSession?.tradingHorizon || 'SHORT_TERM',
         reboundTimeframe: autopilotSession?.reboundTimeframe || '5m',
-        reboundMinStrength: autopilotSession?.reboundMinStrength || 78,
+        reboundMinStrength: Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Number(autopilotSession?.reboundMinStrength) || STRICT_MIN_ENTRY_CONFIDENCE),
         lang: 'ar',
         updatedAt: autopilotSession?.updatedAt || Date.now(),
         source: 'session',
@@ -2082,8 +2088,8 @@ async function startServer() {
         dedupKey = `err:${normSym}`;
         cooldownMs = 180000;
       } else if (evt.id.startsWith('srv-opp-')) {
-        // Strict user rule: only send opportunity alerts exceeding 95% (> 95)
-        if (!Number.isFinite(Number(evt.chartSpec?.strengthPct)) || Number(evt.chartSpec?.strengthPct) <= 95) {
+        // Strict user rule: only send opportunity alerts >= 95% (matching exact automated entry gate)
+        if (!Number.isFinite(Number(evt.chartSpec?.strengthPct)) || Number(evt.chartSpec?.strengthPct) < STRICT_MIN_ENTRY_CONFIDENCE) {
           return;
         }
         // Group opportunity alerts per symbol + direction + timeframe so each timeframe can alert cleanly without spam
@@ -2135,30 +2141,36 @@ async function startServer() {
     const horizonEn = formatHorizonLabel(opts.horizon, 'en');
     if (opts.lang === 'en') {
       const header = opts.mode === 'OPENED'
-        ? `🎯 [24/7 Trade Opened • Confirmed Rebound ${top.strengthPct}%] ${top.symbol} (${dirTagEn}${opts.leverage ? ` • ${opts.leverage}x` : ''})`
+        ? `🎯 [24/7 Trade Opened • Confirmed ${top.strengthPct}%] ${top.symbol} (${dirTagEn}${opts.leverage ? ` • ${opts.leverage}x` : ''})`
         : `🔎 [24/7 Opportunity Radar • ${opts.timeframe}${scanMetaEn}] ${top.symbol} (${dirTagEn})`;
+      const ptsMeta = (top.bullPts !== undefined && top.bearPts !== undefined)
+        ? ` (Bull: ${top.bullPts} / Bear: ${top.bearPts})`
+        : '';
       return (
         `${header}\n` +
         `⏳ Horizon: ${horizonEn} (${opts.timeframe})\n` +
-        `🛡️ Rebound Strength: ${top.strengthPct}%\n` +
-        `📌 Rebound Type: ${top.directionLabelEn}\n` +
-        `📖 Explanation: ${top.verdictEn}\n` +
+        `🛡️ Unified Confluence: ${top.strengthPct}%${ptsMeta}\n` +
+        `📌 Setup: ${top.directionLabelEn}\n` +
+        `📖 Analysis: ${top.verdictEn}\n` +
         `💡 Advice: ${top.adviceEn}\n` +
-        `💵 Price: $${top.price} | Vol: ${top.volRatio}x | RSI15: ${top.rsi15m} | BTC: ${opts.btcTrend}\n` +
+        `💵 Price: $${top.price} | Vol: ${top.volRatio}x | RSI: ${top.rsi15m.toFixed(1)} | BTC: ${opts.btcTrend}${top.htfTrend ? ` | HTF: ${top.htfTrend}` : ''}\n` +
         `🎯 TP1: $${top.plan.tp1} | TP2: $${top.plan.tp2} | SL: $${top.plan.stopLoss}`
       );
     }
     const header = opts.mode === 'OPENED'
-      ? `🎯 [تم فتح صفقة 24/7 • ارتداد مؤكد ${top.strengthPct}%] ${top.symbol} (${dirTagAr}${opts.leverage ? ` • رافعة ${opts.leverage}x` : ''})`
+      ? `🎯 [تم فتح صفقة 24/7 • تأكيد موحّد ${top.strengthPct}%] ${top.symbol} (${dirTagAr}${opts.leverage ? ` • رافعة ${opts.leverage}x` : ''})`
       : `🔎 [رادار الفرص 24/7 • ${opts.timeframe}${scanMetaAr}] ${top.symbol} (${dirTagAr})`;
+    const ptsMetaAr = (top.bullPts !== undefined && top.bearPts !== undefined)
+      ? ` (صعود: ${top.bullPts} / هبوط: ${top.bearPts})`
+      : '';
     return (
       `${header}\n` +
       `⏳ المدى: ${horizonAr} (${opts.timeframe})\n` +
-      `🛡️ نسبة الارتداد: ${top.strengthPct}%\n` +
-      `📌 نوع الارتداد: ${top.directionLabelAr}\n` +
-      `📖 الشرح والتحليل: ${top.verdictAr}\n` +
+      `🛡️ التوافق المؤسسي الموحّد: ${top.strengthPct}%${ptsMetaAr}\n` +
+      `📌 نوع الفرصة: ${top.directionLabelAr}\n` +
+      `📖 التحليل الموحّد: ${top.verdictAr}\n` +
       `💡 النصيحة: ${top.adviceAr}\n` +
-      `💵 السعر: $${top.price} | الفوليوم: ${top.volRatio}x | RSI15: ${top.rsi15m} | BTC: ${opts.btcTrend}\n` +
+      `💵 السعر: $${top.price} | الفوليوم: ${top.volRatio}x | RSI: ${top.rsi15m.toFixed(1)} | BTC: ${opts.btcTrend}${top.htfTrend ? ` | HTF: ${top.htfTrend}` : ''}\n` +
       `🎯 TP1: $${top.plan.tp1} | TP2: $${top.plan.tp2} | SL: $${top.plan.stopLoss}`
     );
   };
@@ -2491,6 +2503,11 @@ async function startServer() {
     volRatio: number;
     support: number;
     resistance: number;
+    bullPts?: number;
+    bearPts?: number;
+    htfTrend?: 'UP' | 'DOWN' | 'SIDEWAYS';
+    macdStateAr?: string;
+    reboundStrengthPct?: number;
     directionLabelAr: string;
     directionLabelEn: string;
     verdictAr: string;
@@ -2511,6 +2528,79 @@ async function startServer() {
     };
   }
 
+  type AnyBinanceTimeframe = '1m' | '3m' | '5m' | '15m' | '30m' | '1h' | '2h' | '4h' | '6h' | '8h' | '12h' | '1d' | '3d' | '1w' | '1M';
+
+  const getHigherConfluenceTf = (tf: AnyBinanceTimeframe): AnyBinanceTimeframe => {
+    switch (tf) {
+      case '1m': return '15m';
+      case '3m': return '15m';
+      case '5m': return '30m';
+      case '15m': return '1h';
+      case '30m': return '4h';
+      case '1h': return '4h';
+      case '2h': return '1d';
+      case '4h': return '1d';
+      case '6h': return '1d';
+      case '8h': return '1d';
+      case '12h': return '1w';
+      case '1d': return '1w';
+      case '3d': return '1w';
+      case '1w': return '1M';
+      default: return '1M';
+    }
+  };
+
+  // Shared 20s candle cache so Telegram, Scanner, Autopilot, and Smart Advisor
+  // evaluate the EXACT same 220 closed candles + 100 HTF closed candles.
+  const deepKlinesCache = new Map<string, { fetchedAt: number; bars: EngineKlineBar[] }>();
+  const fetchDeepKlines = async (
+    cleanSym: string,
+    tf: AnyBinanceTimeframe,
+    limit = 220,
+    isTestnet = false
+  ): Promise<EngineKlineBar[]> => {
+    const cacheKey = `${isTestnet ? 'T' : 'L'}:${cleanSym}:${tf}:${limit}`;
+    const cached = deepKlinesCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < 20_000 && cached.bars.length >= 15) {
+      return cached.bars;
+    }
+    const baseFutures = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
+    try {
+      const resp = await fetch(
+        `${baseFutures}/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(tf)}&limit=${limit}`,
+        { signal: AbortSignal.timeout(7000) }
+      );
+      if (resp.ok) {
+        const raw: any = await resp.json().catch(() => []);
+        const bars = parseAdvisorBars(raw);
+        if (bars.length >= 20) {
+          deepKlinesCache.set(cacheKey, { fetchedAt: Date.now(), bars });
+          if (deepKlinesCache.size > 400) {
+            const firstKey = deepKlinesCache.keys().next().value;
+            if (firstKey) deepKlinesCache.delete(firstKey);
+          }
+          return bars;
+        }
+      }
+    } catch { /* fallback to spot vision mirror */ }
+    try {
+      const spotSym = cleanSym.startsWith('1000') ? cleanSym.slice(4) : cleanSym;
+      const vResp = await fetch(
+        `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(spotSym)}&interval=${encodeURIComponent(tf)}&limit=${limit}`,
+        { signal: AbortSignal.timeout(7000) }
+      );
+      if (vResp.ok) {
+        const rawV: any = await vResp.json().catch(() => []);
+        const bars = parseAdvisorBars(rawV);
+        if (bars.length >= 10) {
+          deepKlinesCache.set(cacheKey, { fetchedAt: Date.now(), bars });
+          return bars;
+        }
+      }
+    } catch { /* fallback empty */ }
+    return cached?.bars || [];
+  };
+
   const scanAllBinanceForBestRebound = async (opts: {
     timeframe?: string;
     minStrength?: number;
@@ -2530,7 +2620,8 @@ async function startServer() {
     const timeframe: SupportedScanTimeframe = allowedForHorizon.includes(resolvedTf)
       ? resolvedTf
       : allowedForHorizon[0];
-    const minStrength = Math.max(60, Math.min(98, Number(opts.minStrength) || 75));
+    // Strict platform-wide rule: NEVER confirm an entry candidate below 95%
+    const minStrength = Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(opts.minStrength) || STRICT_MIN_ENTRY_CONFIDENCE));
     const sideBias = opts.sideBias || 'NEUTRAL';
     const leverage = Math.max(1, Math.min(50, Number(opts.leverage) || 8));
     const isTestnet = opts.isTestnet === true;
@@ -2676,71 +2767,49 @@ async function startServer() {
         const batch = shortlist.slice(i, i + 6);
         const batchResults = await Promise.allSettled(
           batch.map(async (coin): Promise<ReboundScanCandidate | null> => {
-            const advisorTf = timeframe;
-            const anchorTf: SupportedScanTimeframe =
-              horizon === 'LONG_TERM' ? '1d' : horizon === 'MEDIUM_TERM' ? '4h' : '15m';
-            const macroTf: SupportedScanTimeframe =
-              horizon === 'LONG_TERM' ? '1w' : horizon === 'MEDIUM_TERM' ? '4h' : '30m';
-            const [histTf, histAnchorRaw, histMacroRaw] = await Promise.all([
-              fetchAdvisorBars(coin.rawSymbol, advisorTf, advisorTf === '5m' ? 30 : 28, isTestnet),
-              advisorTf === anchorTf
+            const primaryTf = timeframe as AnyBinanceTimeframe;
+            const htfTf = getHigherConfluenceTf(primaryTf);
+            const [primaryBars, htfBars] = await Promise.all([
+              fetchDeepKlines(coin.rawSymbol, primaryTf, 220, isTestnet),
+              htfTf === primaryTf
                 ? Promise.resolve<EngineKlineBar[]>([])
-                : fetchAdvisorBars(coin.rawSymbol, anchorTf, 48, isTestnet),
-              advisorTf === macroTf || macroTf === anchorTf
-                ? Promise.resolve<EngineKlineBar[]>([])
-                : fetchAdvisorBars(coin.rawSymbol, macroTf, 30, isTestnet),
+                : fetchDeepKlines(coin.rawSymbol, htfTf, 100, isTestnet),
             ]);
-            const effectiveAnchor = advisorTf === anchorTf ? histTf : histAnchorRaw;
-            const effectiveMacro =
-              advisorTf === macroTf ? histTf : (macroTf === anchorTf ? effectiveAnchor : histMacroRaw);
-            const effectivePrimary = histTf.length >= 6 ? histTf : effectiveAnchor;
-            if (effectivePrimary.length < 6) return null;
+            if (primaryBars.length < 15) return null;
 
-            const preInputs: EngineInputs = {
+            const conf = evaluateConfirmedConfluence({
               symbol: coin.symbol,
-              currentPrice: coin.price,
-              hist5m: effectivePrimary,
-              hist15m: effectiveAnchor.length >= 6 ? effectiveAnchor : effectivePrimary,
-              hist1h: effectiveMacro.length >= 6 ? effectiveMacro : effectivePrimary,
+              primaryBars,
+              htfBars,
+              livePrice: coin.price,
               volume24h: coin.volume24h,
               change24h: coin.change24h,
               btcTrend,
               horizon: hProfile.id,
-            };
-            const derived = deriveMarketMetrics(preInputs);
-            const enrichedInputs: EngineInputs = {
-              ...preInputs,
-              rsi: derived.rsi,
-              whaleActivity: derived.whaleActivity,
-            };
-            const dec = evaluateTradeDecision(enrichedInputs);
-            const rb = detectFirstCandleRebound(enrichedInputs);
-            if (rb.quality === 'NONE' && rb.strengthPct <= 0) return null;
+              minConfidence: minStrength,
+            });
 
-            const dirSide: 'BUY' | 'SELL' = rb.direction === 'BEARISH' ? 'SELL' : 'BUY';
-            const srCheck = evaluateSupportResistanceGuard(enrichedInputs, dirSide);
-            const rsi1h = calculateWilderRsi(effectiveMacro.map((b) => b.price), 14) ?? derived.rsi;
-
-            const volRatio = computeEffectiveVolRatio(effectivePrimary);
-
+            const dirSide: 'BUY' | 'SELL' = conf.side;
             const planDir: 'LONG' | 'SHORT' = dirSide === 'BUY' ? 'LONG' : 'SHORT';
+            const closedBarsForPlan = primaryBars.length >= 18 ? primaryBars.slice(0, -1) : primaryBars;
             const rawPlan = computeHorizonTradePlan({
               horizon: hProfile.id,
               direction: planDir,
               currentPrice: coin.price,
-              bars: effectiveAnchor.length >= 8 ? effectiveAnchor : effectivePrimary,
+              bars: closedBarsForPlan,
               high24h: coin.high24h,
               low24h: coin.low24h,
               leverage,
-              confirmationStatus: rb.isStrongConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
+              confirmationStatus: conf.strictlyConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
             });
 
-            const strictlyConfirmed =
-              rb.isStrongConfirmed &&
-              rb.signal === dirSide &&
-              srCheck.passed &&
+            const biasOk =
               !(sideBias === 'LONG' && dirSide === 'SELL') &&
               !(sideBias === 'SHORT' && dirSide === 'BUY');
+            const strictlyConfirmed =
+              conf.strictlyConfirmed &&
+              conf.confluencePct >= minStrength &&
+              biasOk;
 
             return {
               symbol: coin.symbol,
@@ -2748,25 +2817,40 @@ async function startServer() {
               price: coin.price,
               change24h: coin.change24h,
               volume24h: coin.volume24h,
-              signal: rb.signal,
-              direction: rb.direction,
-              quality: rb.quality,
-              strengthPct: rb.strengthPct,
+              signal: strictlyConfirmed ? dirSide : 'NONE',
+              direction: conf.direction,
+              quality: strictlyConfirmed
+                ? 'CONFIRMED_STRONG'
+                : (conf.rebound.isLateMultiCandle ? 'LATE' : (conf.rebound.isFakeoutWarning ? 'WEAK_FAKEOUT' : 'NONE')),
+              strengthPct: conf.confluencePct,
               isStrongConfirmed: strictlyConfirmed,
-              isFakeoutWarning: rb.isFakeoutWarning || !srCheck.passed,
-              decisionScore: dec.score,
-              decisionAction: dec.action,
-              rsi15m: derived.rsi,
-              rsi1h,
-              volRatio,
+              isFakeoutWarning: conf.rebound.isFakeoutWarning || !conf.srActive.passed,
+              decisionScore: conf.decision.score,
+              decisionAction: conf.decision.action,
+              rsi15m: conf.rsiVal,
+              rsi1h: conf.htfRsi ?? conf.rsiVal,
+              volRatio: conf.volRatio,
               support: rawPlan.support,
               resistance: rawPlan.resistance,
-              directionLabelAr: rb.directionLabelAr,
-              directionLabelEn: rb.directionLabelEn,
-              verdictAr: rb.verdictAr,
-              verdictEn: rb.verdictEn,
-              adviceAr: rb.adviceAr,
-              adviceEn: rb.adviceEn,
+              bullPts: conf.bullPts,
+              bearPts: conf.bearPts,
+              htfTrend: conf.htfTrend,
+              macdStateAr: conf.macd?.stateAr,
+              reboundStrengthPct: conf.rebound.strengthPct,
+              directionLabelAr: strictlyConfirmed
+                ? (dirSide === 'BUY' ? 'شراء مؤسسي مؤكد ≥95% (متوافق مع تلجرام)' : 'بيع مؤسسي مؤكد ≥95% (متوافق مع تلجرام)')
+                : conf.verdictAr,
+              directionLabelEn: strictlyConfirmed
+                ? (dirSide === 'BUY' ? 'Confirmed Institutional BUY ≥95% (Telegram Parity)' : 'Confirmed Institutional SELL ≥95% (Telegram Parity)')
+                : conf.verdictEn,
+              verdictAr: `${conf.verdictAr} | ${conf.summaryAr}`,
+              verdictEn: `${conf.verdictEn} | ${conf.summaryEn}`,
+              adviceAr: strictlyConfirmed
+                ? (conf.rebound.adviceAr || `توافق مؤسسي ${conf.confluencePct}% — التزم بخطة الدخول والوقف والأهداف.`)
+                : `ممنوع الدخول الآلي (${conf.blockReasonsAr.slice(0, 2).join(' • ') || 'انتظر تأكيد ≥95%'}).`,
+              adviceEn: strictlyConfirmed
+                ? (conf.rebound.adviceEn || `Institutional confluence ${conf.confluencePct}% — follow entry zone, SL and targets.`)
+                : `Auto-entry blocked (${conf.blockReasonsEn.slice(0, 2).join(' • ') || 'wait for ≥95% confirmation'}).`,
               plan: {
                 entryMin: rawPlan.entryMin,
                 entryMax: rawPlan.entryMax,
@@ -2916,7 +3000,10 @@ async function startServer() {
     const isAutomated = ['AUTOPILOT', 'ALGO_BOT', 'SMART_BOT', 'WATCHLIST_SCANNER', 'REBOUND_RADAR', 'WHALE_BOT'].includes(source);
     const modeBucket = isAutomated ? 'AUTO' : 'MANUAL';
     const horizonBucket = normalizeTradingHorizon(
-      req.tradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+      req.tradingHorizon ||
+        (marketType === 'SPOT'
+          ? (getEffectiveTelegramConfig()?.spotTradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM')
+          : (getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'))
     );
     const cacheAllowedTfs = getTimeframesForHorizon(horizonBucket);
     const rawCacheTf = resolveCanonicalReboundTf(
@@ -2957,26 +3044,27 @@ async function startServer() {
 
       // 1. Hydrate ticker + STRICT horizon-locked multi-timeframe bars (ZERO 5m/15m leak on MEDIUM/LONG)
       const gateHorizonId = normalizeTradingHorizon(
-        req.tradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'
+        req.tradingHorizon ||
+          (marketType === 'SPOT'
+            ? (getEffectiveTelegramConfig()?.spotTradingHorizon || getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM')
+            : (getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'))
       );
       const gateAllowedTfs = getTimeframesForHorizon(gateHorizonId);
       const rawAdvisorTf = resolveCanonicalReboundTf(
         req.reboundTimeframe || autopilotSession?.reboundTimeframe || gateAllowedTfs[0]
       );
-      const advisorTf = gateAllowedTfs.includes(rawAdvisorTf) ? rawAdvisorTf : gateAllowedTfs[0];
-      const advisorAnchorTf: SupportedScanTimeframe =
-        gateHorizonId === 'LONG_TERM' ? '1d' : gateHorizonId === 'MEDIUM_TERM' ? '2h' : '15m';
-      const advisorMacroTf: SupportedScanTimeframe =
-        gateHorizonId === 'LONG_TERM' ? '1w' : gateHorizonId === 'MEDIUM_TERM' ? '4h' : '1h';
-      const [histTf, histAnchorRaw, histMacroRaw, btcTrend] = await Promise.all([
-        fetchAdvisorBars(cleanSymbol, advisorTf, advisorTf === '5m' ? 30 : 28, isTestnet),
-        advisorTf === advisorAnchorTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, advisorAnchorTf, 48, isTestnet),
-        advisorTf === advisorMacroTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchAdvisorBars(cleanSymbol, advisorMacroTf, 30, isTestnet),
+      const advisorTf = (gateAllowedTfs.includes(rawAdvisorTf) ? rawAdvisorTf : gateAllowedTfs[0]) as AnyBinanceTimeframe;
+      const advisorHtfTf = getHigherConfluenceTf(advisorTf);
+      const [histTf, histHtfRaw, btcTrend] = await Promise.all([
+        fetchDeepKlines(cleanSymbol, advisorTf, 220, isTestnet),
+        advisorTf === advisorHtfTf
+          ? Promise.resolve<EngineKlineBar[]>([])
+          : fetchDeepKlines(cleanSymbol, advisorHtfTf, 100, isTestnet),
         resolveBtcMacroTrend(isTestnet),
       ]);
-      const hist15m = advisorTf === advisorAnchorTf ? histTf : histAnchorRaw;
-      const hist1h = advisorTf === advisorMacroTf ? histTf : histMacroRaw;
-      const hist5m = histTf.length >= 8 ? histTf : hist15m;
+      const hist15m = histTf;
+      const hist1h = advisorTf === advisorHtfTf ? histTf : histHtfRaw;
+      const hist5m = histTf;
 
       let ticker = autopilotState.tickersCache.data[cleanSymbol];
       if (!ticker || ticker.price <= 0) {
@@ -3281,56 +3369,49 @@ async function startServer() {
         }
       }
 
-      // Realistic rebound strength gate (allows small live-tick drift if scanner just confirmed it)
-      const enforcedMinRebound =
-        Number.isFinite(Number(req.minReboundStrength)) && Number(req.minReboundStrength) > 0
-          ? Math.max(60, Math.min(95, Number(req.minReboundStrength)))
-          : 0;
-      const liveDriftTolerance =
-        Number.isFinite(Number(req.confirmedReboundStrength)) && Number(req.confirmedReboundStrength) >= enforcedMinRebound
-          ? 6
-          : 0;
-      const effectiveMinGate = Math.max(60, enforcedMinRebound - liveDriftTolerance);
-      if (isAutomated && enforcedMinRebound > 0) {
-        const dirMatch = rebound.direction === (side === 'BUY' ? 'BULLISH' : 'BEARISH');
-        const effectiveStrength = rebound.isStrongConfirmed && dirMatch ? rebound.strengthPct : 0;
-        if (!rebound.isStrongConfirmed || !dirMatch || rebound.isFakeoutWarning || effectiveStrength < effectiveMinGate) {
+      // Strict unified institutional confluence check (EXACT parity with Telegram analysis — ZERO drift bypass)
+      const requiredAutomatedMin = Math.max(
+        STRICT_MIN_ENTRY_CONFIDENCE,
+        Math.min(99, Number(req.minReboundStrength) || STRICT_MIN_ENTRY_CONFIDENCE)
+      );
+      const unifiedConf = evaluateConfirmedConfluence({
+        symbol: displaySymbol,
+        primaryBars: histTf,
+        htfBars: histHtfRaw,
+        livePrice: currentPrice,
+        volume24h,
+        change24h,
+        btcTrend,
+        horizon: gateHorizonId,
+        minConfidence: requiredAutomatedMin,
+      });
+
+      if (isAutomated) {
+        if (
+          !unifiedConf.strictlyConfirmed ||
+          unifiedConf.side !== side ||
+          unifiedConf.confluencePct < requiredAutomatedMin
+        ) {
+          const reasonListAr = unifiedConf.side !== side
+            ? `اتجاه التحليل الموحّد (${unifiedConf.side === 'BUY' ? 'صاعد' : 'هابط'} ${unifiedConf.confluencePct}%) يعاكس الصفقة المقترحة`
+            : (unifiedConf.blockReasonsAr.slice(0, 3).join(' • ') || `التأكيد ${unifiedConf.confluencePct}% أقل من ${requiredAutomatedMin}%`);
+          const reasonListEn = unifiedConf.side !== side
+            ? `Unified analysis direction (${unifiedConf.side} ${unifiedConf.confluencePct}%) opposes requested ${side}`
+            : (unifiedConf.blockReasonsEn.slice(0, 3).join(' • ') || `Confluence ${unifiedConf.confluencePct}% < ${requiredAutomatedMin}%`);
           return makeVerdict({
             approved: false,
-            confidence: Math.min(45, rebound.strengthPct || 20),
+            confidence: unifiedConf.confluencePct,
             riskLevel: 'HIGH',
             engineMode: 'QUANT_GUARD',
-            decisionScore: decision.score,
+            decisionScore: unifiedConf.decision.score,
             price: currentPrice,
-            rsi15m,
+            rsi15m: unifiedConf.rsiVal,
             rsi5m,
             btcTrend,
-            reasonAr: `رفض المستشار الذكي (فلتر الارتداد على ${advisorTf}): قوة الارتداد الحية (${rebound.strengthPct}%) أقل من الحد الواقعي (${effectiveMinGate}%) أو غير مؤكدة (${rebound.directionLabelAr}).`,
-            reasonEn: `Smart Advisor blocked (Rebound Gate on ${advisorTf}): live strength ${rebound.strengthPct}% < required ${effectiveMinGate}% (${rebound.directionLabelEn}).`,
+            reasonAr: `رفض المستشار الذكي (بوابة التأكيد ≥${requiredAutomatedMin}% على فريم ${advisorTf}): ${reasonListAr} | [${unifiedConf.summaryAr}]`,
+            reasonEn: `Smart Advisor blocked (Strict ≥${requiredAutomatedMin}% gate on ${advisorTf}): ${reasonListEn} | [${unifiedConf.summaryEn}]`,
           });
         }
-      }
-
-      // Automated bots/scanners require realistic DecisionEngine alignment (>= 68 & R:R >= 1.25) unless confirmed rebound matches
-      const autoMinScore = Math.max(64, gateHorizonProfile.filters.minScore - 2);
-      if (
-        isAutomated &&
-        !isConfirmedReboundMatch &&
-        (decision.action !== side || decision.score < autoMinScore || decision.riskRewardRatio < 1.25)
-      ) {
-        return makeVerdict({
-          approved: false,
-          confidence: Math.min(55, decision.score),
-          riskLevel: 'HIGH',
-          engineMode: 'QUANT_GUARD',
-          decisionScore: decision.score,
-          price: currentPrice,
-          rsi15m,
-          rsi5m,
-          btcTrend,
-          reasonAr: `رفض المستشار الذكي (محرك القرار): التقييم الفني (${decision.score}/100 | المطلوب ${autoMinScore}+ | اتجاه المحرك: ${decision.action}) غير كافٍ حالياً لفتح ${side === 'BUY' ? 'شراء' : 'بيع'}.`,
-          reasonEn: `Smart Advisor blocked automated ${side}: DecisionEngine (${decision.action}, score ${decision.score}/100, need ${autoMinScore}+) rejected entry.`,
-        });
       }
 
       // 4. Balanced Gemini AI Advisor Pre-Trade Evaluation
@@ -3862,7 +3943,7 @@ BALANCED REALISTIC RULES:
       // (SHORT: 5m/15m/30m, MEDIUM: 1h/2h/4h, LONG: 6h/1d/1w/1M) and picks the #1 verified setup.
       if (sess.algoAutoSearchPair && sess.fullBinanceReboundScan !== false) {
         try {
-          const minHuntStr = Math.max(60, Math.min(95, Number(sess.reboundMinStrength) || 72));
+          const minHuntStr = Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(sess.reboundMinStrength) || STRICT_MIN_ENTRY_CONFIDENCE));
           const excludedList = [
             ...Array.from(openRawSet),
             ...Object.keys(autopilotState.lastCloseTime).filter((s) => nowMs - (autopilotState.lastCloseTime[s] || 0) < 300000),
@@ -3989,7 +4070,7 @@ BALANCED REALISTIC RULES:
         }
       }
 
-      const minEnforcedStrength = Math.max(60, Math.min(95, Number(sess.reboundMinStrength) || 72));
+      const minEnforcedStrength = Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(sess.reboundMinStrength) || STRICT_MIN_ENTRY_CONFIDENCE));
       // Only enter the watchlist fallback loop when Full-Binance scan is explicitly disabled.
       // When Full-Binance mode is ON, NEVER fall back to weak/unconfirmed watchlist coins (like 54% bounces)!
       if (sess.fullBinanceReboundScan === false && (!bestDecision || !bestPairSym)) for (const displaySym of candidateSymbols) {
@@ -4141,24 +4222,36 @@ BALANCED REALISTIC RULES:
           if (sess.sideBias === 'SHORT' && dec.action === 'BUY') continue;
         }
 
-        const enrichedWatchInputs: EngineInputs = {
-          ...preInputs,
-          rsi: derived.rsi,
-          whaleActivity: derived.whaleActivity,
+        const watchTf = horizonTimeframes[0] as AnyBinanceTimeframe;
+        const watchHtfTf = getHigherConfluenceTf(watchTf);
+        const [watchPrimary, watchHtf] = await Promise.all([
+          fetchDeepKlines(cleanSym, watchTf, 220, isTestnet),
+          watchTf === watchHtfTf ? Promise.resolve<EngineKlineBar[]>([]) : fetchDeepKlines(cleanSym, watchHtfTf, 100, isTestnet),
+        ]);
+        if (watchPrimary.length < 15) continue;
+        const watchConf = evaluateConfirmedConfluence({
+          symbol: displaySym,
+          primaryBars: watchPrimary,
+          htfBars: watchHtf,
+          livePrice: ticker.price,
+          volume24h: ticker.volume24h,
+          change24h: ticker.change24h,
+          btcTrend,
           horizon: hProfile.id,
-        };
-        const rbWatch = detectFirstCandleRebound(enrichedWatchInputs);
-        // STRICT ANTI-FAKEOUT GATE: Even in Watchlist mode, NEVER enter weak bounces (e.g. 54%)!
-        if (!rbWatch.isStrongConfirmed || rbWatch.isFakeoutWarning || rbWatch.strengthPct < minEnforcedStrength) continue;
-        if (rbWatch.signal !== dec.action) continue;
+          minConfidence: minEnforcedStrength,
+        });
+        // STRICT UNIFIED ≥95% GATE: Even in Watchlist mode, NEVER enter unless Telegram-parity analysis is ≥95% confirmed!
+        if (!watchConf.strictlyConfirmed || watchConf.confluencePct < minEnforcedStrength) continue;
+        if (watchConf.side !== dec.action) continue;
 
-        if (!bestDecision || rbWatch.strengthPct > bestReboundStrength || (rbWatch.strengthPct === bestReboundStrength && dec.score > bestDecision.score)) {
-          bestDecision = dec;
+        if (!bestDecision || watchConf.confluencePct > bestReboundStrength || (watchConf.confluencePct === bestReboundStrength && watchConf.decision.score > bestDecision.score)) {
+          bestDecision = watchConf.decision;
           bestPairSym = displaySym;
           bestPrice = ticker.price;
-          bestRsi = derived.rsi;
+          bestRsi = watchConf.rsiVal;
           bestLimits = symLimits;
-          bestReboundStrength = rbWatch.strengthPct;
+          bestReboundStrength = watchConf.confluencePct;
+          bestReboundTimeframe = horizonTimeframes[0];
         }
       }
 
@@ -4168,7 +4261,7 @@ BALANCED REALISTIC RULES:
           if (nowMs - lastDiagAt > 600000) {
             autopilotState.lastErrorToastAt['SCAN_WAIT_STATUS'] = nowMs;
             const sc = lastHuntDiag?.scannedTotal ?? candidateSymbols.length;
-            const minS = lastHuntDiag?.minStr ?? (Number(sess.reboundMinStrength) || 78);
+            const minS = lastHuntDiag?.minStr ?? STRICT_MIN_ENTRY_CONFIDENCE;
             const closeAr = lastHuntDiag?.closestSymbol
               ? ` | الأقرب: ${lastHuntDiag.closestSymbol} (${lastHuntDiag.closestPct ?? 0}%)`
               : '';
@@ -4401,8 +4494,8 @@ BALANCED REALISTIC RULES:
     try {
       const horizon = normalizeTradingHorizon(effectiveTg.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
       const horizonTfs = getTimeframesForHorizon(horizon);
-      // Strict user rule: only send opportunity notifications exceeding 95% (96%–98%)
-      const minAlertStr = 96;
+      // Strict unified rule: Telegram alerts & automated entries share the exact same >=95% gate
+      const minAlertStr = STRICT_MIN_ENTRY_CONFIDENCE;
       const isTestnet = autopilotSession?.useTestnet === true;
       const lev = Math.max(1, Math.min(50, Number(autopilotSession?.leverage) || 8));
 
@@ -4424,7 +4517,7 @@ BALANCED REALISTIC RULES:
           const confirmedList = (hunt.topConfirmed && hunt.topConfirmed.length > 0
             ? hunt.topConfirmed
             : (hunt.bestConfirmed ? [hunt.bestConfirmed] : [])
-          ).filter((c) => c && c.isStrongConfirmed && c.strengthPct > 95 && (c.signal === 'BUY' || c.signal === 'SELL'));
+          ).filter((c) => c && c.isStrongConfirmed && c.strengthPct >= STRICT_MIN_ENTRY_CONFIDENCE && (c.signal === 'BUY' || c.signal === 'SELL'));
 
           for (const top of confirmedList) {
             if (alertsSentThisTick >= maxAlertsPerTick) break;
@@ -4601,13 +4694,11 @@ BALANCED REALISTIC RULES:
     'ذهب': 'PAXG',
   };
 
-  type AnyBinanceTimeframe = '1m' | '3m' | '5m' | '15m' | '30m' | '1h' | '2h' | '4h' | '6h' | '8h' | '12h' | '1d' | '3d' | '1w' | '1M';
-
   type ParsedTelegramCommand =
     | { kind: 'HELP' }
     | { kind: 'STATUS' }
     | { kind: 'MARKET_TREND' }
-    | { kind: 'SET_HORIZON'; horizon: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' }
+    | { kind: 'SET_HORIZON'; horizon: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM'; target?: 'FUTURES' | 'SPOT' }
     | { kind: 'ANALYZE'; coinBase: string; explicitTf?: AnyBinanceTimeframe; explicitHorizon?: 'SHORT_TERM' | 'MEDIUM_TERM' | 'LONG_TERM' }
     | { kind: 'IGNORE' };
 
@@ -4626,168 +4717,6 @@ BALANCED REALISTIC RULES:
     if (tf === '1m' || tf === '3m' || tf === '5m' || tf === '15m' || tf === '30m') return 'SHORT_TERM';
     if (tf === '1h' || tf === '2h' || tf === '4h' || tf === '8h' || tf === '12h') return 'MEDIUM_TERM';
     return 'LONG_TERM';
-  };
-
-  const getHigherConfluenceTf = (tf: AnyBinanceTimeframe): AnyBinanceTimeframe => {
-    switch (tf) {
-      case '1m': return '15m';
-      case '3m': return '15m';
-      case '5m': return '30m';
-      case '15m': return '1h';
-      case '30m': return '4h';
-      case '1h': return '4h';
-      case '2h': return '1d';
-      case '4h': return '1d';
-      case '6h': return '1d';
-      case '8h': return '1d';
-      case '12h': return '1w';
-      case '1d': return '1w';
-      case '3d': return '1w';
-      case '1w': return '1M';
-      default: return '1M';
-    }
-  };
-
-  const fetchDeepKlines = async (
-    cleanSym: string,
-    tf: AnyBinanceTimeframe,
-    limit = 220,
-    isTestnet = false
-  ): Promise<EngineKlineBar[]> => {
-    const baseFutures = isTestnet ? 'https://testnet.binancefuture.com' : 'https://fapi.binance.com';
-    try {
-      const resp = await fetch(
-        `${baseFutures}/fapi/v1/klines?symbol=${encodeURIComponent(cleanSym)}&interval=${encodeURIComponent(tf)}&limit=${limit}`,
-        { signal: AbortSignal.timeout(7000) }
-      );
-      if (resp.ok) {
-        const raw: any = await resp.json().catch(() => []);
-        const bars = parseAdvisorBars(raw);
-        if (bars.length >= 20) return bars;
-      }
-    } catch { /* fallback to spot vision mirror */ }
-    try {
-      const spotSym = cleanSym.startsWith('1000') ? cleanSym.slice(4) : cleanSym;
-      const vResp = await fetch(
-        `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(spotSym)}&interval=${encodeURIComponent(tf)}&limit=${limit}`,
-        { signal: AbortSignal.timeout(7000) }
-      );
-      if (vResp.ok) {
-        const rawV: any = await vResp.json().catch(() => []);
-        const bars = parseAdvisorBars(rawV);
-        if (bars.length >= 10) return bars;
-      }
-    } catch { /* fallback empty */ }
-    return [];
-  };
-
-  const calcEmaSeries = (values: number[], period: number): number[] => {
-    if (values.length < period || period <= 0) return [];
-    const k = 2 / (period + 1);
-    let ema = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
-    const out: number[] = [ema];
-    for (let i = period; i < values.length; i++) {
-      ema = values[i] * k + ema * (1 - k);
-      out.push(ema);
-    }
-    return out;
-  };
-
-  const calcMacdFromCloses = (closes: number[]): { macd: number; signal: number; hist: number; prevHist: number; stateAr: string } | null => {
-    if (closes.length < 35) return null;
-    const ema12 = calcEmaSeries(closes, 12);
-    const ema26 = calcEmaSeries(closes, 26);
-    const offset = ema12.length - ema26.length;
-    const macdLine: number[] = ema26.map((v, i) => ema12[i + offset] - v);
-    if (macdLine.length < 10) return null;
-    const signalLine = calcEmaSeries(macdLine, 9);
-    const sigOffset = macdLine.length - signalLine.length;
-    const lastMacd = macdLine[macdLine.length - 1];
-    const lastSig = signalLine[signalLine.length - 1];
-    const prevMacd = macdLine[macdLine.length - 2];
-    const prevSig = signalLine[signalLine.length - 2];
-    const hist = lastMacd - lastSig;
-    const prevHist = prevMacd - prevSig;
-    let stateAr = hist >= 0 ? 'إيجابي' : 'سلبي';
-    if (prevMacd <= prevSig && lastMacd > lastSig) stateAr = 'تقاطع صعودي جديد 🚀';
-    else if (prevMacd >= prevSig && lastMacd < lastSig) stateAr = 'تقاطع هبوطي جديد ⚠️';
-    else if (hist > 0 && hist > prevHist) stateAr = 'زخم صعودي متسارع 🟢';
-    else if (hist > 0 && hist <= prevHist) stateAr = 'زخم صعودي يضعف ↗️';
-    else if (hist < 0 && hist < prevHist) stateAr = 'زخم هبوطي متسارع 🔴';
-    else if (hist < 0 && hist >= prevHist) stateAr = 'زخم هبوطي يضعف ↘️';
-    return { macd: lastMacd, signal: lastSig, hist, prevHist, stateAr };
-  };
-
-  const calcBollinger = (closes: number[], period = 20): { upper: number; mid: number; lower: number; widthPct: number; percentB: number } | null => {
-    if (closes.length < period) return null;
-    const slice = closes.slice(-period);
-    const mid = slice.reduce((a, b) => a + b, 0) / period;
-    const variance = slice.reduce((sum, v) => sum + (v - mid) ** 2, 0) / period;
-    const std = Math.sqrt(variance);
-    const upper = mid + std * 2;
-    const lower = mid - std * 2;
-    const last = closes[closes.length - 1];
-    const widthPct = mid > 0 ? ((upper - lower) / mid) * 100 : 0;
-    const percentB = upper > lower ? ((last - lower) / (upper - lower)) * 100 : 50;
-    return { upper, mid, lower, widthPct, percentB };
-  };
-
-  const detectRsiDivergence = (bars: EngineKlineBar[]): 'BULLISH' | 'BEARISH' | 'NONE' => {
-    if (bars.length < 36) return 'NONE';
-    const closes = bars.map((b) => b.price);
-    const recent = bars.slice(-14);
-    const prev = bars.slice(-28, -14);
-    const recentLow = Math.min(...recent.map((b) => b.low ?? b.price));
-    const prevLow = Math.min(...prev.map((b) => b.low ?? b.price));
-    const recentHigh = Math.max(...recent.map((b) => b.high ?? b.price));
-    const prevHigh = Math.max(...prev.map((b) => b.high ?? b.price));
-    const rsiNow = calculateWilderRsi(closes, 14);
-    const rsiPrev = calculateWilderRsi(closes.slice(0, -14), 14);
-    if (rsiNow === undefined || rsiPrev === undefined) return 'NONE';
-    if (recentLow < prevLow * 0.998 && rsiNow > rsiPrev + 3 && rsiNow < 48) return 'BULLISH';
-    if (recentHigh > prevHigh * 1.002 && rsiNow < rsiPrev - 3 && rsiNow > 52) return 'BEARISH';
-    return 'NONE';
-  };
-
-  const detectClosedCandlePattern = (closedBars: EngineKlineBar[]): { nameAr: string; bias: 'BULL' | 'BEAR' | 'NEUTRAL' } => {
-    if (closedBars.length < 3) return { nameAr: 'غير محدد', bias: 'NEUTRAL' };
-    const cur = closedBars[closedBars.length - 1];
-    const prev = closedBars[closedBars.length - 2];
-    const o = cur.open ?? cur.price;
-    const c = cur.price;
-    const h = cur.high ?? Math.max(o, c);
-    const l = cur.low ?? Math.min(o, c);
-    const range = Math.max(1e-12, h - l);
-    const body = Math.abs(c - o);
-    const upperWick = h - Math.max(o, c);
-    const lowerWick = Math.min(o, c) - l;
-    const po = prev.open ?? prev.price;
-    const pc = prev.price;
-
-    if (pc < po && c > o && c >= po && o <= pc && body > Math.abs(pc - po) * 0.9) {
-      return { nameAr: 'ابتلاع شرائي صاعد (Bullish Engulfing)', bias: 'BULL' };
-    }
-    if (pc > po && c < o && c <= po && o >= pc && body > Math.abs(pc - po) * 0.9) {
-      return { nameAr: 'ابتلاع بيعي هابط (Bearish Engulfing)', bias: 'BEAR' };
-    }
-    if (lowerWick > Math.max(body * 2, range * 0.55) && upperWick < range * 0.2) {
-      return { nameAr: 'مطرقة / ذيل رفض شرائي (Hammer)', bias: 'BULL' };
-    }
-    if (upperWick > Math.max(body * 2, range * 0.55) && lowerWick < range * 0.2) {
-      return { nameAr: 'شهاب / ذيل رفض بيعي (Shooting Star)', bias: 'BEAR' };
-    }
-    if (body <= range * 0.14) {
-      return { nameAr: 'دوجي ترقّب وحيرة (Doji)', bias: 'NEUTRAL' };
-    }
-    if (c > o && body / range >= 0.72) {
-      return { nameAr: 'شمعة زخم شرائية قوية (Marubozu)', bias: 'BULL' };
-    }
-    if (c < o && body / range >= 0.72) {
-      return { nameAr: 'شمعة زخم بيعية قوية (Marubozu)', bias: 'BEAR' };
-    }
-    return c >= o
-      ? { nameAr: 'شمعة صاعدة عادية', bias: 'BULL' }
-      : { nameAr: 'شمعة هابطة عادية', bias: 'BEAR' };
   };
 
   const formatDurationAr = (openedAtMs: number): string => {
@@ -4829,15 +4758,31 @@ BALANCED REALISTIC RULES:
       return { kind: 'MARKET_TREND' };
     }
 
-    // Switch active trading horizon directly from Telegram
+    // Switch active trading horizon directly from Telegram (supports independent Futures vs Spot targets)
+    if (/(فوري|سبوت|spot)/.test(normalizedPhrase) && /(طويل|متوسط|قصير|long|medium|mid|short)/.test(normalizedPhrase)) {
+      const targetHz = /(طويل|long)/.test(normalizedPhrase)
+        ? 'LONG_TERM'
+        : /(متوسط|medium|mid)/.test(normalizedPhrase)
+          ? 'MEDIUM_TERM'
+          : 'SHORT_TERM';
+      return { kind: 'SET_HORIZON', horizon: targetHz, target: 'SPOT' };
+    }
+    if (/(اجل|الاجل|عقود|فيوتشر|futures)/.test(normalizedPhrase) && /(طويل|متوسط|قصير|long|medium|mid|short)/.test(normalizedPhrase)) {
+      const targetHz = /(طويل|long)/.test(normalizedPhrase)
+        ? 'LONG_TERM'
+        : /(متوسط|medium|mid)/.test(normalizedPhrase)
+          ? 'MEDIUM_TERM'
+          : 'SHORT_TERM';
+      return { kind: 'SET_HORIZON', horizon: targetHz, target: 'FUTURES' };
+    }
     if (/^(المدي الطويل|مدي طويل|المدى الطويل|مدى طويل|تفعيل المدي الطويل|long term|longterm)$/.test(normalizedPhrase)) {
-      return { kind: 'SET_HORIZON', horizon: 'LONG_TERM' };
+      return { kind: 'SET_HORIZON', horizon: 'LONG_TERM', target: 'FUTURES' };
     }
     if (/^(المدي المتوسط|مدي متوسط|المدى المتوسط|مدى متوسط|تفعيل المدي المتوسط|medium term|mediumterm|mid term)$/.test(normalizedPhrase)) {
-      return { kind: 'SET_HORIZON', horizon: 'MEDIUM_TERM' };
+      return { kind: 'SET_HORIZON', horizon: 'MEDIUM_TERM', target: 'FUTURES' };
     }
     if (/^(المدي القصير|مدي قصير|المدى القصير|مدى قصير|تفعيل المدي القصير|short term|shortterm)$/.test(normalizedPhrase)) {
-      return { kind: 'SET_HORIZON', horizon: 'SHORT_TERM' };
+      return { kind: 'SET_HORIZON', horizon: 'SHORT_TERM', target: 'FUTURES' };
     }
 
     // Current Positions & Balance command ("الوضع الان", "صفقاتي", "الرصيد", "/status", etc.)
@@ -5052,163 +4997,53 @@ BALANCED REALISTIC RULES:
       };
     }
 
-    // Use CLOSED candles for accurate indicator calculations (avoids forming-wick noise)
+    // Use the EXACT unified institutional analyzer shared with Scanner, Autopilot & Smart Advisor
     const closedBars = primaryBarsRaw.length >= 18 ? primaryBarsRaw.slice(0, -1) : primaryBarsRaw;
-    const closes = closedBars.map((b) => b.price).filter((p) => p > 0);
-    const lastClosed = closedBars[closedBars.length - 1];
     const livePrice = primaryBarsRaw[primaryBarsRaw.length - 1]?.price || price;
     price = livePrice > 0 ? livePrice : price;
 
-    // Core institutional indicators on the EXACT requested timeframe
-    const ema9 = calculateEma(closes, Math.min(9, closes.length));
-    const ema21 = calculateEma(closes, Math.min(21, closes.length));
-    const ema50 = closes.length >= 50 ? calculateEma(closes, 50) : undefined;
-    const ema200 = closes.length >= 200 ? calculateEma(closes, 200) : undefined;
-    const rsiVal = calculateWilderRsi(closes, 14) ?? 50;
-    const rsiDiv = detectRsiDivergence(closedBars);
-    const macd = calcMacdFromCloses(closes);
-    const bb = calcBollinger(closes, 20);
-    const volRatio = computeEffectiveVolRatio(primaryBarsRaw);
-    const candlePat = detectClosedCandlePattern(closedBars);
-
-    // ATR(14) on exact closed bars
-    const trList: number[] = [];
-    for (let i = 1; i < closedBars.length; i++) {
-      const c = closedBars[i];
-      const pClose = closedBars[i - 1].price;
-      const hi = c.high ?? c.price;
-      const lo = c.low ?? c.price;
-      trList.push(Math.max(hi - lo, Math.abs(hi - pClose), Math.abs(lo - pClose)));
-    }
-    const atrPeriod = Math.min(14, trList.length);
-    const atr = atrPeriod > 0 ? trList.slice(-atrPeriod).reduce((a, b) => a + b, 0) / atrPeriod : price * 0.015;
-    const atrPct = price > 0 ? (atr / price) * 100 : 1.5;
-
-    // Swing Support / Resistance + Fibonacci levels on recent 60 closed candles
-    const srSlice = closedBars.slice(-40);
-    const support = Math.min(...srSlice.map((b) => b.low ?? b.price));
-    const resistance = Math.max(...srSlice.map((b) => b.high ?? b.price));
-    const fibSlice = closedBars.slice(-60);
-    const fibHigh = Math.max(...fibSlice.map((b) => b.high ?? b.price));
-    const fibLow = Math.min(...fibSlice.map((b) => b.low ?? b.price));
-    const fibRange = Math.max(0, fibHigh - fibLow);
-    const fib382 = fibHigh - fibRange * 0.382;
-    const fib500 = fibHigh - fibRange * 0.5;
-    const fib618 = fibHigh - fibRange * 0.618;
-
-    // Higher-timeframe confluence check
-    let htfTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = 'SIDEWAYS';
-    let htfRsi: number | null = null;
-    if (htfBarsRaw.length >= 25) {
-      const htfClosed = htfBarsRaw.slice(0, -1);
-      const htfCloses = htfClosed.map((b) => b.price);
-      const hE9 = calculateEma(htfCloses, 9);
-      const hE21 = calculateEma(htfCloses, 21);
-      const hLast = htfCloses[htfCloses.length - 1];
-      htfRsi = calculateWilderRsi(htfCloses, 14) ?? null;
-      if (hE9 !== undefined && hE21 !== undefined) {
-        if (hLast > hE9 && hE9 > hE21) htfTrend = 'UP';
-        else if (hLast < hE9 && hE9 < hE21) htfTrend = 'DOWN';
-      }
-    }
-
-    // Rebound engine & Decision Engine fed strictly with exact-TF bars + real HTF bars
-    const preInputs: EngineInputs = {
+    const conf = evaluateConfirmedConfluence({
       symbol: displaySym,
-      currentPrice: price,
-      hist5m: primaryBarsRaw,
-      hist15m: primaryBarsRaw,
-      hist1h: htfBarsRaw.length >= 8 ? htfBarsRaw : primaryBarsRaw,
+      primaryBars: primaryBarsRaw,
+      htfBars: htfBarsRaw,
+      livePrice: price,
       volume24h,
       change24h,
       btcTrend,
       horizon: activeHorizon,
-    };
-    const derived = deriveMarketMetrics(preInputs);
-    const enriched: EngineInputs = {
-      ...preInputs,
-      rsi: rsiVal,
-      whaleActivity: derived.whaleActivity,
-      horizon: activeHorizon,
-    };
-    const dec = evaluateTradeDecision(enriched);
-    const rebound = detectFirstCandleRebound(enriched);
-    const srBuy = evaluateSupportResistanceGuard(enriched, 'BUY');
-    const srSell = evaluateSupportResistanceGuard(enriched, 'SELL');
+      minConfidence: STRICT_MIN_ENTRY_CONFIDENCE,
+    });
 
-    // Weighted Multi-Factor Institutional Confluence Score (-100 bearish to +100 bullish)
-    let bullPts = 0;
-    let bearPts = 0;
-
-    // 1) EMA Structure (max 24 pts)
-    if (ema9 !== undefined && ema21 !== undefined) {
-      if (lastClosed.price > ema9 && ema9 > ema21) bullPts += 12;
-      else if (lastClosed.price < ema9 && ema9 < ema21) bearPts += 12;
-    }
-    if (ema50 !== undefined) {
-      if (lastClosed.price > ema50) bullPts += 6;
-      else bearPts += 6;
-    }
-    if (ema200 !== undefined) {
-      if (lastClosed.price > ema200) bullPts += 6;
-      else bearPts += 6;
-    }
-
-    // 2) Higher-Timeframe Alignment (max 16 pts)
-    if (htfTrend === 'UP') bullPts += 16;
-    else if (htfTrend === 'DOWN') bearPts += 16;
-
-    // 3) MACD Momentum (max 14 pts)
-    if (macd) {
-      if (macd.hist > 0) bullPts += macd.hist > macd.prevHist ? 14 : 9;
-      else bearPts += macd.hist < macd.prevHist ? 14 : 9;
-    }
-
-    // 4) RSI & Divergence (max 14 pts)
-    if (rsiVal <= 33) bullPts += 10;
-    else if (rsiVal >= 48 && rsiVal <= 64) bullPts += 7;
-    else if (rsiVal >= 67) bearPts += 10;
-    else if (rsiVal <= 52 && rsiVal >= 36) bearPts += 7;
-    if (rsiDiv === 'BULLISH') bullPts += 8;
-    if (rsiDiv === 'BEARISH') bearPts += 8;
-
-    // 5) Closed Candlestick Pattern (max 10 pts)
-    if (candlePat.bias === 'BULL') bullPts += 10;
-    else if (candlePat.bias === 'BEAR') bearPts += 10;
-
-    // 6) Volume & Rebound Confirmation (max 14 pts)
-    if (volRatio >= 1.25) {
-      if (lastClosed.price >= (lastClosed.open ?? lastClosed.price)) bullPts += 8;
-      else bearPts += 8;
-    }
-    if (rebound.isStrongConfirmed && !rebound.isFakeoutWarning) {
-      if (rebound.direction === 'BULLISH') bullPts += 12;
-      else if (rebound.direction === 'BEARISH') bearPts += 12;
-    }
-
-    // 7) BTC Macro Direction (max 8 pts)
-    if (btcTrend === 'UP') bullPts += 8;
-    else if (btcTrend === 'DOWN') bearPts += 8;
-
-    const totalPts = Math.max(1, bullPts + bearPts);
-    const bullShare = Math.round((bullPts / totalPts) * 100);
-    const netBias = bullPts - bearPts;
-    const isLong = netBias >= 0;
-    const dominancePct = Math.max(50, Math.min(97, isLong ? bullShare : 100 - bullShare));
-    const srActive = isLong ? srBuy : srSell;
-
-    let verdictLabel = 'انتظار تأكيد ⏳';
-    if (isLong && dominancePct >= 72 && srActive.passed && rsiVal < 70) {
-      verdictLabel = 'شراء قوي مؤكد ✅';
-    } else if (isLong && dominancePct >= 62 && rsiVal < 72) {
-      verdictLabel = 'ميل صاعد — دخول مشروط بتأكيد 🟢';
-    } else if (!isLong && dominancePct >= 72 && srActive.passed && rsiVal > 30) {
-      verdictLabel = 'بيع قوي مؤكد ⛔';
-    } else if (!isLong && dominancePct >= 62 && rsiVal > 28) {
-      verdictLabel = 'ميل هابط — بيع مشروط بتأكيد 🔴';
-    } else {
-      verdictLabel = 'محايد / تذبذب — انتظر اختراق أو كسر واضح ⏳';
-    }
+    const {
+      ema9,
+      ema21,
+      ema50,
+      ema200,
+      emaStructureAr,
+      htfTrend,
+      htfRsi,
+      rsiVal,
+      rsiDiv,
+      macd,
+      bb,
+      atr,
+      atrPct,
+      volRatio,
+      candlePat,
+      support,
+      resistance,
+      fib382,
+      fib500,
+      fib618,
+      rebound,
+      decision: dec,
+      bullPts,
+      bearPts,
+      confluencePct: dominancePct,
+      strictlyConfirmed,
+    } = conf;
+    const isLong = conf.side === 'BUY';
+    const verdictLabel = conf.verdictAr;
 
     const hProfile = resolveEffectiveHorizonProfile(activeHorizon);
     const plan = computeHorizonTradePlan({
@@ -5217,19 +5052,8 @@ BALANCED REALISTIC RULES:
       currentPrice: price,
       bars: closedBars,
       leverage: hProfile.risk.recommendedLeverage,
-      confirmationStatus: dominancePct >= 72 && srActive.passed ? 'CONFIRMED' : 'PRELIMINARY',
+      confirmationStatus: strictlyConfirmed ? 'CONFIRMED' : 'PRELIMINARY',
     });
-
-    // Clear Trend String
-    let emaStructureAr = 'تذبذب / متقاطع';
-    if (ema9 && ema21 && ema50 && ema200) {
-      if (lastClosed.price > ema9 && ema9 > ema21 && ema21 > ema50 && ema50 > ema200) emaStructureAr = 'صاعد مثالي (EMA9>21>50>200) 🟢';
-      else if (lastClosed.price < ema9 && ema9 < ema21 && ema21 < ema50 && ema50 < ema200) emaStructureAr = 'هابط مثالي (EMA9<21<50<200) 🔴';
-      else if (ema9 > ema21 && ema21 > ema50) emaStructureAr = 'صاعد متوسط ↗️';
-      else if (ema9 < ema21 && ema21 < ema50) emaStructureAr = 'هابط متوسط ↘️';
-    } else if (ema9 && ema21) {
-      emaStructureAr = ema9 > ema21 ? 'صاعد قصير المدى ↗️' : 'هابط قصير المدى ↘️';
-    }
 
     const htfAr = htfTrend === 'UP' ? 'صاعد 🟢' : htfTrend === 'DOWN' ? 'هابط 🔴' : 'عرضي 🟡';
     const btcAr = btcTrend === 'UP' ? 'صاعد 🟢' : btcTrend === 'DOWN' ? 'هابط 🔴' : 'عرضي 🟡';
@@ -5241,20 +5065,24 @@ BALANCED REALISTIC RULES:
     const invalidationText = isLong
       ? `إغلاق شمعة ${primaryTf} أسفل $${formatPriceForTg(plan.stopLoss.price)} يلغي سيناريو الصعود.`
       : `إغلاق شمعة ${primaryTf} أعلى $${formatPriceForTg(plan.stopLoss.price)} يلغي سيناريو الهبوط.`;
+    const entryGateLine = strictlyConfirmed
+      ? `✅ مؤهل للدخول الآلي (${dominancePct}% ≥ ${STRICT_MIN_ENTRY_CONFIDENCE}%)`
+      : `⛔ الدخول الآلي محظور حالياً (${conf.blockReasonsAr.slice(0, 2).join(' • ')})`;
 
     const chartCaption =
       `📊 ${displaySym} • فريم ${primaryTf} (${horizonAr})\n` +
       `💵 $${formatPriceForTg(price)} (${changeSign}${change24h.toFixed(2)}%)\n` +
       `🧭 القرار: ${verdictLabel}\n` +
-      `⚖️ التوافق الفني: ${dominancePct}% ${isLong ? 'صاعد' : 'هابط'} | HTF (${htfTf}): ${htfAr}`;
+      `⚖️ التوافق المؤسسي: ${dominancePct}% ${isLong ? 'صاعد' : 'هابط'} | HTF (${htfTf}): ${htfAr}`;
 
     const fullText =
-      `🔬 [تحليل احترافي دقيق — فريم ${primaryTf}] ${displaySym}\n` +
+      `🔬 [تحليل مؤسسي موحّد — فريم ${primaryTf}] ${displaySym}\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
       `💵 السعر الحالي: $${formatPriceForTg(price)} (${changeSign}${change24h.toFixed(2)}% / 24h)\n` +
       `📊 حجم 24س: $${(volume24h / 1_000_000).toFixed(1)}M | الفريم الأكبر (${htfTf}): ${htfAr}${htfRsi ? ` (RSI ${htfRsi.toFixed(0)})` : ''}\n` +
       `🧭 القرار النهائي: ${verdictLabel}\n` +
-      `⚖️ قوة التوافق: ${dominancePct}% (صعود: ${bullPts} / هبوط: ${bearPts})\n\n` +
+      `⚖️ قوة التوافق الموحّدة: ${dominancePct}% (صعود: ${bullPts} / هبوط: ${bearPts})\n` +
+      `${entryGateLine}\n\n` +
       `📈 المتوسطات والاتجاه (${primaryTf}):\n` +
       `• الهيكل: ${emaStructureAr}\n` +
       `• EMA9: $${ema9 ? formatPriceForTg(ema9) : '—'} | EMA21: $${ema21 ? formatPriceForTg(ema21) : '—'}\n` +
@@ -5436,7 +5264,9 @@ BALANCED REALISTIC RULES:
   const buildCurrentStatusReportForTelegram = async (): Promise<string> => {
     const effective = getEffectiveTelegramConfig();
     const activeHz = normalizeTradingHorizon(effective?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+    const activeSpotHz = normalizeTradingHorizon(effective?.spotTradingHorizon || activeHz);
     const tfs = getTimeframesForHorizon(activeHz).join(' / ');
+    const spotTfs = getTimeframesForHorizon(activeSpotHz).join(' / ');
     const wsOk = Boolean(serverMarketWs && serverMarketWs.readyState === WebSocket.OPEN);
     const mergedTfs = getMergedSymbolTimeframes();
 
@@ -5444,8 +5274,9 @@ BALANCED REALISTIC RULES:
       `📊 [الوضع الآن — الرصيد والصفقات]\n` +
       `━━━━━━━━━━━━━━━━━━\n` +
       `• البوت الخلفي 24/7: ${autopilotSession?.enabled ? 'يعمل ✅' : 'متوقف ⏸️'}\n` +
-      `• المدى النشط: ${formatHorizonLabel(activeHz, 'ar')} (${tfs})\n` +
-      `• رادار الفرص: ${effective?.opportunityAlertsEnabled !== false ? 'مفعّل ✅' : 'متوقف ⏸️'} (الحد: >95% / ≥96%)\n` +
+      `• مدى العقود الآجلة (Futures): ${formatHorizonLabel(activeHz, 'ar')} (${tfs})\n` +
+      `• مدى الفوري (Spot): ${formatHorizonLabel(activeSpotHz, 'ar')} (${spotTfs})\n` +
+      `• رادار الفرص: ${effective?.opportunityAlertsEnabled !== false ? 'مفعّل ✅' : 'متوقف ⏸️'} (الحد: ≥95%)\n` +
       `• اتصال السوق الحي: ${wsOk ? 'متصل ✅' : 'إعادة اتصال...'}`;
 
     const formatBinanceErrAr = (err: any): string => {
@@ -5665,8 +5496,11 @@ BALANCED REALISTIC RULES:
     }
 
     if (parsed.kind === 'HELP') {
-      const activeHz = normalizeTradingHorizon(getEffectiveTelegramConfig()?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const effHelp = getEffectiveTelegramConfig();
+      const activeHz = normalizeTradingHorizon(effHelp?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const activeSpotHz = normalizeTradingHorizon(effHelp?.spotTradingHorizon || activeHz);
       const tfs = getTimeframesForHorizon(activeHz).join(' / ');
+      const spotTfs = getTimeframesForHorizon(activeSpotHz).join(' / ');
       const helpText =
         `🤖 أوامر بوت المحترف:\n\n` +
         `• تحليل عملة على أي فريم بدقة عالية:\n` +
@@ -5675,18 +5509,24 @@ BALANCED REALISTIC RULES:
         `  أرسل: اتجاه السوق\n` +
         `• عرض وضع الصفقات والرصيد الحي:\n` +
         `  أرسل: الوضع الان\n` +
-        `• تغيير المدى النشط مباشرة:\n` +
-        `  أرسل: المدى القصير | المدى المتوسط | المدى الطويل\n\n` +
-        `⏳ المدى النشط حالياً: ${formatHorizonLabel(activeHz, 'ar')} (${tfs})`;
+        `• تغيير مدى العقود الآجلة:\n` +
+        `  أرسل: اجل المدى القصير | اجل المدى المتوسط | اجل المدى الطويل\n` +
+        `• تغيير مدى الفوري بشكل مستقل:\n` +
+        `  أرسل: فوري المدى القصير | فوري المدى المتوسط | فوري المدى الطويل\n\n` +
+        `⏳ مدى العقود الآجلة: ${formatHorizonLabel(activeHz, 'ar')} (${tfs})\n` +
+        `⏳ مدى الفوري (Spot): ${formatHorizonLabel(activeSpotHz, 'ar')} (${spotTfs})`;
       await sendTelegramRequestWithRetry(botToken, authorizedChatId, helpText, null);
       return;
     }
 
     if (parsed.kind === 'SET_HORIZON') {
       const nextHz = parsed.horizon;
+      const targetMarket = parsed.target === 'SPOT' ? 'SPOT' : 'FUTURES';
       const allowedTfs = getTimeframesForHorizon(nextHz);
       const nextTf = allowedTfs[0];
       const eff = getEffectiveTelegramConfig();
+      const currentFuturesHz = normalizeTradingHorizon(eff?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM');
+      const currentSpotHz = normalizeTradingHorizon(eff?.spotTradingHorizon || currentFuturesHz);
       serverTelegramConfig = {
         botToken: eff?.botToken || botToken,
         chatId: eff?.chatId || authorizedChatId,
@@ -5694,23 +5534,27 @@ BALANCED REALISTIC RULES:
         whaleMinUsd: eff?.whaleMinUsd ?? 500000,
         whaleCooldownSec: eff?.whaleCooldownSec ?? 300,
         opportunityAlertsEnabled: eff?.opportunityAlertsEnabled !== false,
-        reboundTimeframe: nextTf,
-        reboundMinStrength: eff?.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78,
-        tradingHorizon: nextHz,
+        reboundTimeframe: targetMarket === 'FUTURES' ? nextTf : (eff?.reboundTimeframe || '5m'),
+        reboundMinStrength: Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Number(eff?.reboundMinStrength ?? autopilotSession?.reboundMinStrength) || STRICT_MIN_ENTRY_CONFIDENCE),
+        tradingHorizon: targetMarket === 'FUTURES' ? nextHz : currentFuturesHz,
+        spotTradingHorizon: targetMarket === 'SPOT' ? nextHz : currentSpotHz,
         lang: eff?.lang ?? 'ar',
         updatedAt: Date.now(),
       };
       saveEncryptedTelegramConfig(serverTelegramConfig);
-      if (autopilotSession) {
+      if (targetMarket === 'FUTURES' && autopilotSession) {
         autopilotSession.tradingHorizon = nextHz;
         autopilotSession.reboundTimeframe = nextTf;
         saveEncryptedAutopilotSession(autopilotSession);
       }
-      setTimeout(() => void runServerOpportunityRadarTick(), 1000);
+      if (targetMarket === 'FUTURES') {
+        setTimeout(() => void runServerOpportunityRadarTick(), 1000);
+      }
+      const targetLabelAr = targetMarket === 'SPOT' ? 'الفوري (Spot)' : 'العقود الآجلة (Futures)';
       await sendTelegramRequestWithRetry(
         botToken,
         authorizedChatId,
-        `✅ تم تحديث المدى النشط بنجاح إلى: ${formatHorizonLabel(nextHz, 'ar')}\n⏳ الفريمات المعتمدة: ${allowedTfs.join(' / ')}`,
+        `✅ تم تحديث مدى ${targetLabelAr} بنجاح إلى: ${formatHorizonLabel(nextHz, 'ar')}\n⏳ الفريمات المعتمدة: ${allowedTfs.join(' / ')}`,
         null
       );
       lastTelegramSentAt = Date.now();
@@ -5920,8 +5764,8 @@ BALANCED REALISTIC RULES:
         horizonOverrides: body.horizonOverrides && typeof body.horizonOverrides === 'object' ? body.horizonOverrides : (autopilotSession?.horizonOverrides || {}),
         fullBinanceReboundScan: typeof body.fullBinanceReboundScan === 'boolean' ? body.fullBinanceReboundScan : (autopilotSession?.fullBinanceReboundScan ?? true),
         reboundMinStrength: Number.isFinite(Number(body.reboundMinStrength))
-          ? Math.max(60, Math.min(95, Number(body.reboundMinStrength)))
-          : (autopilotSession?.reboundMinStrength ?? 78),
+          ? Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(body.reboundMinStrength)))
+          : STRICT_MIN_ENTRY_CONFIDENCE,
         reboundTimeframe: (() => {
           const syncedHz = normalizeTradingHorizon(body.tradingHorizon || serverTelegramConfig?.tradingHorizon || autopilotSession?.tradingHorizon);
           const allowedSyncTfs = getTimeframesForHorizon(syncedHz);
@@ -5974,9 +5818,14 @@ BALANCED REALISTIC RULES:
           reboundTimeframe: nextTgAllowedTfs.includes(rawTgTf) ? rawTgTf : nextTgAllowedTfs[0],
           reboundMinStrength:
             Number.isFinite(Number(body.reboundMinStrength))
-              ? Math.max(60, Math.min(95, Number(body.reboundMinStrength)))
-              : (serverTelegramConfig?.reboundMinStrength ?? autopilotSession.reboundMinStrength ?? 78),
+              ? Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(body.reboundMinStrength)))
+              : STRICT_MIN_ENTRY_CONFIDENCE,
           tradingHorizon: nextTgHorizon,
+          spotTradingHorizon: normalizeTradingHorizon(
+            typeof body.spotTradingHorizon === 'string' && body.spotTradingHorizon.trim()
+              ? body.spotTradingHorizon.trim()
+              : (serverTelegramConfig?.spotTradingHorizon || nextTgHorizon)
+          ),
           lang: body.lang === 'en' ? 'en' : (serverTelegramConfig?.lang ?? 'ar'),
           updatedAt: Date.now(),
         };
@@ -6078,12 +5927,17 @@ BALANCED REALISTIC RULES:
             : (currentEffective?.reboundTimeframe ?? autopilotSession?.reboundTimeframe ?? '5m'),
         reboundMinStrength:
           Number.isFinite(Number(body.reboundMinStrength))
-            ? Math.max(68, Math.min(95, Number(body.reboundMinStrength)))
-            : (currentEffective?.reboundMinStrength ?? autopilotSession?.reboundMinStrength ?? 78),
+            ? Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Math.min(99, Number(body.reboundMinStrength)))
+            : STRICT_MIN_ENTRY_CONFIDENCE,
         tradingHorizon: normalizeTradingHorizon(
           typeof body.tradingHorizon === 'string' && body.tradingHorizon.trim()
             ? body.tradingHorizon.trim()
             : (currentEffective?.tradingHorizon ?? autopilotSession?.tradingHorizon ?? 'SHORT_TERM')
+        ),
+        spotTradingHorizon: normalizeTradingHorizon(
+          typeof body.spotTradingHorizon === 'string' && body.spotTradingHorizon.trim()
+            ? body.spotTradingHorizon.trim()
+            : (currentEffective?.spotTradingHorizon ?? currentEffective?.tradingHorizon ?? autopilotSession?.tradingHorizon ?? 'SHORT_TERM')
         ),
         lang: body.lang === 'en' ? 'en' : (body.lang === 'ar' ? 'ar' : (currentEffective?.lang ?? 'ar')),
         updatedAt: Date.now(),
@@ -6113,6 +5967,8 @@ BALANCED REALISTIC RULES:
         telegramSource: 'file',
         whaleAlertsEnabled: Boolean(serverTelegramConfig.whaleAlertsEnabled),
         opportunityAlertsEnabled: serverTelegramConfig.opportunityAlertsEnabled !== false,
+        tradingHorizon: serverTelegramConfig.tradingHorizon,
+        spotTradingHorizon: serverTelegramConfig.spotTradingHorizon,
         lastOpportunityAlertAt,
         lastOpportunitySymbol,
         lastTelegramSentAt,
@@ -6138,6 +5994,8 @@ BALANCED REALISTIC RULES:
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
       tradingHorizon: normalizeTradingHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       opportunityTimeframes: getTimeframesForHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      spotTradingHorizon: normalizeTradingHorizon(effectiveTg?.spotTradingHorizon || effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      spotOpportunityTimeframes: getTimeframesForHorizon(effectiveTg?.spotTradingHorizon || effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
       lastOpportunityRadarTickAt,
@@ -6237,9 +6095,11 @@ BALANCED REALISTIC RULES:
       telegramCommandBotActive: telegramPollerActive,
       whaleAlertsEnabled: Boolean(effectiveTg?.whaleAlertsEnabled),
       opportunityAlertsEnabled: Boolean(effectiveTg && effectiveTg.opportunityAlertsEnabled !== false),
-      opportunityAlertMinStrength: 96,
+      opportunityAlertMinStrength: STRICT_MIN_ENTRY_CONFIDENCE,
       tradingHorizon: normalizeTradingHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       opportunityTimeframes: getTimeframesForHorizon(effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      spotTradingHorizon: normalizeTradingHorizon(effectiveTg?.spotTradingHorizon || effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
+      spotOpportunityTimeframes: getTimeframesForHorizon(effectiveTg?.spotTradingHorizon || effectiveTg?.tradingHorizon || autopilotSession?.tradingHorizon || 'SHORT_TERM'),
       lastOpportunityAlertAt,
       lastOpportunitySymbol,
       lastOpportunityRadarTickAt,
@@ -6677,7 +6537,7 @@ BALANCED REALISTIC RULES:
       );
       const {
         timeframe,
-        minStrength = 75,
+        minStrength = STRICT_MIN_ENTRY_CONFIDENCE,
         horizon,
         sideBias = 'NEUTRAL',
         excludeSymbols = [],
@@ -6693,7 +6553,7 @@ BALANCED REALISTIC RULES:
 
       const result = await scanAllBinanceForBestRebound({
         timeframe: snappedTf,
-        minStrength: Number(minStrength) || 75,
+        minStrength: Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Number(minStrength) || STRICT_MIN_ENTRY_CONFIDENCE),
         horizon: resolvedHz,
         sideBias: sideBias === 'LONG' || sideBias === 'SHORT' ? sideBias : 'NEUTRAL',
         excludeSymbols: Array.isArray(excludeSymbols) ? excludeSymbols.map(String) : [],
@@ -6722,7 +6582,7 @@ BALANCED REALISTIC RULES:
 
       const result = await scanAllBinanceForBestRebound({
         timeframe: snappedTf,
-        minStrength: Number(req.query.minStrength) || 75,
+        minStrength: Math.max(STRICT_MIN_ENTRY_CONFIDENCE, Number(req.query.minStrength) || STRICT_MIN_ENTRY_CONFIDENCE),
         horizon: resolvedHz,
         sideBias: req.query.sideBias === 'LONG' || req.query.sideBias === 'SHORT' ? req.query.sideBias : 'NEUTRAL',
         leverage: Number(req.query.leverage) || 8,
@@ -9806,8 +9666,7 @@ Communication Guidelines:
 
       const skipAdvisor =
         isExitOrder ||
-        advisorAlreadyChecked === true ||
-        (!isFutures && String(source || '') === 'SPOT_AUTO_BOT');
+        advisorAlreadyChecked === true;
 
       if (!skipAdvisor) {
         const advisorVerdict = await evaluateTradeWithSmartAdvisor({
@@ -9822,6 +9681,7 @@ Communication Guidelines:
           positionSide: upperPosSide,
           tradingHorizon: typeof tradingHorizon === 'string' ? tradingHorizon : undefined,
           reboundTimeframe: typeof reboundTimeframe === 'string' ? reboundTimeframe : undefined,
+          minReboundStrength: STRICT_MIN_ENTRY_CONFIDENCE,
         });
         if (!advisorVerdict.approved) {
           res.status(422).json({

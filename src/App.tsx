@@ -572,6 +572,15 @@ export default function App() {
   }, [whaleTradingEnabled, manualWatchlistScannerEnabled]);
 
   const [tradingHorizon, setTradingHorizon] = useState<TradingHorizon>(() => loadStoredTradingHorizon());
+  const [spotTradingHorizon, setSpotTradingHorizon] = useState<TradingHorizon>(() => {
+    try {
+      const saved = localStorage.getItem("almoharif_spot_trading_horizon_v1");
+      if (saved) return normalizeTradingHorizon(saved);
+    } catch {
+      // ignore
+    }
+    return loadStoredTradingHorizon();
+  });
   const [horizonOverrides, setHorizonOverrides] = useState<HorizonOverridesMap>(() => loadStoredHorizonOverrides());
 
   useEffect(() => {
@@ -579,6 +588,16 @@ export default function App() {
       saveStoredTradingHorizon(tradingHorizon);
     }
   }, [tradingHorizon]);
+
+  useEffect(() => {
+    if (!supportTargetUserIdRef.current) {
+      try {
+        localStorage.setItem("almoharif_spot_trading_horizon_v1", spotTradingHorizon);
+      } catch {
+        // ignore
+      }
+    }
+  }, [spotTradingHorizon]);
 
   useEffect(() => {
     if (!supportTargetUserIdRef.current) {
@@ -665,7 +684,7 @@ export default function App() {
   });
   const [reboundAutoEnterMinStrength, setReboundAutoEnterMinStrength] = useState<number>(() => {
     const saved = Number(localStorage.getItem("almoharif_rebound_min_strength"));
-    return Number.isFinite(saved) && saved >= 68 && saved <= 95 ? saved : 78;
+    return Number.isFinite(saved) && saved >= 95 && saved <= 99 ? saved : 95;
   });
   const [lastFullScanStats, setLastFullScanStats] = useState<{ scannedTotal: number; deepScanned: number; btcTrend: string; at: number } | null>(null);
   const [fullScanLoading, setFullScanLoading] = useState<boolean>(false);
@@ -1600,6 +1619,7 @@ export default function App() {
   const langRef = useRef<"ar" | "en">(lang);
   const reboundRadarTimeframeRef = useRef(reboundRadarTimeframe);
   const tradingHorizonRef = useRef<TradingHorizon>(tradingHorizon);
+  const spotTradingHorizonRef = useRef<TradingHorizon>(spotTradingHorizon);
   const [protectionSettings, setProtectionSettings] = useState<ProtectionSettings>(() => loadProtectionSettings());
   const protectionSettingsRef = useRef<ProtectionSettings>(protectionSettings);
   const lastWhaleTelegramMapRef = useRef<Record<string, number>>({});
@@ -1688,6 +1708,7 @@ export default function App() {
   langRef.current = lang;
   reboundRadarTimeframeRef.current = reboundRadarTimeframe;
   tradingHorizonRef.current = tradingHorizon;
+  spotTradingHorizonRef.current = spotTradingHorizon;
 
   const normalizePairSym = (sym: string) =>
     sym
@@ -6394,8 +6415,7 @@ export default function App() {
             ? "QUICK_BUY"
             : "MANUAL";
 
-      const isSpotAutoBotBuy = !newOrder.isFutures && newOrder.originType === "BOT" && newOrder.side === "BUY";
-      if (!isSpotAutoBotBuy) {
+      if (!newOrder.isClosing && !newOrder.reduceOnly) {
         const advisorVerdict = await consultSmartTradeAdvisor({
           symbol: newOrder.symbol,
           side: newOrder.side,
@@ -6406,9 +6426,17 @@ export default function App() {
           useTestnet: apiConnection.useTestnet === true,
           reduceOnly: !!newOrder.reduceOnly,
           isClosing: !!newOrder.isClosing,
-          tradingHorizon: tradingHorizonRef.current,
-          reboundTimeframe: reboundRadarTimeframeRef.current,
-          minReboundStrength: newOrder.originType === "BOT" ? reboundAutoEnterMinStrengthRef.current : undefined,
+          tradingHorizon: newOrder.isFutures
+            ? (newOrder.entryHorizon || tradingHorizonRef.current)
+            : (newOrder.entryHorizon || spotTradingHorizonRef.current),
+          reboundTimeframe: newOrder.entryTimeframe || (
+            newOrder.isFutures
+              ? reboundRadarTimeframeRef.current
+              : (spotTradingHorizonRef.current === "LONG_TERM" ? "1d" : spotTradingHorizonRef.current === "MEDIUM_TERM" ? "1h" : "5m")
+          ),
+          minReboundStrength: newOrder.originType === "BOT"
+            ? Math.max(95, reboundAutoEnterMinStrengthRef.current || 95)
+            : undefined,
         });
 
         if (!advisorVerdict.approved) {
@@ -6602,8 +6630,14 @@ export default function App() {
                     autoClampFree: newOrder.side === "SELL",
                     source: newOrder.originType === "BOT" ? "SPOT_AUTO_BOT" : sourceLabel,
                     advisorAlreadyChecked: !isExitOrder,
-                    tradingHorizon: newOrder.entryHorizon || tradingHorizonRef.current,
-                    reboundTimeframe: newOrder.entryTimeframe || reboundRadarTimeframeRef.current,
+                    tradingHorizon: newOrder.entryHorizon || spotTradingHorizonRef.current,
+                    reboundTimeframe:
+                      newOrder.entryTimeframe ||
+                      (spotTradingHorizonRef.current === "LONG_TERM"
+                        ? "1d"
+                        : spotTradingHorizonRef.current === "MEDIUM_TERM"
+                          ? "1h"
+                          : "5m"),
                   }
             ),
           });
@@ -7847,10 +7881,10 @@ export default function App() {
 
         let suggestedSide: "BUY" | "SELL" | null = null;
         const rbManual = detectFirstCandleRebound(fullInputs);
-        const minReqStr = Math.max(68, Math.min(95, Number(reboundAutoEnterMinStrengthRef.current) || 78));
+        const minReqStr = Math.max(95, Math.min(99, Number(reboundAutoEnterMinStrengthRef.current) || 95));
         if (
           decision.action !== "HOLD" &&
-          decision.score >= 82 &&
+          decision.score >= 85 &&
           rbManual.isStrongConfirmed &&
           !rbManual.isFakeoutWarning &&
           rbManual.strengthPct >= minReqStr &&
@@ -7997,7 +8031,7 @@ export default function App() {
       LONG_TERM: ["6h", "1d", "1w", "1M"],
     };
     const scanTfs = horizonTfsMap[activeHorizon] || horizonTfsMap.SHORT_TERM;
-    const minStr = reboundAutoEnterMinStrengthRef.current;
+    const minStr = Math.max(95, Math.min(99, Number(reboundAutoEnterMinStrengthRef.current) || 95));
     const openSymbols = [
       ...futuresPositionsRef.current.map((p) => p.symbol).filter(Boolean),
       ...ordersRef.current.filter((o) => !o.isClosing && !o.reduceOnly && !o.isClosedScalped).map((o) => o.symbol),
@@ -8415,12 +8449,12 @@ export default function App() {
         };
 
         const rbCheck = detectFirstCandleRebound(inputs);
-        const minRadarStr = Math.max(68, Math.min(95, Number(reboundAutoEnterMinStrengthRef.current) || 78));
+        const minRadarStr = Math.max(95, Math.min(99, Number(reboundAutoEnterMinStrengthRef.current) || 95));
         if (!rbCheck.isStrongConfirmed || rbCheck.isFakeoutWarning || rbCheck.strengthPct < minRadarStr) continue;
 
         const decision = evaluateTradeDecision(inputs);
 
-        if (decision.score < 78 || decision.action === 'HOLD' || rbCheck.signal !== decision.action) continue;
+        if (decision.score < 85 || decision.action === 'HOLD' || rbCheck.signal !== decision.action) continue;
         
         const nowMs = Date.now();
         const lastFail = failedCoinsCooldownRef.current[coin.symbol] || 0;
@@ -8932,8 +8966,9 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
           whaleCooldownSec: protectionSettings.telegramWhaleCooldownSec || 300,
           opportunityAlertsEnabled: true,
           reboundTimeframe: syncedTf,
-          reboundMinStrength: reboundAutoEnterMinStrength || 78,
+          reboundMinStrength: Math.max(95, reboundAutoEnterMinStrength || 95),
           tradingHorizon: tradingHorizon || "SHORT_TERM",
+          spotTradingHorizon: spotTradingHorizon || tradingHorizon || "SHORT_TERM",
           lang: lang === "en" ? "en" : "ar",
         }),
       })
@@ -8972,6 +9007,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     reboundRadarTimeframe,
     reboundAutoEnterMinStrength,
     tradingHorizon,
+    spotTradingHorizon,
     lang,
   ]);
 
@@ -9896,15 +9932,35 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
           activeTab === "futures" ||
           activeTab === "ai") && (
           <div className="mb-4">
-            <TradingHorizonControl
-              lang={lang}
-              horizon={tradingHorizon}
-              onChangeHorizon={setTradingHorizon}
-              overrides={horizonOverrides}
-              onChangeOverrides={setHorizonOverrides}
-              activePair={activePair}
-              variant="compact"
-            />
+            {activeTab === "spot" ? (
+              <TradingHorizonControl
+                lang={lang}
+                horizon={spotTradingHorizon}
+                onChangeHorizon={setSpotTradingHorizon}
+                overrides={horizonOverrides}
+                onChangeOverrides={setHorizonOverrides}
+                activePair={activePair}
+                variant="compact"
+                scopeLabelAr="مدى الفوري (Spot):"
+                scopeLabelEn="Spot Horizon:"
+                companionBadgeAr={`العقود الآجلة: ${HORIZON_PROFILES[tradingHorizon].shortLabelAr}`}
+                companionBadgeEn={`Futures: ${HORIZON_PROFILES[tradingHorizon].shortLabelEn}`}
+              />
+            ) : (
+              <TradingHorizonControl
+                lang={lang}
+                horizon={tradingHorizon}
+                onChangeHorizon={setTradingHorizon}
+                overrides={horizonOverrides}
+                onChangeOverrides={setHorizonOverrides}
+                activePair={activePair}
+                variant="compact"
+                scopeLabelAr="مدى العقود الآجلة (Futures):"
+                scopeLabelEn="Futures Horizon:"
+                companionBadgeAr={`الفوري: ${HORIZON_PROFILES[spotTradingHorizon].shortLabelAr}`}
+                companionBadgeEn={`Spot: ${HORIZON_PROFILES[spotTradingHorizon].shortLabelEn}`}
+              />
+            )}
           </div>
         )}
 
@@ -10043,13 +10099,12 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                     value={reboundAutoEnterMinStrength}
                     onChange={(e) => setReboundAutoEnterMinStrength(Number(e.target.value))}
                     className="bg-slate-900 border border-slate-700 text-emerald-300 text-xs rounded-lg px-2 py-1.5 outline-none font-mono font-bold cursor-pointer hover:border-slate-600 transition"
-                    title={lang === "ar" ? "الحد الأدنى لنسبة قوة الارتداد المؤكد للدخول التلقائي (حتى 98%)" : "Minimum confirmed rebound strength % for auto-entry (up to 98%)"}
+                    title={lang === "ar" ? "الحد الأدنى لنسبة التأكيد المؤسسي الموحّد للدخول التلقائي (95%–99%)" : "Minimum unified institutional confirmation % for auto-entry (95%–99%)"}
                   >
-                    <option value={72}>≥72%</option>
-                    <option value={75}>≥75%</option>
-                    <option value={78}>≥78%</option>
-                    <option value={82}>≥82%</option>
-                    <option value={88}>≥88%</option>
+                    <option value={95}>≥95%</option>
+                    <option value={96}>≥96%</option>
+                    <option value={97}>≥97%</option>
+                    <option value={98}>≥98%</option>
                   </select>
                   <select
                     value={reboundRadarTimeframe}
@@ -10256,7 +10311,7 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wider">{lang === "ar" ? "شرط الدخول التلقائي:" : "AUTO-ENTRY GATE:"}</span>
                   <span className={`text-xs font-bold font-mono ${quickScalpScannerEnabled ? "text-emerald-400" : "text-slate-500"}`}>
                     {quickScalpScannerEnabled
-                      ? (lang === "ar" ? `🟢 مؤكد ${reboundAutoEnterMinStrength}%–98%` : `🟢 Confirmed ${reboundAutoEnterMinStrength}%–98%`)
+                      ? (lang === "ar" ? `🟢 مؤكد ${Math.max(95, reboundAutoEnterMinStrength)}%–99%` : `🟢 Confirmed ${Math.max(95, reboundAutoEnterMinStrength)}%–99%`)
                       : (lang === "ar" ? "💤 خامل" : "💤 SLEEPING")}
                   </span>
                 </div>
@@ -11075,6 +11130,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   onTriggerToast={handleTriggerToast}
                   onSelectPair={handleSelectPairBySymbol}
                   tradingHorizon={tradingHorizon}
+                  spotTradingHorizon={spotTradingHorizon}
+                  onChangeSpotHorizon={setSpotTradingHorizon}
                   reboundTimeframe={reboundRadarTimeframe}
                 />
               )}

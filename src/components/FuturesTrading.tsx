@@ -3125,9 +3125,9 @@ export default function FuturesTrading({
               const storedMinStr = (() => {
                 try {
                   const v = Number(localStorage.getItem("almoharif_rebound_min_strength"));
-                  return Number.isFinite(v) && v >= 68 && v <= 95 ? v : 78;
+                  return Number.isFinite(v) && v >= 95 && v <= 99 ? v : 95;
                 } catch {
-                  return 78;
+                  return 95;
                 }
               })();
               const reboundOk =
@@ -3156,7 +3156,7 @@ export default function FuturesTrading({
                 if (!srOk) continue;
 
                 if (algoExecutionMode === "SMART_AUTO") {
-                  if (dec.score < 80) continue;
+                  if (dec.score < 85) continue;
                   if (dec.action === "BUY" && derivedRsi > 59) continue;
                   if (dec.action === "SELL" && derivedRsi < 41) continue;
                 }

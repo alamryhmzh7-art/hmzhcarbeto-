@@ -3211,7 +3211,7 @@ export async function handleNativeApiRequest(
       const nativeTriad = getHorizonTriad(horizonId);
       const rawNativeTf = String(body.timeframe || urlObj.searchParams.get('timeframe') || allowedNativeTfs[0]);
       const timeframe = allowedNativeTfs.includes(rawNativeTf) ? rawNativeTf : allowedNativeTfs[0];
-      const minStrength = Math.max(68, Math.min(98, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 75)));
+      const minStrength = Math.max(95, Math.min(99, Number(body.minStrength || urlObj.searchParams.get('minStrength') || 95)));
       const hProfile = resolveEffectiveHorizonProfile(horizonId);
       const normExSym = (s: string) =>
         String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/^1000(?=(PEPE|SHIB|FLOKI|LUNC|XEC|BONK|RATS|SATS)USDT$)/, '');
