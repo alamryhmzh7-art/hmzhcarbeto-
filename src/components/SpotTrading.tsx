@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Bot, Hand } from 'lucide-react';
 import ManualTrading from './ManualTrading';
-import SpotAutoTrader from './SpotAutoTrader';
+import SpotAutoTrader, { SpotAutoActionRef, SpotAutoPosition } from './SpotAutoTrader';
 import { ApiConnection, MarketPair, TradeOrder, UserPortfolio } from '../types';
+import type { TradingHorizon } from '../engine';
 
 interface SpotTradingProps {
   lang: 'ar' | 'en';
@@ -18,6 +19,8 @@ interface SpotTradingProps {
   apiConnection?: ApiConnection;
   onTriggerToast?: (toast: any) => void;
   onSelectPair?: (symbol: string, fallbackPrice?: number) => void;
+  tradingHorizon?: TradingHorizon;
+  reboundTimeframe?: string;
 }
 
 const SPOT_VIEW_KEY = 'almoharif_spot_subtab';
@@ -35,6 +38,8 @@ export default function SpotTrading(props: SpotTradingProps) {
   });
   const [autoActive, setAutoActive] = useState(false);
   const [autoPosCount, setAutoPosCount] = useState(0);
+  const [managedPositions, setManagedPositions] = useState<SpotAutoPosition[]>([]);
+  const spotAutoActionRef = useRef<SpotAutoActionRef | null>(null);
 
   useEffect(() => {
     try {
@@ -50,6 +55,24 @@ export default function SpotTrading(props: SpotTradingProps) {
 
   const handleAutoPosCountChange = useCallback((count: number) => {
     setAutoPosCount(count);
+  }, []);
+
+  const handlePositionsSync = useCallback((list: SpotAutoPosition[]) => {
+    setManagedPositions(list);
+  }, []);
+
+  const handleSellManagedPosition = useCallback(async (id: string) => {
+    await spotAutoActionRef.current?.sellPositionById(id);
+  }, []);
+
+  const handleAdoptManualHolding = useCallback((holding: {
+    symbol: string;
+    baseAsset: string;
+    qty: number;
+    entryPrice: number;
+    openedAt?: number | null;
+  }) => {
+    spotAutoActionRef.current?.adoptHolding(holding);
   }, []);
 
   return (
@@ -91,10 +114,15 @@ export default function SpotTrading(props: SpotTradingProps) {
         >
           <Hand className="w-4 h-4" />
           <span>{props.lang === 'ar' ? 'تداول يدوي 🎯' : 'Manual Spot 🎯'}</span>
+          {autoPosCount > 0 && (
+            <span className="text-[10px] font-mono bg-slate-950/60 text-emerald-300 border border-emerald-500/40 px-1.5 py-0.2 rounded-full">
+              {autoPosCount}
+            </span>
+          )}
         </button>
       </div>
 
-      {/* Keep SpotAutoTrader mounted even when hidden so auto-trading stays live across tabs */}
+      {/* Keep SpotAutoTrader mounted even when hidden so auto-buy & smart peak auto-sell stay live across tabs */}
       <div className={subTab === 'auto' ? 'block' : 'hidden'}>
         <SpotAutoTrader
           lang={props.lang}
@@ -108,6 +136,11 @@ export default function SpotTrading(props: SpotTradingProps) {
           onSelectPair={props.onSelectPair}
           onActiveChange={handleAutoActiveChange}
           onPositionsCountChange={handleAutoPosCountChange}
+          onPositionsSync={handlePositionsSync}
+          orders={props.orders}
+          tradingHorizon={props.tradingHorizon}
+          reboundTimeframe={props.reboundTimeframe}
+          actionRef={spotAutoActionRef}
         />
       </div>
 
@@ -121,6 +154,9 @@ export default function SpotTrading(props: SpotTradingProps) {
           portfolio={props.portfolio}
           isLiveTrading={props.isLiveTrading}
           onResetDemoBalance={props.onResetDemoBalance}
+          managedSpotPositions={managedPositions}
+          onSellManagedSpotPosition={handleSellManagedPosition}
+          onAdoptManualSpotHolding={handleAdoptManualHolding}
         />
       </div>
     </div>

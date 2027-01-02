@@ -2738,15 +2738,12 @@ export default function FuturesTrading({
               const hasDonePartialTp = pos.partialTpExecuted === true;
               const isPartialTpTriggered = !hasDonePartialTp && uPnl >= tp1Trigger;
 
-              // Fetch real horizon-matched OHLCV bars ONLY when position is near/inside an exit zone (90s cache)
+              // Fetch real horizon-matched OHLCV bars (90s cache) for every open position so we detect
+              // rebound completion & direction reversals even before reaching TP/SL
               const posTfForExit = pos.entryTimeframe || posProfile.timeframes.primary;
-              const inExitZone =
-                uPnl <= -softSlMag ||
-                (peakPnl >= hRisk.breakevenTriggerRoe && uPnl <= hRisk.breakevenLockRoe) ||
-                (peakPnl >= hRisk.trailingTriggerRoe && uPnl <= peakPnl - hRisk.trailingCallbackRoe);
               let posBarsSource: { open?: number; high?: number; low?: number; price: number; volume?: number }[] =
                 posHorizonId === "SHORT_TERM" ? (priceHistory15m[pos.symbol] || []) : [];
-              if (inExitZone) {
+              {
                 const cacheKey = `${pos.symbol}__${posTfForExit}`;
                 const cachedExitBars = exitBarsCacheRef.current[cacheKey];
                 if (cachedExitBars && Date.now() - cachedExitBars.fetchedAt < 90_000) {
@@ -2998,8 +2995,8 @@ export default function FuturesTrading({
                       botId: pos.botId,
                       originType: "BOT",
                       isLive: false,
-                      aiReasonAr: `إغلاق آلي تجريبي (${isTrailingStopTriggered ? "وقف متحرك" : isBreakevenExit ? "نقطة دخول" : isTP ? "جني ربح" : "وقف خسارة"}) — الصافي: ${signedFullNet} USDT`,
-                      aiReasonEn: `Demo Autopilot Close (${isTrailingStopTriggered ? "Trailing SL" : isBreakevenExit ? "Breakeven" : isTP ? "Take Profit" : "Stop Loss"}) — Net: ${signedFullNet} USDT`,
+                      aiReasonAr: `إغلاق آلي تجريبي (${smartExit.reasonAr || (isTrailingStopTriggered ? "وقف متحرك" : isBreakevenExit ? "نقطة دخول" : isTP ? "جني ربح" : "وقف خسارة")}) — الصافي: ${signedFullNet} USDT`,
+                      aiReasonEn: `Demo Autopilot Close (${smartExit.reasonEn || (isTrailingStopTriggered ? "Trailing SL" : isBreakevenExit ? "Breakeven" : isTP ? "Take Profit" : "Stop Loss")}) — Net: ${signedFullNet} USDT`,
                     });
                   }
                   nativeApiFetch('/api/bot/record-trade', {

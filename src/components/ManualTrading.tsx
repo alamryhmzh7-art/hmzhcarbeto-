@@ -17,6 +17,8 @@ import { emitSettingsDirty } from '../utils/cloudSyncBus';
 import { formatOpenDuration, formatTradeDateTime, parseTradeTimestamp, useNowTick } from '../utils/tradeTime';
 import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
+import type { SpotAutoPosition } from './SpotAutoTrader';
+
 interface ManualTradingProps {
   lang: 'ar' | 'en';
   activePair: MarketPair;
@@ -26,6 +28,15 @@ interface ManualTradingProps {
   portfolio: { usdt: number; btc: number; [key: string]: any };
   isLiveTrading?: boolean;
   onResetDemoBalance?: () => void;
+  managedSpotPositions?: SpotAutoPosition[];
+  onSellManagedSpotPosition?: (id: string) => Promise<void> | void;
+  onAdoptManualSpotHolding?: (holding: {
+    symbol: string;
+    baseAsset: string;
+    qty: number;
+    entryPrice: number;
+    openedAt?: number | null;
+  }) => void;
 }
 
 export default function ManualTrading({
@@ -37,6 +48,9 @@ export default function ManualTrading({
   portfolio,
   isLiveTrading = false,
   onResetDemoBalance,
+  managedSpotPositions = [],
+  onSellManagedSpotPosition,
+  onAdoptManualSpotHolding,
 }: ManualTradingProps) {
   const d = ARABIC_DICT;
   const baseKey = String(activePair.baseAsset || '').toLowerCase();
@@ -375,7 +389,7 @@ export default function ManualTrading({
     return items.sort((a, b) => b.marketValue - a.marketValue);
   }, [portfolio, pairs, activePair, orders]);
 
-  const nowMs = useNowTick(1000, liveSpotHoldings.length > 0);
+  const nowMs = useNowTick(1000, liveSpotHoldings.length > 0 || managedSpotPositions.length > 0);
 
   // Sync price if market order is selected or when pair switches
   // Optimized to only execute on mode change or pair swap, preventing infinite WebSocket update depth crashes
@@ -1381,96 +1395,216 @@ export default function ManualTrading({
 
     </div>
 
-      {/* LIVE SPOT HOLDINGS & FLOATING PNL */}
+      {/* LIVE SPOT HOLDINGS, MANAGED AUTO-TRADES & FLOATING PNL */}
       <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 shadow-lg space-y-4" dir={lang === 'ar' ? 'rtl' : 'ltr'} id="spot-live-holdings-panel">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-850 pb-3">
           <div className="flex items-center gap-2">
             <Wallet className="w-4 h-4 text-emerald-400" />
             <h3 className="text-xs sm:text-sm font-bold text-slate-100">
-              {lang === 'ar' ? 'العملات المملوكة في المحفظة الفورية (حركة السعر والربح المباشر)' : 'Live Spot Holdings & Floating PnL'}
+              {lang === 'ar' ? 'صفقات الفوري المفتوحة والعملات المملوكة (مراقبة الارتداد والبيع التلقائي)' : 'Open Spot Trades & Live Holdings'}
             </h3>
+            {managedSpotPositions.length > 0 && (
+              <span className="text-[10px] font-mono font-bold bg-emerald-950/70 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-full">
+                {managedSpotPositions.length} {lang === 'ar' ? 'تلقائي' : 'auto'}
+              </span>
+            )}
           </div>
           <span className="text-[10px] font-mono text-slate-400">
             {lang === 'ar' ? 'القيمة الإجمالية للعملات:' : 'Total Coin Value:'}{' '}
             <strong className="text-emerald-400">
-              ${liveSpotHoldings.reduce((s, h) => s + h.marketValue, 0).toFixed(2)} USDT
+              ${(
+                liveSpotHoldings.reduce((s, h) => s + h.marketValue, 0) +
+                managedSpotPositions
+                  .filter((mp) => !liveSpotHoldings.some((h) => h.symbol === mp.symbol))
+                  .reduce((s, mp) => {
+                    const lp = pairs.find((p) => p.symbol === mp.symbol)?.currentPrice || mp.entryPrice;
+                    return s + lp * mp.qty;
+                  }, 0)
+              ).toFixed(2)} USDT
             </strong>
           </span>
         </div>
 
-        {liveSpotHoldings.length === 0 ? (
-          <div className="py-6 text-center text-xs text-slate-500">
-            {lang === 'ar'
-              ? 'لا توجد عملات مشتراة حالياً في المحفظة الفورية. قم بشراء عملة من النموذج أعلاه لتظهر هنا وتتحرك مع سعر السوق مباشرة.'
-              : 'No Spot coin holdings yet. Buy any pair above to track its live value and PnL here.'}
-          </div>
-        ) : (
+        {/* Active Bot-Managed Spot Trades (Buy Low → Wait for Rise → Auto-Sell Before Drop) */}
+        {managedSpotPositions.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {liveSpotHoldings.map((h) => {
-              const isPos = h.floatingPnl >= 0;
+            {managedSpotPositions.map((mp) => {
+              const livePrice = pairs.find((p) => p.symbol === mp.symbol)?.currentPrice || mp.entryPrice;
+              const marketValue = livePrice * mp.qty;
+              const gross = (livePrice - mp.entryPrice) * mp.qty;
+              const fees = (mp.entryPrice * mp.qty + livePrice * mp.qty) * 0.001;
+              const floatingPnl = gross - fees;
+              const floatingPct = mp.investedUsdt > 0 ? (floatingPnl / mp.investedUsdt) * 100 : 0;
+              const isPos = floatingPnl >= 0;
+              const peakPrice = mp.peakPrice > mp.entryPrice ? mp.peakPrice : Math.max(mp.entryPrice, livePrice);
+              const peakGainPct = mp.entryPrice > 0 ? ((peakPrice - mp.entryPrice) / mp.entryPrice) * 100 : 0;
+              const tpPrice = mp.entryPrice * (1 + mp.takeProfitPct / 100);
+              const slPrice = mp.breakevenLocked
+                ? mp.entryPrice * 1.0035
+                : mp.entryPrice * (1 - mp.stopLossPct / 100);
+
               return (
                 <div
-                  key={h.asset}
+                  key={mp.id}
                   className={`p-3.5 rounded-xl border space-y-2 transition ${
-                    isPos ? 'bg-emerald-950/15 border-emerald-500/25' : 'bg-rose-950/15 border-rose-500/25'
+                    isPos ? 'bg-emerald-950/20 border-emerald-500/35' : 'bg-rose-950/15 border-rose-500/30'
                   }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
-                      <span className="font-black text-sm text-slate-100">{h.symbol}</span>
-                      <span className="block text-[10px] font-mono text-slate-400">
-                        {h.qty.toFixed(h.asset === 'BTC' ? 6 : 4)} {h.asset}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-black text-sm text-slate-100">{mp.symbol}</span>
+                        {mp.entryTimeframe && (
+                          <span className="text-[9px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-500/40">
+                            {lang === 'ar' ? `فريم ${mp.entryTimeframe}` : mp.entryTimeframe}
+                          </span>
+                        )}
+                        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-500/30">
+                          {mp.trailingActive
+                            ? lang === 'ar' ? '🚀 يبيع قبل الهبوط' : '🚀 Peak-Sell'
+                            : mp.breakevenLocked
+                              ? lang === 'ar' ? '🛡️ ربح مؤمّن' : '🛡️ Locked'
+                              : lang === 'ar' ? '⏳ ينتظر الصعود' : '⏳ Waiting Rise'}
+                        </span>
+                      </div>
+                      <span className="block text-[10px] font-mono text-slate-400 mt-0.5">
+                        {mp.qty.toFixed(mp.baseAsset === 'BTC' ? 6 : 4)} {mp.baseAsset}
                       </span>
                     </div>
-                    <div className="text-left font-mono">
-                      <span className="block text-xs font-black text-slate-100">
-                        ${h.marketValue.toFixed(2)}
-                      </span>
+                    <div className="text-left font-mono shrink-0">
+                      <span className="block text-xs font-black text-slate-100">${marketValue.toFixed(2)}</span>
                       <span className={`text-[10px] font-bold ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {isPos ? '+' : ''}${h.floatingPnl.toFixed(2)} ({isPos ? '+' : ''}{h.floatingPct.toFixed(2)}%)
+                        {isPos ? '+' : ''}${floatingPnl.toFixed(2)} ({isPos ? '+' : ''}{floatingPct.toFixed(2)}%)
                       </span>
                     </div>
                   </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 border-t border-slate-800/70 pt-2">
-                    <span>
-                      {lang === 'ar' ? 'متوسط الشراء:' : 'Avg Entry:'} ${h.avgEntry.toLocaleString(undefined, { maximumFractionDigits: 4 })}
-                    </span>
-                    <span>
-                      {lang === 'ar' ? 'الحالي:' : 'Live:'} ${h.livePrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[10px] font-mono text-slate-400 border-t border-slate-800/70 pt-2">
+                    <span>{lang === 'ar' ? 'الشراء:' : 'Buy:'} ${mp.entryPrice.toLocaleString(undefined, { maximumFractionDigits: 6 })}</span>
+                    <span>{lang === 'ar' ? 'الآن:' : 'Now:'} ${livePrice.toLocaleString(undefined, { maximumFractionDigits: 6 })}</span>
+                    <span className="text-sky-300">{lang === 'ar' ? 'القمة:' : 'Peak:'} +{peakGainPct.toFixed(2)}%</span>
+                    <span className="text-emerald-400">TP: ${tpPrice.toLocaleString(undefined, { maximumFractionDigits: 6 })}</span>
+                    <span className="text-rose-400">SL: ${slPrice.toLocaleString(undefined, { maximumFractionDigits: 6 })}</span>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-1.5 text-[9.5px] font-mono pt-1 border-t border-slate-800/50">
                     <span className="inline-flex items-center gap-1 text-slate-400">
                       <Calendar className="w-2.5 h-2.5 text-slate-500" />
-                      <span className="font-sans text-slate-500">{lang === 'ar' ? 'تاريخ الفتح:' : 'Opened:'}</span>
-                      <span dir="ltr">{formatTradeDateTime(h.openedAt, lang)}</span>
+                      <span dir="ltr">{formatTradeDateTime(mp.openedAt, lang)}</span>
                     </span>
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/50 border border-sky-500/30 text-sky-300 font-bold">
                       <Clock className="w-2.5 h-2.5" />
-                      <span>{h.openedAt ? `${lang === 'ar' ? 'مفتوحة منذ:' : 'Open:'} ${formatOpenDuration(h.openedAt, nowMs, lang)}` : '--'}</span>
+                      <span>{formatOpenDuration(mp.openedAt, nowMs, lang)}</span>
                     </span>
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (!(h.livePrice > 0)) return;
-                      await onSubmitOrder({
-                        symbol: h.symbol,
-                        type: 'MARKET',
-                        side: 'SELL',
-                        price: h.livePrice,
-                        amount: h.qty,
-                        total: h.marketValue,
-                        leverage: 1,
-                      });
-                    }}
+                    onClick={() => onSellManagedSpotPosition?.(mp.id)}
                     className="w-full py-1.5 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer"
                   >
-                    {lang === 'ar' ? `بيع فوري بالكامل ($${h.marketValue.toFixed(2)})` : `Market Sell 100% ($${h.marketValue.toFixed(2)})`}
+                    {lang === 'ar' ? `بيع الآن يدوياً ($${marketValue.toFixed(2)})` : `Sell Now ($${marketValue.toFixed(2)})`}
                   </button>
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {liveSpotHoldings.filter((h) => !managedSpotPositions.some((mp) => mp.symbol === h.symbol)).length === 0 ? (
+          managedSpotPositions.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-500">
+              {lang === 'ar'
+                ? 'لا توجد صفقات فوري مفتوحة حالياً. أي صفقة يشتريها البوت التلقائي أو تشتريها يدوياً ستظهر هنا فوراً مع حركة الربح المباشرة.'
+                : 'No open Spot trades yet. Any auto or manual Spot buy appears here immediately with live PnL.'}
+            </div>
+          ) : null
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {liveSpotHoldings
+              .filter((h) => !managedSpotPositions.some((mp) => mp.symbol === h.symbol))
+              .map((h) => {
+                const isPos = h.floatingPnl >= 0;
+                return (
+                  <div
+                    key={h.asset}
+                    className={`p-3.5 rounded-xl border space-y-2 transition ${
+                      isPos ? 'bg-emerald-950/15 border-emerald-500/25' : 'bg-rose-950/15 border-rose-500/25'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="font-black text-sm text-slate-100">{h.symbol}</span>
+                        <span className="block text-[10px] font-mono text-slate-400">
+                          {h.qty.toFixed(h.asset === 'BTC' ? 6 : 4)} {h.asset}
+                        </span>
+                      </div>
+                      <div className="text-left font-mono">
+                        <span className="block text-xs font-black text-slate-100">
+                          ${h.marketValue.toFixed(2)}
+                        </span>
+                        <span className={`text-[10px] font-bold ${isPos ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {isPos ? '+' : ''}${h.floatingPnl.toFixed(2)} ({isPos ? '+' : ''}{h.floatingPct.toFixed(2)}%)
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 border-t border-slate-800/70 pt-2">
+                      <span>
+                        {lang === 'ar' ? 'متوسط الشراء:' : 'Avg Entry:'} ${h.avgEntry.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                      </span>
+                      <span>
+                        {lang === 'ar' ? 'الحالي:' : 'Live:'} ${h.livePrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 text-[9.5px] font-mono pt-1 border-t border-slate-800/50">
+                      <span className="inline-flex items-center gap-1 text-slate-400">
+                        <Calendar className="w-2.5 h-2.5 text-slate-500" />
+                        <span className="font-sans text-slate-500">{lang === 'ar' ? 'تاريخ الفتح:' : 'Opened:'}</span>
+                        <span dir="ltr">{formatTradeDateTime(h.openedAt, lang)}</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-950/50 border border-sky-500/30 text-sky-300 font-bold">
+                        <Clock className="w-2.5 h-2.5" />
+                        <span>{h.openedAt ? `${lang === 'ar' ? 'مفتوحة منذ:' : 'Open:'} ${formatOpenDuration(h.openedAt, nowMs, lang)}` : '--'}</span>
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {onAdoptManualSpotHolding && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAdoptManualSpotHolding({
+                              symbol: h.symbol,
+                              baseAsset: h.asset,
+                              qty: h.qty,
+                              entryPrice: h.avgEntry > 0 ? h.avgEntry : h.livePrice,
+                              openedAt: h.openedAt,
+                            })
+                          }
+                          className="w-full py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold transition cursor-pointer"
+                        >
+                          {lang === 'ar' ? '🤖 تفعيل البيع التلقائي بعد الصعود قبل الهبوط' : '🤖 Enable Smart Auto-Sell Before Drop'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!(h.livePrice > 0)) return;
+                          await onSubmitOrder({
+                            symbol: h.symbol,
+                            type: 'MARKET',
+                            side: 'SELL',
+                            price: h.livePrice,
+                            amount: h.qty,
+                            total: h.marketValue,
+                            leverage: 1,
+                            isClosing: true,
+                          });
+                        }}
+                        className="w-full py-1.5 rounded-lg bg-rose-600/85 hover:bg-rose-500 text-white text-[10px] font-bold transition cursor-pointer"
+                      >
+                        {lang === 'ar' ? `بيع فوري بالكامل ($${h.marketValue.toFixed(2)})` : `Market Sell 100% ($${h.marketValue.toFixed(2)})`}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
           </div>
         )}
       </div>

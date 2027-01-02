@@ -19,7 +19,10 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { ApiConnection, MarketPair, TradeOrder, UserPortfolio } from '../types';
+import type { EngineKlineBar, TradingHorizon } from '../engine';
+import { evaluateReboundExhaustion, getHorizonExitTimings } from '../engine';
 import { formatOpenDuration, formatTradeDateTime, useNowTick } from '../utils/tradeTime';
+import { nativeApiFetch } from '../utils/nativeExchangeGateway';
 
 export type SpotExecutionMode = 'SMART_AUTO' | 'MANUAL_CONFIG';
 export type SpotStrategy = 'DCA' | 'GRID' | 'SCALP';
@@ -38,6 +41,8 @@ export interface SpotAutoConfig {
   breakevenEnabled: boolean;
   breakevenTriggerPct: number;
   btcFilterEnabled: boolean;
+  autoSellEnabled: boolean;
+  reboundOnlyEnabled: boolean;
   minScore: number;
   cooldownSec: number;
 }
@@ -62,6 +67,22 @@ export interface SpotAutoPosition {
   strategy: SpotStrategy;
   isLive: boolean;
   score: number;
+  entryTimeframe?: string;
+  entryHorizon?: string;
+  adoptedFromManual?: boolean;
+  reboundReasonAr?: string;
+  reboundReasonEn?: string;
+}
+
+export interface SpotAutoActionRef {
+  sellPositionById: (id: string) => Promise<void>;
+  adoptHolding: (holding: {
+    symbol: string;
+    baseAsset: string;
+    qty: number;
+    entryPrice: number;
+    openedAt?: number | null;
+  }) => void;
 }
 
 interface SpotAutoLog {
@@ -92,6 +113,11 @@ interface SpotAutoTraderProps {
   onSelectPair?: (symbol: string, fallbackPrice?: number) => void;
   onActiveChange?: (active: boolean) => void;
   onPositionsCountChange?: (count: number) => void;
+  onPositionsSync?: (positions: SpotAutoPosition[]) => void;
+  orders?: TradeOrder[];
+  tradingHorizon?: TradingHorizon;
+  reboundTimeframe?: string;
+  actionRef?: React.MutableRefObject<SpotAutoActionRef | null>;
 }
 
 const CONFIG_KEY = 'almoharif_spot_auto_config_v1';
@@ -107,21 +133,45 @@ const DEFAULT_CONFIG: SpotAutoConfig = {
   maxConcurrentTrades: 3,
   allocationUsdt: '',
   takeProfitPct: 3.5,
-  stopLossPct: 2.0,
+  stopLossPct: 2.5,
   trailingEnabled: true,
-  trailingOffsetPct: 1.2,
+  trailingOffsetPct: 0.75,
   breakevenEnabled: true,
-  breakevenTriggerPct: 1.4,
+  breakevenTriggerPct: 1.15,
   btcFilterEnabled: true,
-  minScore: 62,
+  autoSellEnabled: true,
+  reboundOnlyEnabled: true,
+  minScore: 68,
   cooldownSec: 45,
 };
 
-const STRATEGY_DEFAULTS: Record<SpotStrategy, { tp: number; sl: number; trail: number; be: number; minScore: number }> = {
-  SCALP: { tp: 1.6, sl: 1.0, trail: 0.7, be: 0.8, minScore: 60 },
-  DCA: { tp: 3.5, sl: 2.0, trail: 1.2, be: 1.4, minScore: 62 },
-  GRID: { tp: 2.4, sl: 1.5, trail: 0.9, be: 1.0, minScore: 58 },
+const STRATEGY_DEFAULTS: Record<
+  SpotStrategy,
+  { tp: number; sl: number; trail: number; be: number; armTrail: number; minScore: number }
+> = {
+  SCALP: { tp: 2.2, sl: 1.5, trail: 0.55, be: 0.85, armTrail: 0.95, minScore: 66 },
+  DCA: { tp: 4.0, sl: 2.5, trail: 0.75, be: 1.15, armTrail: 1.25, minScore: 68 },
+  GRID: { tp: 2.8, sl: 1.9, trail: 0.65, be: 1.0, armTrail: 1.1, minScore: 64 },
 };
+
+function computeDynamicPullbackPct(peakGainPct: number, strategy: SpotStrategy, customOffsetPct: number): number {
+  const base = Math.max(0.35, Math.min(2.0, customOffsetPct || STRATEGY_DEFAULTS[strategy].trail));
+  // Tighten pullback protection as profit rises so we lock in the majority of the pump before it dumps back
+  if (peakGainPct >= 5.0) return Math.min(base, 0.75);
+  if (peakGainPct >= 3.0) return Math.min(base, 0.6);
+  if (peakGainPct >= 1.5) return Math.min(base, 0.5);
+  return Math.min(base, 0.48);
+}
+
+function getDefaultTfForHorizon(hz?: TradingHorizon, preferredTf?: string): string {
+  if (hz === 'LONG_TERM') {
+    return preferredTf && ['4h', '1d', '1w'].includes(preferredTf) ? preferredTf : '4h';
+  }
+  if (hz === 'MEDIUM_TERM') {
+    return preferredTf && ['1h', '2h', '4h'].includes(preferredTf) ? preferredTf : '1h';
+  }
+  return preferredTf && ['5m', '15m', '30m'].includes(preferredTf) ? preferredTf : '15m';
+}
 
 function readStorage<T>(key: string, fallback: T): T {
   try {
@@ -285,11 +335,21 @@ export default function SpotAutoTrader({
   onSelectPair,
   onActiveChange,
   onPositionsCountChange,
+  onPositionsSync,
+  orders,
+  tradingHorizon,
+  reboundTimeframe,
+  actionRef,
 }: SpotAutoTraderProps) {
-  const [config, setConfig] = useState<SpotAutoConfig>(() => ({
-    ...DEFAULT_CONFIG,
-    ...readStorage<Partial<SpotAutoConfig>>(CONFIG_KEY, {}),
-  }));
+  const [config, setConfig] = useState<SpotAutoConfig>(() => {
+    const saved = readStorage<Partial<SpotAutoConfig>>(CONFIG_KEY, {});
+    return {
+      ...DEFAULT_CONFIG,
+      ...saved,
+      autoSellEnabled: saved.autoSellEnabled !== false,
+      reboundOnlyEnabled: saved.reboundOnlyEnabled !== false,
+    };
+  });
   const [positions, setPositions] = useState<SpotAutoPosition[]>(() => {
     const saved = readStorage<SpotAutoPosition[]>(POSITIONS_KEY, []);
     return Array.isArray(saved) ? saved : [];
@@ -365,11 +425,21 @@ export default function SpotAutoTrader({
   langRef.current = lang;
   const onToastRef = useRef(onTriggerToast);
   onToastRef.current = onTriggerToast;
+  const ordersRef = useRef(orders);
+  ordersRef.current = orders;
+  const tradingHorizonRef = useRef<TradingHorizon>(tradingHorizon || 'SHORT_TERM');
+  tradingHorizonRef.current = tradingHorizon || 'SHORT_TERM';
+  const reboundTimeframeRef = useRef<string>(reboundTimeframe || '');
+  reboundTimeframeRef.current = reboundTimeframe || '';
 
   const busyRef = useRef(false);
   const lastEntryTsRef = useRef<number>(0);
+  const lastReboundScanRef = useRef<number>(0);
   const cooldownSymbolRef = useRef<Record<string, number>>({});
   const priceHistoryRef = useRef<Record<string, number[]>>({});
+  const slBreachTicksRef = useRef<Record<string, number>>({});
+  const exitBarsCacheRef = useRef<Record<string, { bars: EngineKlineBar[]; fetchedAt: number }>>({});
+  const reboundBreachRef = useRef<Record<string, { doneSince?: number; revSince?: number }>>({});
 
   const appendLog = useCallback((entry: Omit<SpotAutoLog, 'id' | 'timestamp'>) => {
     setLogs((prev) => [
@@ -432,6 +502,8 @@ export default function SpotAutoTrader({
 
       // Remove tracked position & record stats
       setPositions((prev) => prev.filter((item) => item.id !== pos.id));
+      delete slBreachTicksRef.current[pos.id];
+      delete reboundBreachRef.current[pos.id];
       setStats((prev) => ({
         totalTrades: prev.totalTrades + 1,
         wins: prev.wins + (netPnl > 0 ? 1 : 0),
@@ -483,8 +555,9 @@ export default function SpotAutoTrader({
       if (busyRef.current) return;
       const currentPositions = positionsRef.current.filter((p) => Boolean(p.isLive) === Boolean(isLiveRef.current));
 
-      // Update peak prices & evaluate auto-exit shields on open Spot auto-positions
-      if (currentPositions.length > 0 && cfg.isActive) {
+      // Update peak prices & ALWAYS evaluate smart auto-sell exits on open Spot positions
+      // (even if new-buy scanning is paused, so held coins are still sold after rising and before dropping!)
+      if (currentPositions.length > 0 && cfg.autoSellEnabled !== false) {
         busyRef.current = true;
         try {
           let mutated = false;
@@ -501,28 +574,31 @@ export default function SpotAutoTrader({
 
             const gainPct = pos.entryPrice > 0 ? ((livePrice - pos.entryPrice) / pos.entryPrice) * 100 : 0;
             const peakGainPct = pos.entryPrice > 0 ? ((nextPeak - pos.entryPrice) / pos.entryPrice) * 100 : 0;
+            const stratArm = STRATEGY_DEFAULTS[pos.strategy]?.armTrail ?? 1.1;
+            const armThreshold = Math.max(0.85, Math.min(pos.breakevenTriggerPct, stratArm));
             let beLocked = pos.breakevenLocked;
             let trailActive = pos.trailingActive;
 
-            if (pos.breakevenEnabled && !beLocked && gainPct >= pos.breakevenTriggerPct) {
+            if (pos.breakevenEnabled && !beLocked && gainPct >= armThreshold) {
               beLocked = true;
               mutated = true;
               appendLog({
                 symbol: pos.symbol,
                 type: 'SHIELD',
-                msgAr: `🛡️ تم تأمين نقطة الدخول الرابحة (+0.35%) على ${pos.symbol} بعد وصول الربح إلى +${gainPct.toFixed(2)}%`,
-                msgEn: `🛡️ Fee-safe breakeven (+0.35%) locked on ${pos.symbol} at +${gainPct.toFixed(2)}%`,
+                msgAr: `🛡️ تم تأمين ربح ${pos.symbol} فوق العمولات بعد ارتفاعه إلى +${gainPct.toFixed(2)}% — يراقب القمة للبيع قبل الهبوط`,
+                msgEn: `🛡️ Profit locked above fees on ${pos.symbol} at +${gainPct.toFixed(2)}% — watching peak reversal`,
               });
             }
 
-            if (pos.trailingEnabled && !trailActive && peakGainPct >= Math.max(pos.breakevenTriggerPct, pos.takeProfitPct * 0.55)) {
+            if (pos.trailingEnabled && !trailActive && peakGainPct >= armThreshold) {
               trailActive = true;
               mutated = true;
+              const dynPull = computeDynamicPullbackPct(peakGainPct, pos.strategy, pos.trailingOffsetPct);
               appendLog({
                 symbol: pos.symbol,
                 type: 'SHIELD',
-                msgAr: `🚀 تفعيل الوقف المتحرك على ${pos.symbol} (مسافة ${pos.trailingOffsetPct}%) لحماية الأرباح`,
-                msgEn: `🚀 Trailing stop activated on ${pos.symbol} (${pos.trailingOffsetPct}% offset)`,
+                msgAr: `🚀 تفعيل البيع الذكي عند القمة على ${pos.symbol} (يبيع تلقائياً إذا تراجع ${dynPull.toFixed(2)}% عن أعلى سعر وصل له)`,
+                msgEn: `🚀 Smart peak-sell armed on ${pos.symbol} (auto-sells on ${dynPull.toFixed(2)}% pullback from peak)`,
               });
             }
 
@@ -538,50 +614,164 @@ export default function SpotAutoTrader({
             setPositions(updatedPositions);
           }
 
-          // Check exit triggers one by one
+          // Evaluate smart sell triggers one by one
           for (const pos of updatedPositions) {
             if (Boolean(pos.isLive) !== Boolean(isLiveRef.current)) continue;
             const livePrice = getLivePrice(pos.symbol, pos.entryPrice);
             if (livePrice <= 0 || pos.entryPrice <= 0) continue;
 
             const gainPct = ((livePrice - pos.entryPrice) / pos.entryPrice) * 100;
-            const dropFromPeakPct = pos.peakPrice > 0 ? ((pos.peakPrice - livePrice) / pos.peakPrice) * 100 : 0;
+            const peakPrice = pos.peakPrice > 0 ? pos.peakPrice : pos.entryPrice;
+            const peakGainPct = ((peakPrice - pos.entryPrice) / pos.entryPrice) * 100;
+            const dropFromPeakPct = peakPrice > 0 ? ((peakPrice - livePrice) / peakPrice) * 100 : 0;
+            const dynPullbackPct = computeDynamicPullbackPct(peakGainPct, pos.strategy, pos.trailingOffsetPct);
 
+            // Detect short-term downward turn across recent ticks so we sell on a real rollover, not one stray blip
+            const hist = priceHistoryRef.current[pos.symbol] || [];
+            const recentTurningDown =
+              hist.length < 3 ||
+              (livePrice <= hist[hist.length - 1] && hist[hist.length - 1] <= (hist[hist.length - 2] ?? livePrice) * 1.0005);
+
+            // 1. Hard Take Profit target hit
             if (gainPct >= pos.takeProfitPct) {
               await executeSellPosition(
                 pos,
-                `تحقق هدف جني الأرباح (+${pos.takeProfitPct}%)`,
-                `Take Profit hit (+${pos.takeProfitPct}%)`,
+                `تحقق هدف الربح (+${gainPct.toFixed(2)}% — بيع تلقائي)`,
+                `Take Profit hit (+${gainPct.toFixed(2)}%)`,
                 'TP',
               );
               break;
             }
-            if (pos.trailingActive && dropFromPeakPct >= pos.trailingOffsetPct && gainPct > 0.25) {
+
+            // 2. Smart Peak-Reversal Auto-Sell: after rising nicely, sell before it drops back down!
+            if (
+              pos.trailingActive &&
+              dropFromPeakPct >= dynPullbackPct &&
+              gainPct >= 0.45 &&
+              (recentTurningDown || dropFromPeakPct >= dynPullbackPct * 1.25)
+            ) {
               await executeSellPosition(
                 pos,
-                `تفعيل الوقف المتحرك (تراجع ${dropFromPeakPct.toFixed(2)}% من القمة)`,
-                `Trailing stop triggered (-${dropFromPeakPct.toFixed(2)}% from peak)`,
+                `بيع ذكي قبل الهبوط: وصلت إلى +${peakGainPct.toFixed(2)}% ثم بدأت تتراجع (${dropFromPeakPct.toFixed(2)}% من القمة) — تم حجز ربح +${gainPct.toFixed(2)}%`,
+                `Smart peak-sell before drop: peaked +${peakGainPct.toFixed(2)}%, pulled back -${dropFromPeakPct.toFixed(2)}% — locked +${gainPct.toFixed(2)}%`,
                 'TRAIL',
               );
               break;
             }
-            if (pos.breakevenLocked && gainPct <= 0.35) {
+
+            // 3. Fee-Safe Breakeven shield (only after profit had climbed & fell all the way back)
+            if (pos.breakevenLocked && gainPct <= 0.35 && peakGainPct >= 0.85) {
               await executeSellPosition(
                 pos,
-                'إغلاق على درع نقطة الدخول الآمن بعد العمولات',
-                'Exited at fee-safe breakeven shield',
+                `حماية رأس المال والربح الصافي بعد تراجع السعر من القمة (+${peakGainPct.toFixed(2)}%)`,
+                `Exited at fee-safe floor after pullback from +${peakGainPct.toFixed(2)}%`,
                 'BE',
               );
               break;
             }
-            if (gainPct <= -Math.abs(pos.stopLossPct)) {
+
+            // 3.5) Smart Closed-Candle Rebound Completion & Direction-Reversal Auto-Sell
+            const posTf = pos.entryTimeframe || getDefaultTfForHorizon(tradingHorizonRef.current, reboundTimeframeRef.current);
+            const posHz: TradingHorizon =
+              pos.entryHorizon === 'LONG_TERM' || pos.entryHorizon === 'MEDIUM_TERM' || pos.entryHorizon === 'SHORT_TERM'
+                ? pos.entryHorizon
+                : (tradingHorizonRef.current || 'SHORT_TERM');
+            const timings = getHorizonExitTimings(posHz);
+            const cacheKey = `${pos.symbol}__${posTf}`;
+            let spotBars: EngineKlineBar[] = [];
+            const cachedBars = exitBarsCacheRef.current[cacheKey];
+            if (cachedBars && Date.now() - cachedBars.fetchedAt < 90_000) {
+              spotBars = cachedBars.bars;
+            } else {
+              try {
+                const kResp = await nativeApiFetch(
+                  `/api/gateway/klines?symbol=${encodeURIComponent(pos.symbol)}&interval=${encodeURIComponent(posTf)}&limit=40`
+                );
+                if (kResp.ok) {
+                  const rawK: any = await kResp.json().catch(() => []);
+                  const arr = Array.isArray(rawK) ? rawK : Array.isArray(rawK?.klines) ? rawK.klines : [];
+                  const parsed: EngineKlineBar[] = arr
+                    .map((k: any) => ({
+                      open: parseFloat(k[1] ?? k.open) || 0,
+                      high: parseFloat(k[2] ?? k.high) || 0,
+                      low: parseFloat(k[3] ?? k.low) || 0,
+                      price: parseFloat(k[4] ?? k.close ?? k.price) || 0,
+                      volume: parseFloat(k[5] ?? k.volume) || 0,
+                    }))
+                    .filter((b: EngineKlineBar) => b.price > 0);
+                  if (parsed.length >= 22) {
+                    spotBars = parsed;
+                    exitBarsCacheRef.current[cacheKey] = { bars: parsed, fetchedAt: Date.now() };
+                  }
+                }
+              } catch {
+                // Keep monitoring via price peak-reversal & SL if klines temporarily unavailable
+              }
+            }
+
+            if (spotBars.length >= 22) {
+              const btcPair = allPairs.find((p) => p.symbol.toUpperCase().startsWith('BTC/'));
+              const btcChg = Number(btcPair?.change24h) || 0;
+              const btcTrend: 'UP' | 'DOWN' | 'SIDEWAYS' = btcChg <= -2.8 ? 'DOWN' : btcChg >= 2.8 ? 'UP' : 'SIDEWAYS';
+              const ageMinutes = Math.max(0, (Date.now() - pos.openedAt) / 60_000);
+              const rbRes = evaluateReboundExhaustion({
+                side: 'LONG',
+                bars: spotBars,
+                currentPrice: livePrice,
+                entryPrice: pos.entryPrice,
+                priceChangePct: gainPct,
+                minProfitPctForCompletion: 0.65,
+                ageMinutes,
+                horizon: posHz,
+                btcTrend,
+              });
+              const bState = reboundBreachRef.current[pos.id] || {};
+              const nowMsCheck = Date.now();
+              if (rbRes.signal === 'REBOUND_COMPLETED') {
+                delete bState.revSince;
+                if (!bState.doneSince) bState.doneSince = nowMsCheck;
+                reboundBreachRef.current[pos.id] = bState;
+                if (nowMsCheck - bState.doneSince >= timings.reboundDoneConfirmMs) {
+                  await executeSellPosition(pos, rbRes.reasonAr, rbRes.reasonEn, 'TRAIL');
+                  break;
+                }
+              } else if (rbRes.signal === 'REBOUND_REVERSED') {
+                delete bState.doneSince;
+                if (!bState.revSince) bState.revSince = nowMsCheck;
+                reboundBreachRef.current[pos.id] = bState;
+                if (nowMsCheck - bState.revSince >= timings.reversalConfirmMs) {
+                  await executeSellPosition(pos, rbRes.reasonAr, rbRes.reasonEn, 'SL');
+                  break;
+                }
+              } else {
+                delete reboundBreachRef.current[pos.id];
+              }
+            }
+
+            // 4. Smart Anti-Whipsaw Stop-Loss (2 consecutive checks for normal SL; instant on catastrophic drop)
+            const absSl = Math.abs(pos.stopLossPct);
+            if (gainPct <= -absSl * 1.5) {
               await executeSellPosition(
                 pos,
-                `تفعيل وقف الخسارة لحماية الرصيد (-${Math.abs(pos.stopLossPct)}%)`,
-                `Stop Loss triggered (-${Math.abs(pos.stopLossPct)}%)`,
+                `وقف حماية فوري لهبوط حاد (${gainPct.toFixed(2)}%)`,
+                `Catastrophic stop protection (${gainPct.toFixed(2)}%)`,
                 'SL',
               );
               break;
+            } else if (gainPct <= -absSl) {
+              const ticks = (slBreachTicksRef.current[pos.id] || 0) + 1;
+              slBreachTicksRef.current[pos.id] = ticks;
+              if (ticks >= 2) {
+                await executeSellPosition(
+                  pos,
+                  `تفعيل وقف الخسارة المؤكد لحماية الرصيد (${gainPct.toFixed(2)}%)`,
+                  `Confirmed stop loss triggered (${gainPct.toFixed(2)}%)`,
+                  'SL',
+                );
+                break;
+              }
+            } else if (slBreachTicksRef.current[pos.id]) {
+              delete slBreachTicksRef.current[pos.id];
             }
           }
         } finally {
@@ -653,41 +843,149 @@ export default function SpotAutoTrader({
       // Score candidate Spot pairs (exclude stablecoin/fiat pairs so we never try to buy USDC with USDT)
       const STABLE_BASES = new Set(['USDC', 'FDUSD', 'TUSD', 'BUSD', 'USDP', 'DAI', 'EUR', 'AEUR', 'USTC', 'USD1', 'USDE', 'PYUSD', 'PAX', 'SUSD']);
       const openSymbols = new Set(openForMode.map((p) => p.symbol));
-      const pool = cfg.autoSearchPairs && allPairs.length > 0 ? allPairs : [activePairRef.current];
-      const candidates = pool
-        .filter((p) => {
-          if (!p || !p.symbol || Number(p.currentPrice) <= 0) return false;
-          const upperSym = p.symbol.toUpperCase();
-          if (!upperSym.endsWith('/USDT')) return false;
-          const base = upperSym.split('/')[0];
-          if (STABLE_BASES.has(base)) return false;
-          if (openSymbols.has(p.symbol)) return false;
-          const cd = cooldownSymbolRef.current[p.symbol] || 0;
-          if (cd > Date.now()) return false;
-          return true;
-        })
-        .map((pair) => {
-          const hist = priceHistoryRef.current[pair.symbol] || [];
-          const { score, reasonAr, reasonEn } = scoreSpotCandidate(pair, cfg.strategy, hist);
-          return { pair, score, reasonAr, reasonEn };
-        })
-        .sort((a, b) => b.score - a.score);
+      const activeHz = tradingHorizonRef.current || 'SHORT_TERM';
+      const scanTf = getDefaultTfForHorizon(activeHz, reboundTimeframeRef.current);
 
-      const best = candidates[0];
-      if (!best) {
-        setLastScanText(
-          langRef.current === 'ar' ? 'جاري فحص أزواج الفوري المتاحة...' : 'Scanning Spot USDT pairs...',
-        );
-        return;
+      let chosen: {
+        symbol: string;
+        baseAsset: string;
+        price: number;
+        score: number;
+        reasonAr: string;
+        reasonEn: string;
+        entryTimeframe: string;
+        entryHorizon: string;
+      } | null = null;
+
+      // 1) Primary Buy-Low Rebound Engine: scan real closed candles on server (BUY / LONG rebounds only)
+      if (cfg.autoSearchPairs && cfg.reboundOnlyEnabled !== false && Date.now() - lastReboundScanRef.current >= 15_000) {
+        lastReboundScanRef.current = Date.now();
+        try {
+          const exclRaw = Array.from(openSymbols).map((s) => s.replace('/', '').toUpperCase());
+          const rbResp = await nativeApiFetch('/api/scanner/best-rebound', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              timeframe: scanTf,
+              horizon: activeHz,
+              sideBias: 'LONG',
+              minStrength: Math.max(66, Math.min(90, cfg.minScore)),
+              excludeSymbols: exclRaw,
+              leverage: 1,
+              useTestnet: Boolean(apiConnRef.current?.useTestnet),
+            }),
+          });
+          if (rbResp.ok) {
+            const rbData: any = await rbResp.json().catch(() => null);
+            const confirmedPool: any[] = Array.isArray(rbData?.topConfirmed) && rbData.topConfirmed.length > 0
+              ? rbData.topConfirmed
+              : (rbData?.bestConfirmed ? [rbData.bestConfirmed] : []);
+            const realTf = String(rbData?.timeframe || scanTf);
+            const realHz = String(rbData?.horizon || activeHz);
+
+            const pick = confirmedPool.find((c: any) => {
+              const sym = String(c?.symbol || '');
+              const base = sym.split('/')[0]?.toUpperCase() || '';
+              if (!sym.endsWith('/USDT') || STABLE_BASES.has(base)) return false;
+              if (openSymbols.has(sym)) return false;
+              const cd = cooldownSymbolRef.current[sym] || 0;
+              if (cd > Date.now()) return false;
+              if (c?.signal !== 'BUY') return false;
+              if (c?.isFakeoutWarning || c?.quality === 'LATE') return false;
+              // Never buy overbought tops!
+              const pairObj = allPairs.find((p) => p.symbol === sym);
+              if (pairObj) {
+                const hi = Number(pairObj.high24h) || 0;
+                const lo = Number(pairObj.low24h) || 0;
+                const cur = Number(pairObj.currentPrice) || Number(c.price) || 0;
+                if (hi > lo && cur > 0 && (cur - lo) / (hi - lo) > 0.68) return false;
+              }
+              return true;
+            });
+
+            if (pick) {
+              const livePickPrice = getLivePrice(pick.symbol, Number(pick.price) || 0);
+              if (livePickPrice > 0) {
+                chosen = {
+                  symbol: pick.symbol,
+                  baseAsset: pick.symbol.split('/')[0],
+                  price: livePickPrice,
+                  score: Math.round(Number(pick.strengthPct) || 75),
+                  entryTimeframe: realTf,
+                  entryHorizon: realHz,
+                  reasonAr: `ارتداد شراء مؤكد من سعر منخفض على فريم ${realTf} (قوة ${Math.round(Number(pick.strengthPct) || 75)}%) — ${pick.verdictAr || 'دعم حقيقي وبداية صعود'}`,
+                  reasonEn: `Confirmed low-price BUY rebound on ${realTf} (${Math.round(Number(pick.strengthPct) || 75)}%) — ${pick.verdictEn || 'real support turn'}`,
+                };
+              }
+            } else if (rbData?.closestCandidate?.symbol) {
+              setLastScanText(
+                langRef.current === 'ar'
+                  ? `يبحث عن ارتداد شراء مؤكد (${realTf}) — الأقرب: ${rbData.closestCandidate.symbol} (${Math.round(Number(rbData.closestCandidate.strengthPct) || 0)}%)`
+                  : `Scanning confirmed BUY rebound (${realTf}) — closest: ${rbData.closestCandidate.symbol} (${Math.round(Number(rbData.closestCandidate.strengthPct) || 0)}%)`,
+              );
+            }
+          }
+        } catch {
+          // Safe fallback to strict dip-rebound check below
+        }
       }
 
-      setLastScanText(
-        langRef.current === 'ar'
-          ? `أفضل فرصة الآن: ${best.pair.symbol} (تقييم ${best.score}/${cfg.minScore})`
-          : `Top candidate: ${best.pair.symbol} (score ${best.score}/${cfg.minScore})`,
-      );
+      // 2) Strict Buy-Low Rebound fallback (only if user turned reboundOnlyEnabled off OR server scanner returned nothing)
+      if (!chosen && cfg.reboundOnlyEnabled === false) {
+        const pool = cfg.autoSearchPairs && allPairs.length > 0 ? allPairs : [activePairRef.current];
+        const candidates = pool
+          .filter((p) => {
+            if (!p || !p.symbol || Number(p.currentPrice) <= 0) return false;
+            const upperSym = p.symbol.toUpperCase();
+            if (!upperSym.endsWith('/USDT')) return false;
+            const base = upperSym.split('/')[0];
+            if (STABLE_BASES.has(base)) return false;
+            if (openSymbols.has(p.symbol)) return false;
+            const cd = cooldownSymbolRef.current[p.symbol] || 0;
+            if (cd > Date.now()) return false;
+            // Enforce buy-low guard even in fallback mode (never buy at the 24h peak)
+            const hi = Number(p.high24h) || 0;
+            const lo = Number(p.low24h) || 0;
+            const rng = hi - lo;
+            if (rng > 0 && (Number(p.currentPrice) - lo) / rng > 0.55) return false;
+            if (typeof p.rsi === 'number' && p.rsi > 56) return false;
+            return true;
+          })
+          .map((pair) => {
+            const hist = priceHistoryRef.current[pair.symbol] || [];
+            const { score, reasonAr, reasonEn } = scoreSpotCandidate(pair, cfg.strategy, hist);
+            return { pair, score, reasonAr, reasonEn };
+          })
+          .sort((a, b) => b.score - a.score);
 
-      if (best.score < cfg.minScore) return;
+        const best = candidates[0];
+        if (!best) {
+          setLastScanText(
+            langRef.current === 'ar'
+              ? 'ينتظر عملة عند سعر منخفض مع بداية ارتداد حقيقي...'
+              : 'Waiting for a low-price pair showing early rebound...',
+          );
+          return;
+        }
+        setLastScanText(
+          langRef.current === 'ar'
+            ? `أفضل فرصة قاع الآن: ${best.pair.symbol} (تقييم ${best.score}/${cfg.minScore})`
+            : `Top dip candidate: ${best.pair.symbol} (score ${best.score}/${cfg.minScore})`,
+        );
+        if (best.score < cfg.minScore) return;
+        chosen = {
+          symbol: best.pair.symbol,
+          baseAsset: best.pair.baseAsset || best.pair.symbol.split('/')[0],
+          price: Number(best.pair.currentPrice),
+          score: best.score,
+          reasonAr: best.reasonAr,
+          reasonEn: best.reasonEn,
+          entryTimeframe: scanTf,
+          entryHorizon: activeHz,
+        };
+      }
+
+      if (!chosen) return;
 
       // Compute safe Spot allocation (always honor user-specified per-trade amount in BOTH modes)
       const remainingSlots = Math.max(1, cfg.maxConcurrentTrades - openForMode.length);
@@ -714,7 +1012,7 @@ export default function SpotAutoTrader({
       // Allow exact $1 balance to execute cleanly after the 0.4% fee cushion ($0.996)
       if (desiredUsdt < 0.5) return;
 
-      const entryPrice = Number(best.pair.currentPrice);
+      const entryPrice = Number(chosen.price);
       const buyQty = roundQty(desiredUsdt / entryPrice, entryPrice);
       if (buyQty <= 0) return;
 
@@ -732,7 +1030,7 @@ export default function SpotAutoTrader({
       try {
         const exactOrderUsdt = parseFloat(desiredUsdt.toFixed(2));
         const res = await onSubmitOrderRef.current({
-          symbol: best.pair.symbol,
+          symbol: chosen.symbol,
           type: 'MARKET',
           side: 'BUY',
           price: entryPrice,
@@ -743,27 +1041,32 @@ export default function SpotAutoTrader({
           originType: 'BOT',
           takeProfit: tpPrice,
           stopLoss: slPrice,
-          aiReasonAr: best.reasonAr,
-          aiReasonEn: best.reasonEn,
+          entryTimeframe: chosen.entryTimeframe,
+          entryHorizon: chosen.entryHorizon as TradingHorizon,
+          aiReasonAr: chosen.reasonAr,
+          aiReasonEn: chosen.reasonEn,
         });
 
         if (res === false) {
-          cooldownSymbolRef.current[best.pair.symbol] = Date.now() + 60_000;
+          cooldownSymbolRef.current[chosen.symbol] = Date.now() + 60_000;
           appendLog({
-            symbol: best.pair.symbol,
+            symbol: chosen.symbol,
             type: 'WARN',
-            msgAr: `تم رفض شراء ${best.pair.symbol} من بوابة الحماية أو الرصيد.`,
-            msgEn: `Spot auto-buy on ${best.pair.symbol} was blocked by guard or balance.`,
+            msgAr: `تم رفض شراء ${chosen.symbol} من بوابة الحماية أو الرصيد.`,
+            msgEn: `Spot auto-buy on ${chosen.symbol} was blocked by guard or balance.`,
           });
           return;
         }
         lastEntryTsRef.current = Date.now();
 
+        // Adjust tracked quantity slightly for live Spot 0.1% fee deducted in base coin if not paying in BNB
+        const trackedQty = isLiveRef.current ? roundQty(buyQty * 0.999, entryPrice) : buyQty;
+
         const newPos: SpotAutoPosition = {
           id: `spot-auto-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          symbol: best.pair.symbol,
-          baseAsset: best.pair.baseAsset || best.pair.symbol.split('/')[0],
-          qty: buyQty,
+          symbol: chosen.symbol,
+          baseAsset: chosen.baseAsset,
+          qty: trackedQty > 0 ? trackedQty : buyQty,
           entryPrice,
           investedUsdt: parseFloat((buyQty * entryPrice).toFixed(2)),
           openedAt: Date.now(),
@@ -778,38 +1081,42 @@ export default function SpotAutoTrader({
           breakevenLocked: false,
           strategy: cfg.strategy,
           isLive: Boolean(isLiveRef.current),
-          score: best.score,
+          score: chosen.score,
+          entryTimeframe: chosen.entryTimeframe,
+          entryHorizon: chosen.entryHorizon,
+          reboundReasonAr: chosen.reasonAr,
+          reboundReasonEn: chosen.reasonEn,
         };
 
         setPositions((prev) => [newPos, ...prev]);
         appendLog({
-          symbol: best.pair.symbol,
+          symbol: chosen.symbol,
           type: 'BUY',
-          msgAr: `⚡ شراء تلقائي ${best.pair.symbol} بقيمة $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)} | TP +${effTp}% / SL -${effSl}% — ${best.reasonAr}`,
-          msgEn: `⚡ Auto-bought ${best.pair.symbol} for $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)} | TP +${effTp}% / SL -${effSl}% — ${best.reasonEn}`,
+          msgAr: `⚡ شراء ارتداد ${chosen.symbol} [${chosen.entryTimeframe}] بقيمة $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)} | سيبيع تلقائياً بعد الصعود قبل الهبوط`,
+          msgEn: `⚡ Rebound buy ${chosen.symbol} [${chosen.entryTimeframe}] for $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)} | Auto-sell armed`,
         });
 
         onToastRef.current?.({
           id: `spot-auto-buy-${Date.now()}`,
-          symbol: best.pair.symbol,
+          symbol: chosen.symbol,
           timestamp: Date.now(),
           isMilestone: true,
-          aiExplanationAr: `⚡ [بوت الفوري التلقائي — ${isLiveRef.current ? 'حقيقي' : 'تجريبي'}]\nتم شراء ${best.pair.symbol} بقيمة $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)}\nالهدف: +${effTp}% ($${formatPriceSmart(tpPrice)}) | الوقف: -${effSl}% ($${formatPriceSmart(slPrice)})`,
-          aiExplanationEn: `⚡ [Spot Auto-Trader — ${isLiveRef.current ? 'Live' : 'Demo'}]\nBought ${best.pair.symbol} for $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)}\nTP: +${effTp}% ($${formatPriceSmart(tpPrice)}) | SL: -${effSl}% ($${formatPriceSmart(slPrice)})`,
+          aiExplanationAr: `⚡ [بوت الفوري — شراء ارتداد ${isLiveRef.current ? 'حقيقي' : 'تجريبي'}]\nالعملة: ${chosen.symbol} (فريم ${chosen.entryTimeframe})\nالمبلغ: $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)}\n🎯 الهدف: +${effTp}% | 🚀 سيُباع تلقائياً عند بداية التراجع بعد الصعود`,
+          aiExplanationEn: `⚡ [Spot Auto-Trader — ${isLiveRef.current ? 'Live' : 'Demo'}]\nBought ${chosen.symbol} (${chosen.entryTimeframe} rebound)\nSize: $${newPos.investedUsdt.toFixed(2)} @ $${formatPriceSmart(entryPrice)}\nTP: +${effTp}% | Auto-sells on reversal after rising`,
         });
       } catch (err: any) {
-        cooldownSymbolRef.current[best.pair.symbol] = Date.now() + 90_000;
+        cooldownSymbolRef.current[chosen.symbol] = Date.now() + 90_000;
         const rawErr = String(err?.message || '');
         const isNotionalErr = /NOTIONAL/i.test(rawErr);
         appendLog({
-          symbol: best.pair.symbol,
+          symbol: chosen.symbol,
           type: 'WARN',
           msgAr: isNotionalErr
             ? `🛡️ منصة بينانس رفضت حجم الصفقة ($${desiredUsdt.toFixed(2)}) لأن الحد الأدنى لهذا الزوج أعلى في التداول الحقيقي.`
-            : `🛡️ لم تُنفَّذ صفقة ${best.pair.symbol}: ${rawErr || 'رفض من المستشار الذكي أو بينانس'}`,
+            : `🛡️ لم تُنفَّذ صفقة ${chosen.symbol}: ${rawErr || 'رفض من المستشار الذكي أو بينانس'}`,
           msgEn: isNotionalErr
             ? `🛡️ Binance rejected order size ($${desiredUsdt.toFixed(2)}) — this pair requires a higher live MIN_NOTIONAL.`
-            : `🛡️ Skipped ${best.pair.symbol}: ${rawErr || 'Rejected by Advisor or exchange'}`,
+            : `🛡️ Skipped ${chosen.symbol}: ${rawErr || 'Rejected by Advisor or exchange'}`,
         });
       } finally {
         busyRef.current = false;
@@ -817,18 +1124,20 @@ export default function SpotAutoTrader({
       }
     };
 
-    const id = window.setInterval(tick, 8000);
-    // Run a lightweight initial tick when toggled on
-    if (config.isActive) {
+    const id = window.setInterval(tick, 6000);
+    if (config.isActive || positionsRef.current.length > 0) {
       window.setTimeout(tick, 1200);
     }
     return () => window.clearInterval(id);
-  }, [config.isActive, appendLog, executeSellPosition, getLivePrice]);
+  }, [config.isActive, config.autoSellEnabled, appendLog, executeSellPosition, getLivePrice]);
 
   const visiblePositions = useMemo(
     () => positions.filter((p) => Boolean(p.isLive) === Boolean(isLiveTrading)),
     [positions, isLiveTrading],
   );
+  useEffect(() => {
+    onPositionsSync?.(visiblePositions);
+  }, [visiblePositions, onPositionsSync]);
   const nowMs = useNowTick(1000, visiblePositions.length > 0);
 
   const floatingPnl = useMemo(() => {
@@ -888,14 +1197,78 @@ export default function SpotAutoTrader({
     }));
   };
 
-  const handleManualClose = async (pos: SpotAutoPosition) => {
+  const handleManualClose = useCallback(async (pos: SpotAutoPosition) => {
     setClosingId(pos.id);
     try {
-      await executeSellPosition(pos, 'بيع يدوي فوري من لوحة البوت', 'Manual close from Spot Auto panel', 'MANUAL');
+      await executeSellPosition(pos, 'بيع يدوي فوري من لوحة الفوري', 'Manual close from Spot panel', 'MANUAL');
     } finally {
       setClosingId(null);
     }
-  };
+  }, [executeSellPosition]);
+
+  const handleAdoptHolding = useCallback((holding: {
+    symbol: string;
+    baseAsset: string;
+    qty: number;
+    entryPrice: number;
+    openedAt?: number | null;
+  }) => {
+    const livePrice = getLivePrice(holding.symbol, holding.entryPrice);
+    const entryPrice = holding.entryPrice > 0 ? holding.entryPrice : livePrice;
+    if (!(holding.qty > 0) || !(entryPrice > 0)) return;
+    const strat = configRef.current.strategy;
+    const d = STRATEGY_DEFAULTS[strat];
+    const alreadyExists = positionsRef.current.some(
+      (p) => p.symbol === holding.symbol && Boolean(p.isLive) === Boolean(isLiveRef.current),
+    );
+    if (alreadyExists) return;
+    const newPos: SpotAutoPosition = {
+      id: `spot-adopted-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      symbol: holding.symbol,
+      baseAsset: holding.baseAsset,
+      qty: holding.qty,
+      entryPrice,
+      investedUsdt: parseFloat((holding.qty * entryPrice).toFixed(2)),
+      openedAt: holding.openedAt && holding.openedAt > 0 ? holding.openedAt : Date.now(),
+      peakPrice: Math.max(entryPrice, livePrice || entryPrice),
+      takeProfitPct: configRef.current.executionMode === 'SMART_AUTO' ? d.tp : Math.max(0.3, configRef.current.takeProfitPct),
+      stopLossPct: configRef.current.executionMode === 'SMART_AUTO' ? d.sl : Math.max(0.3, Math.abs(configRef.current.stopLossPct)),
+      trailingEnabled: true,
+      trailingOffsetPct: configRef.current.executionMode === 'SMART_AUTO' ? d.trail : Math.max(0.2, configRef.current.trailingOffsetPct),
+      trailingActive: false,
+      breakevenEnabled: true,
+      breakevenTriggerPct: configRef.current.executionMode === 'SMART_AUTO' ? d.be : Math.max(0.4, configRef.current.breakevenTriggerPct),
+      breakevenLocked: false,
+      strategy: strat,
+      isLive: Boolean(isLiveRef.current),
+      score: 70,
+      adoptedFromManual: true,
+      entryTimeframe: reboundTimeframeRef.current || getDefaultTfForHorizon(tradingHorizonRef.current),
+      entryHorizon: tradingHorizonRef.current,
+    };
+    setPositions((prev) => [newPos, ...prev]);
+    setConfig((prev) => (prev.autoSellEnabled === false ? { ...prev, autoSellEnabled: true } : prev));
+    appendLog({
+      symbol: holding.symbol,
+      type: 'SHIELD',
+      msgAr: `🤖 تم تسليم ${holding.symbol} للبيع التلقائي الذكي — سيراقب الارتفاع ويبيعها قبل الهبوط`,
+      msgEn: `🤖 Handed ${holding.symbol} to smart auto-seller — watching peak reversal`,
+    });
+  }, [appendLog, getLivePrice]);
+
+  useEffect(() => {
+    if (!actionRef) return;
+    actionRef.current = {
+      sellPositionById: async (id: string) => {
+        const target = positionsRef.current.find((p) => p.id === id);
+        if (target) await handleManualClose(target);
+      },
+      adoptHolding: handleAdoptHolding,
+    };
+    return () => {
+      if (actionRef) actionRef.current = null;
+    };
+  }, [actionRef, handleManualClose, handleAdoptHolding]);
 
   const handleCloseAll = async () => {
     if (visiblePositions.length === 0) return;
@@ -1105,8 +1478,42 @@ export default function SpotAutoTrader({
               })}
             </div>
 
-            {/* Auto Search + BTC Filter */}
+            {/* Auto Search + Rebound Only + Always-On Peak Auto-Sell + BTC Filter */}
             <div className="space-y-2 pt-1">
+              <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-emerald-950/25 border border-emerald-500/35 cursor-pointer">
+                <div>
+                  <span className="text-[11px] font-black text-emerald-300 block">
+                    {lang === 'ar' ? 'البيع التلقائي الذكي بعد الصعود قبل الهبوط' : 'Smart Auto-Sell Before Drop'}
+                  </span>
+                  <span className="text-[10px] text-slate-400 block">
+                    {lang === 'ar' ? 'يراقب الصفقات المفتوحة ويبيع تلقائياً عند بداية التراجع (حتى لو أوقفت الشراء)' : 'Monitors open Spot coins & sells on peak rollover even when buying is paused'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={config.autoSellEnabled !== false}
+                  onChange={(e) => setConfig((prev) => ({ ...prev, autoSellEnabled: e.target.checked }))}
+                  className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer">
+                <div>
+                  <span className="text-[11px] font-black text-slate-200 block">
+                    {lang === 'ar' ? 'شراء عند سعر منخفض وارتداد مؤكد فقط' : 'Low-Price Confirmed Rebound Only'}
+                  </span>
+                  <span className="text-[10px] text-slate-400 block">
+                    {lang === 'ar' ? 'لا يشتري في القمم — يفحص شموع بينانس المغلقة لاصطياد بداية الصعود' : 'Avoids chasing tops — checks closed candles for confirmed upward rebound'}
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={config.reboundOnlyEnabled !== false}
+                  onChange={(e) => setConfig((prev) => ({ ...prev, reboundOnlyEnabled: e.target.checked }))}
+                  className="w-4 h-4 accent-emerald-500 cursor-pointer shrink-0"
+                />
+              </label>
+
               <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-900 border border-slate-800 cursor-pointer">
                 <div>
                   <span className="text-[11px] font-black text-slate-200 block">
@@ -1414,6 +1821,10 @@ export default function SpotAutoTrader({
               const slPrice = pos.breakevenLocked
                 ? pos.entryPrice * 1.0035
                 : pos.entryPrice * (1 - pos.stopLossPct / 100);
+              const peakPrice = pos.peakPrice > pos.entryPrice ? pos.peakPrice : Math.max(pos.entryPrice, livePrice);
+              const peakGainPct = pos.entryPrice > 0 ? ((peakPrice - pos.entryPrice) / pos.entryPrice) * 100 : 0;
+              const dynPullPct = computeDynamicPullbackPct(peakGainPct, pos.strategy, pos.trailingOffsetPct);
+              const sellFloorPrice = pos.trailingActive ? peakPrice * (1 - dynPullPct / 100) : null;
               const isLongOpen = nowMs - pos.openedAt >= 86400 * 1000;
 
               return (
@@ -1435,21 +1846,37 @@ export default function SpotAutoTrader({
                         <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-700/40">
                           SPOT {pos.strategy}
                         </span>
-                        {pos.breakevenLocked && (
-                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40">
-                            {lang === 'ar' ? 'درع الدخول' : 'BE Locked'}
+                        {pos.entryTimeframe && (
+                          <span className="text-[9px] font-black font-mono px-1.5 py-0.5 rounded bg-indigo-950/80 text-indigo-300 border border-indigo-500/40">
+                            {lang === 'ar' ? `فريم ${pos.entryTimeframe}` : pos.entryTimeframe}
                           </span>
                         )}
-                        {pos.trailingActive && (
+                        {pos.trailingActive ? (
                           <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-sky-950 text-sky-300 border border-sky-500/40">
-                            {lang === 'ar' ? 'متحرك نشط' : 'Trailing'}
+                            {lang === 'ar' ? '🚀 البيع قبل الهبوط نشط' : '🚀 Peak-Sell Armed'}
+                          </span>
+                        ) : pos.breakevenLocked ? (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-500/40">
+                            {lang === 'ar' ? '🛡️ تم تأمين الربح' : '🛡️ Profit Locked'}
+                          </span>
+                        ) : (
+                          <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-500/30">
+                            {lang === 'ar' ? '⏳ ينتظر الصعود للبيع' : '⏳ Waiting Rise'}
                           </span>
                         )}
                       </div>
                       <div className="text-[10px] font-mono text-slate-400 mt-1 flex flex-wrap gap-x-3 gap-y-0.5">
-                        <span>{lang === 'ar' ? 'الدخول:' : 'Entry:'} ${formatPriceSmart(pos.entryPrice)}</span>
+                        <span>{lang === 'ar' ? 'الشراء:' : 'Entry:'} ${formatPriceSmart(pos.entryPrice)}</span>
                         <span>{lang === 'ar' ? 'الحالي:' : 'Now:'} ${formatPriceSmart(livePrice)}</span>
+                        <span className="text-sky-300">
+                          {lang === 'ar' ? 'القمة:' : 'Peak:'} ${formatPriceSmart(peakPrice)} ({peakGainPct >= 0 ? '+' : ''}{peakGainPct.toFixed(2)}%)
+                        </span>
                         <span className="text-emerald-400">TP: ${formatPriceSmart(tpPrice)}</span>
+                        {sellFloorPrice && (
+                          <span className="text-amber-300">
+                            {lang === 'ar' ? 'بيع عند تراجع لـ:' : 'Sell Floor:'} ${formatPriceSmart(sellFloorPrice)}
+                          </span>
+                        )}
                         <span className="text-rose-400">SL: ${formatPriceSmart(slPrice)}</span>
                       </div>
                     </div>

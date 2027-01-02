@@ -6599,10 +6599,11 @@ export default function App() {
                     price: newOrder.price,
                     isFutures: false,
                     isClosing: !!newOrder.isClosing,
+                    autoClampFree: newOrder.side === "SELL",
                     source: newOrder.originType === "BOT" ? "SPOT_AUTO_BOT" : sourceLabel,
                     advisorAlreadyChecked: !isExitOrder,
-                    tradingHorizon: tradingHorizonRef.current,
-                    reboundTimeframe: reboundRadarTimeframeRef.current,
+                    tradingHorizon: newOrder.entryHorizon || tradingHorizonRef.current,
+                    reboundTimeframe: newOrder.entryTimeframe || reboundRadarTimeframeRef.current,
                   }
             ),
           });
@@ -6618,8 +6619,12 @@ export default function App() {
             if (parsedExecPrice > 0) {
               finalPrice = parsedExecPrice;
             }
-            if (resData.executedQty && parseFloat(resData.executedQty) > 0) {
-              finalAmount = parseFloat(resData.executedQty);
+            const resolvedExecQty =
+              !newOrder.isFutures && newOrder.side === "BUY" && parseFloat(resData.netExecutedQty || 0) > 0
+                ? parseFloat(resData.netExecutedQty)
+                : parseFloat(resData.executedQty || 0);
+            if (resolvedExecQty > 0) {
+              finalAmount = resolvedExecQty;
             }
             orderStoredLive = true;
             if (newOrder.isFutures) {
@@ -8903,31 +8908,30 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     activePair?.symbol,
   ]);
 
-  // Always-on standalone 24/7 Telegram config sync to the VPS (works even when Futures Algo or app UI is closed)
+  // Always-on standalone 24/7 Telegram & Horizon sync to the VPS (works even when token is stored on server/.env)
   useEffect(() => {
+    if (supportTargetUserIdRef.current) return;
     const token = String(apiConnection?.telegramBotToken || "").trim();
     const chatId = String(apiConnection?.telegramChatId || "").trim();
-    if (!token || !chatId || supportTargetUserIdRef.current) return;
+    const allowedTfs = tradingHorizon === "LONG_TERM"
+      ? ["6h", "1d", "1w", "1M"]
+      : tradingHorizon === "MEDIUM_TERM"
+        ? ["1h", "2h", "4h"]
+        : ["5m", "15m", "30m"];
+    const syncedTf = allowedTfs.includes(reboundRadarTimeframe) ? reboundRadarTimeframe : allowedTfs[0];
 
     const pushTelegramToServer = () => {
       nativeApiFetch("/api/autopilot/telegram", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          telegramBotToken: token,
-          telegramChatId: chatId,
+          ...(token ? { telegramBotToken: token } : {}),
+          ...(chatId ? { telegramChatId: chatId } : {}),
           whaleAlertsEnabled: Boolean(protectionSettings.telegramWhaleAlertsEnabled),
           whaleMinUsd: protectionSettings.telegramWhaleMinUsd || 500000,
           whaleCooldownSec: protectionSettings.telegramWhaleCooldownSec || 300,
           opportunityAlertsEnabled: true,
-          reboundTimeframe: (() => {
-            const allowed = tradingHorizon === "LONG_TERM"
-              ? ["6h", "1d", "1w", "1M"]
-              : tradingHorizon === "MEDIUM_TERM"
-                ? ["1h", "2h", "4h"]
-                : ["5m", "15m", "30m"];
-            return allowed.includes(reboundRadarTimeframe) ? reboundRadarTimeframe : allowed[0];
-          })(),
+          reboundTimeframe: syncedTf,
           reboundMinStrength: reboundAutoEnterMinStrength || 78,
           tradingHorizon: tradingHorizon || "SHORT_TERM",
           lang: lang === "en" ? "en" : "ar",
@@ -8969,6 +8973,53 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
     reboundAutoEnterMinStrength,
     tradingHorizon,
     lang,
+  ]);
+
+  // Always sync connected non-demo Binance keys to the server's encrypted vault
+  // independently of whether 24/7 Autopilot / Rebound Radar is enabled, so Telegram
+  // "الوضع الان" always shows live balances and open positions.
+  useEffect(() => {
+    if (supportTargetUserIdRef.current) return;
+    const exchange = String(apiConnection?.exchange || "Binance").trim() || "Binance";
+    const apiKey = String(apiConnection?.apiKey || "").trim();
+    const apiSecret = String(apiConnection?.apiSecret || "").trim();
+    const lowerKey = apiKey.toLowerCase();
+    const isDemo = !apiKey || lowerKey === "demo_key" || lowerKey === "test_key";
+    if (!apiConnection?.isConnected || exchange !== "Binance" || isDemo || !apiSecret) return;
+
+    const pushBinanceCreds = () => {
+      nativeApiFetch("/api/gateway/sync-creds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apiKey,
+          apiSecret,
+          useTestnet: apiConnection.useTestnet === true,
+          exchange,
+        }),
+      }).catch(() => {});
+    };
+
+    pushBinanceCreds();
+    const onOnline = () => pushBinanceCreds();
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") pushBinanceCreds();
+    };
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [
+    apiConnection?.isConnected,
+    apiConnection?.apiKey,
+    apiConnection?.apiSecret,
+    apiConnection?.useTestnet,
+    apiConnection?.exchange,
+    apiConnection?.vpsServerUrl,
+    apiConnection?.vpsAccessToken,
+    apiConnection?.vpsOffloadEnabled,
   ]);
 
   // Calculate and simulate offline elapsed time profits automatically
@@ -9046,7 +9097,12 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
 
   const handleUpdateApiConnection = useCallback((conn: Partial<ApiConnection>) => {
     if (conn.isConnected === false && conn.apiKey === "") {
-      nativeApiFetch("/api/autopilot/session", { method: "DELETE" }).catch(() => {});
+      nativeApiFetch("/api/autopilot/session?clearCreds=true", { method: "DELETE" }).catch(() => {});
+      nativeApiFetch("/api/gateway/sync-creds", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clear: true }),
+      }).catch(() => {});
     }
     const wasLive = isLiveTradingRef.current;
     const nextConn: ApiConnection = { ...apiConnectionRef.current, ...conn };
@@ -11018,6 +11074,8 @@ ${decision.reasons.map(r => '• '+r).join('\n')}`,
                   apiConnection={apiConnection}
                   onTriggerToast={handleTriggerToast}
                   onSelectPair={handleSelectPairBySymbol}
+                  tradingHorizon={tradingHorizon}
+                  reboundTimeframe={reboundRadarTimeframe}
                 />
               )}
             </div>
